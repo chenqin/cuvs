@@ -54,6 +54,14 @@
   ],
   "_mxdim_team": [
     {
+      "dim": "32",
+      "team_size": "2"
+    },
+    {
+      "dim": "64",
+      "team_size": "4"
+    },
+    {
       "dim": "128",
       "team_size": "8"
     },

@@ -82,16 +82,22 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
                     std::is_same_v<QueryTag, cuvs::neighbors::detail::tag_f>) {
         dispatch_cagra_standard_team_dim(
           team_size, dataset_block_dim, [&]<uint32_t TeamSz, uint32_t Dim>() {
-            this->add_static_fragment<fragment_tag_setup_workspace<DataTag,
-                                                                   IndexTag,
-                                                                   DistanceTag,
-                                                                   QueryTag,
-                                                                   CodebookTag,
-                                                                   TeamSz,
-                                                                   Dim,
-                                                                   8u,
-                                                                   2u,
-                                                                   tag_smem_f16>>();
+            // Quantized traversals are built for teams of 8, 16 and 32 only
+            // (compute_distance_quantized.hpp never selects the 2- and 4-thread teams).
+            if constexpr (TeamSz < 8) {
+              RAFT_FAIL("CAGRA quantized traversal: no %u-thread team", TeamSz);
+            } else {
+              this->add_static_fragment<fragment_tag_setup_workspace<DataTag,
+                                                                     IndexTag,
+                                                                     DistanceTag,
+                                                                     QueryTag,
+                                                                     CodebookTag,
+                                                                     TeamSz,
+                                                                     Dim,
+                                                                     8u,
+                                                                     2u,
+                                                                     tag_smem_f16>>();
+            }
           });
         return;
       } else {
@@ -174,7 +180,9 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
                      static_cast<unsigned>(traversal_bits));
         dispatch_cagra_standard_team_dim(
           team_size, dataset_block_dim, [&]<uint32_t TeamSz, uint32_t Dim>() {
-            if (traversal_bits == 8 && traversal_len == 2) {
+            if constexpr (TeamSz < 8) {
+              RAFT_FAIL("CAGRA quantized traversal: no %u-thread team", TeamSz);
+            } else if (traversal_bits == 8 && traversal_len == 2) {
               this->add_static_fragment<fragment_tag_compute_distance<DataTag,
                                                                       IndexTag,
                                                                       DistanceTag,
@@ -387,6 +395,18 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
                                                Lambda&& l)
   {
     switch (team_size) {
+      case 2:
+        if (dataset_block_dim == 32) {
+          std::forward<Lambda>(l).template operator()<2u, 32u>();
+          return;
+        }
+        break;
+      case 4:
+        if (dataset_block_dim == 64) {
+          std::forward<Lambda>(l).template operator()<4u, 64u>();
+          return;
+        }
+        break;
       case 8:
         switch (dataset_block_dim) {
           case 128: std::forward<Lambda>(l).template operator()<8u, 128u>(); return;
