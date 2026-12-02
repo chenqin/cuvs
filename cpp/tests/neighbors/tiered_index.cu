@@ -282,9 +282,7 @@ TEST(TieredIndexCagra, RejectsQueryBitsets)
 TEST(TieredIndexCagra, RejectsTraversalCodes)
 {
   raft::resources res;
-  // Not a multiple of 4: tiered_index::search of a standard index with a CAGRA tier makes a padded
-  // copy of the rows, which throws when they do not need padding.
-  constexpr int64_t n_rows = 64, dim = 15, n_queries = 2, k = 4;
+  constexpr int64_t n_rows = 64, dim = 16, n_queries = 2, k = 4;
   auto database = raft::make_device_matrix<float, int64_t>(res, n_rows, dim);
   raft::random::RngState r(42ULL);
   raft::random::normal(res, r, database.data_handle(), n_rows * dim, 0.1f, 2.0f);
@@ -303,9 +301,54 @@ TEST(TieredIndexCagra, RejectsTraversalCodes)
     // The codes are never read: the search is rejected first.
     search_params.traversal           = cagra::traversal_codes::INT8;
     search_params.traversal_data      = database.data_handle();
-    search_params.traversal_row_bytes = 16;
+    search_params.traversal_row_bytes = dim;
     EXPECT_THROW(search(res, search_params, index, queries, neighbors.view(), distances.view()),
                  raft::logic_error);
+  }
+}
+
+// A standard index with a CAGRA tier is searched without converting it to a padded index first,
+// both when the rows have to be padded for CAGRA and when they already have the required width.
+TEST(TieredIndexCagra, SearchesStandardIndexWithAnnTier)
+{
+  raft::resources res;
+  constexpr int64_t n_rows = 1000, n_extra = 100, n_queries = 50, k = 1;
+  for (int64_t dim : {15, 16}) {
+    SCOPED_TRACE("dim " + std::to_string(dim));
+    auto database = raft::make_device_matrix<float, int64_t>(res, n_rows + n_extra, dim);
+    raft::random::RngState r(42ULL);
+    raft::random::normal(res, r, database.data_handle(), (n_rows + n_extra) * dim, 0.0f, 1.0f);
+
+    // The first rows are in the CAGRA tier, the added ones in the brute-force tier.
+    index_params<cagra::index_params> build_params;
+    build_params.min_ann_rows = n_rows / 2;
+    auto index                = build(
+      res,
+      build_params,
+      raft::make_device_matrix_view<const float, int64_t>(database.data_handle(), n_rows, dim));
+    extend(res,
+           raft::make_device_matrix_view<const float, int64_t>(
+             database.data_handle() + n_rows * dim, n_extra, dim),
+           &index);
+
+    // Every query is a row of the index, half of them from each tier.
+    constexpr int64_t first = n_rows - n_queries / 2;
+    auto queries            = raft::make_device_matrix_view<const float, int64_t>(
+      database.data_handle() + first * dim, n_queries, dim);
+    auto neighbors = raft::make_device_matrix<int64_t, int64_t>(res, n_queries, k);
+    auto distances = raft::make_device_matrix<float, int64_t>(res, n_queries, k);
+    ASSERT_NO_THROW(
+      search(res, cagra::search_params{}, index, queries, neighbors.view(), distances.view()));
+
+    std::vector<int64_t> found(n_queries * k);
+    raft::update_host(
+      found.data(), neighbors.data_handle(), found.size(), raft::resource::get_cuda_stream(res));
+    raft::resource::sync_stream(res);
+    int64_t n_found = 0;
+    for (int64_t i = 0; i < n_queries; i++) {
+      n_found += found[i] == first + i ? 1 : 0;
+    }
+    EXPECT_GE(n_found, n_queries * 9 / 10);
   }
 }
 }  // namespace cuvs::neighbors::tiered_index
