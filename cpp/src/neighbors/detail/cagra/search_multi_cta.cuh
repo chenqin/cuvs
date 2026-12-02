@@ -70,6 +70,7 @@ struct search
   using base_type::num_random_samplings;
   using base_type::rand_xor_mask;
   using base_type::search_width;
+  using base_type::select_topk;
   using base_type::team_size;
   using base_type::thread_block_size;
 
@@ -129,6 +130,7 @@ struct search
     RAFT_LOG_DEBUG("global_itopk_size: %lu", (uint64_t)global_itopk_size);
     num_cta_per_query =
       max(params.search_width, raft::ceildiv(global_itopk_size, (size_t)multi_cta_itopk_size));
+    if (!select_topk) { check_all_slots_output(); }
     result_buffer_size = itopk_size + (search_width * graph_degree);
     typedef raft::Pow2<32> AlignBytes;
     unsigned result_buffer_size_32 = AlignBytes::roundUp(result_buffer_size);
@@ -187,6 +189,17 @@ struct search
     // Allocate memory for intermediate buffer and workspace.
     //
     uint32_t num_intermediate_results = num_cta_per_query * itopk_size;
+    if (!select_topk) {
+      // The thread blocks write to the output matrices of the caller. Only output indices that are
+      // wider than the graph indices need an intermediate buffer.
+      hashmap.resize(hashmap_size, raft::resource::get_cuda_stream(res));
+      if constexpr (kNeedIndexCopy) {
+        intermediate_indices.resize(num_intermediate_results * max_queries,
+                                    raft::resource::get_cuda_stream(res));
+      }
+      topk_workspace_size = 0;
+      return;
+    }
     intermediate_indices.resize(
       num_intermediate_results * max_queries + (kNeedIndexCopy ? itopk_size * max_queries : 0),
       raft::resource::get_cuda_stream(res));
@@ -201,6 +214,32 @@ struct search
     topk_workspace.resize(topk_workspace_size, raft::resource::get_cuda_stream(res));
   }
 
+  /**
+   * With `select_topk = false` the output matrices receive every result slot of the search, so
+   * they must have one column per slot. The kernel computes the position of a slot (and of an
+   * entry of the traversed hash table) over all queries of a launch in 32 bits.
+   */
+  void check_all_slots_output() const
+  {
+    const uint64_t num_slots = static_cast<uint64_t>(num_cta_per_query) * itopk_size;
+    RAFT_EXPECTS(topk == num_slots,
+                 "search_params::select_topk = false returns all result slots of the search: "
+                 "neighbors and distances must have exactly "
+                 "W = 32 * max(search_width, ceil(itopk_size / 32)) = %lu columns (got %u).",
+                 static_cast<unsigned long>(num_slots),
+                 topk);
+    constexpr uint64_t max_positions = uint64_t{1} << 32;
+    RAFT_EXPECTS(
+      num_slots * max_queries <= max_positions &&
+        static_cast<uint64_t>(hashmap::get_size(hash_bitlen)) * max_queries <= max_positions,
+      "search_params::select_topk = false: %lu result slots and %lu hash table entries "
+      "per query exceed 2^32 positions for max_queries = %lu. Set a smaller "
+      "search_params::max_queries; the search then runs the queries in several batches.",
+      static_cast<unsigned long>(num_slots),
+      static_cast<unsigned long>(hashmap::get_size(hash_bitlen)),
+      static_cast<unsigned long>(max_queries));
+  }
+
   void check(const uint32_t topk) override
   {
     RAFT_EXPECTS(num_cta_per_query * 32 >= topk,
@@ -213,6 +252,11 @@ struct search
 
   ~search() {}
 
+  /**
+   * With `select_topk = true`, `topk_indices_ptr` / `topk_distances_ptr` receive the `topk` nearest
+   * of the result slots. With `select_topk = false`, `topk` is the number of result slots per query
+   * (see check_all_slots_output()) and they receive the slots as the thread blocks wrote them.
+   */
   void operator()(
     raft::resources const& res,
     raft::device_matrix_view<const INDEX_T, int64_t, raft::row_major> graph,
@@ -228,11 +272,18 @@ struct search
   {
     auto source_indices_ptr = source_indices.has_value() ? source_indices->data_handle() : nullptr;
     cudaStream_t stream     = raft::resource::get_cuda_stream(res).get();
+    // Where the thread blocks write their result slots, a matrix of shape
+    // [num_queries, num_cta_per_query * itopk_size]
+    INDEX_T* slot_indices_ptr = (select_topk || kNeedIndexCopy)
+                                  ? intermediate_indices.data()
+                                  : reinterpret_cast<INDEX_T*>(topk_indices_ptr);
+    DISTANCE_T* slot_distances_ptr =
+      select_topk ? intermediate_distances.data() : topk_distances_ptr;
     select_and_run(dataset_desc,
                    graph,
                    source_indices_ptr,
-                   intermediate_indices.data(),
-                   intermediate_distances.data(),
+                   slot_indices_ptr,
+                   slot_distances_ptr,
                    queries_ptr,
                    num_queries,
                    dev_seed_ptr,
@@ -251,32 +302,37 @@ struct search
                    stream);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
 
-    // Select the top-k results from the intermediate results
-    const uint32_t num_intermediate_results = num_cta_per_query * itopk_size;
-    auto* output_indices_ptr =
-      kNeedIndexCopy ? intermediate_indices.data() + num_intermediate_results * max_queries
-                     : reinterpret_cast<INDEX_T*>(topk_indices_ptr);
-    _cuann_find_topk(topk,
-                     num_queries,
-                     num_intermediate_results,
-                     intermediate_distances.data(),
-                     num_intermediate_results,
-                     intermediate_indices.data(),
-                     num_intermediate_results,
-                     topk_distances_ptr,
-                     topk,
-                     output_indices_ptr,
-                     topk,
-                     topk_workspace.data(),
-                     true,
-                     NULL,
-                     stream);
+    INDEX_T* output_indices_ptr = slot_indices_ptr;
+    if (select_topk) {
+      // Select the top-k results from the intermediate results
+      const uint32_t num_intermediate_results = num_cta_per_query * itopk_size;
+      output_indices_ptr                      = kNeedIndexCopy
+                                                  ? intermediate_indices.data() + num_intermediate_results * max_queries
+                                                  : reinterpret_cast<INDEX_T*>(topk_indices_ptr);
+      _cuann_find_topk(topk,
+                       num_queries,
+                       num_intermediate_results,
+                       intermediate_distances.data(),
+                       num_intermediate_results,
+                       intermediate_indices.data(),
+                       num_intermediate_results,
+                       topk_distances_ptr,
+                       topk,
+                       output_indices_ptr,
+                       topk,
+                       topk_workspace.data(),
+                       true,
+                       NULL,
+                       stream);
+    }
     if (source_indices_ptr != nullptr) {
       raft::linalg::map(
         res,
         raft::make_device_matrix_view<OutputIndexT, int64_t>(topk_indices_ptr, num_queries, topk),
         [source_indices_ptr] __device__(IndexT x) {
-          return static_cast<OutputIndexT>(source_indices_ptr[x]);
+          // A slot that the search could not fill holds an all-ones index: it stays as it is.
+          return x == ~IndexT{0} ? static_cast<OutputIndexT>(x)
+                                 : static_cast<OutputIndexT>(source_indices_ptr[x]);
         },
         raft::make_device_matrix_view<const IndexT, int64_t>(
           output_indices_ptr, num_queries, topk));

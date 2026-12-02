@@ -291,6 +291,55 @@ struct search_params : cuvs::neighbors::search_params {
    * without these scales.
    */
   const float* traversal_dim_scales = nullptr;
+
+  /**
+   * Whether the search selects the `k` nearest of its result slots and sorts them by distance.
+   *
+   * With `true` (default), `neighbors` and `distances` receive the `k` nearest results of each
+   * query in order of distance; a MULTI_CTA search supports `k` up to 1024.
+   *
+   * With `false`, a filtered `PASSING_TWO_HOP` search skips this last step and returns every result
+   * slot of the search: an unordered set of candidates for a later ranking or selection step, with
+   * no limit of 1024. Only `cagra::search` of a single index supports it, with MULTI_CTA. Every
+   * other search fails when this is `false`: no filter, `SCORE_ALL` (also when `AUTO` selects it),
+   * another algorithm, `persistent`, multi-partition, multi-GPU, tiered and composite index search,
+   * dynamic batching, and the searches of an index build. The C API and the bindings built on it do
+   * not have this parameter.
+   *
+   * Output:
+   *   - `neighbors` and `distances` must be `[n_queries, W]` matrices with exactly
+   *     `W = 32 * max(search_width, ceil(itopk_size / 32))` columns; the search fails with any
+   *     other width. `W` is the size of the search, as with `true`, so it sets recall and cost.
+   *   - The rows are not sorted. Each thread block of the search fills its own 32 consecutive
+   *     columns, so a slot that could not be filled can be anywhere in the row, not only at its
+   *     end.
+   *   - An empty slot holds the index `std::numeric_limits<uint32_t>::max()`, also when `neighbors`
+   *     has a 64-bit type and when the index has source indices. Its distance is the worst distance
+   *     as post-processed for the metric (for example a very large value for L2 and a very large
+   *     negative one for InnerProduct, or an infinity). Recognize empty slots by the index.
+   *   - The row ids of a query are unique and all pass the filter. Most slots are empty when few
+   *     rows pass, and some can be empty when more than `W` rows pass.
+   *   - To keep only the filled slots, copy those whose index is valid. To get the `k` nearest of
+   *     them, select over `distances` (for example with `cuvs::selection::select_k`, which also
+   *     takes `k` above 1024): the empty slots come last in this order. The exception is a
+   *     CosineExpanded query whose norm is zero: all of its slots have the same distance, so test
+   *     the index after the selection too.
+   *
+   * The automatic `max_iterations` (0) does not grow with the number of columns in this mode, as it
+   * does with `k` when this is `true`. It is 32, the number of nodes that a thread block keeps,
+   * plus the number of hops needed to reach any row of the index (about 40 for tens of millions of
+   * rows). Fewer iterations are faster and find fewer of the nearest rows. More add little when `W`
+   * is about 10,000 or larger. With `W` near 1,000 they still find more rows, and `true` with a `k`
+   * near `W` runs more of them automatically: set `max_iterations` to get the same depth.
+   *
+   * The number of entries of the hash tables for `max_queries` queries, and `W * max_queries`, must
+   * not exceed 2^32; the search fails otherwise. The hash tables reach the limit first: with the
+   * automatic `max_iterations` and the default `hashmap_max_fill_rate`, a query with `W` = 100,000
+   * typically has 2^18 entries, which allows 16,384 queries. `max_queries` counts as it is set,
+   * also when the call has fewer queries; 0 stands for the number of queries of the call. A smaller
+   * value splits the call into batches.
+   */
+  bool select_topk = true;
 };
 
 /**

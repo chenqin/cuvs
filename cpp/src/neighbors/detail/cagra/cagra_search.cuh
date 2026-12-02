@@ -117,8 +117,8 @@ void search_main_core(
   for (unsigned qid = 0; qid < queries.extent(0); qid += max_queries) {
     const uint32_t n_queries = std::min<std::size_t>(max_queries, queries.extent(0) - qid);
     if (can_batch_n_queries) {
-      auto _topk_indices_ptr   = neighbors.data_handle() + (topk * qid);
-      auto _topk_distances_ptr = distances.data_handle() + (topk * qid);
+      auto _topk_indices_ptr   = neighbors.data_handle() + (static_cast<size_t>(topk) * qid);
+      auto _topk_distances_ptr = distances.data_handle() + (static_cast<size_t>(topk) * qid);
       const auto* _query_ptr =
         queries_buf + (static_cast<size_t>(query_row_stride) * static_cast<size_t>(qid));
       const auto* _seed_ptr =
@@ -401,6 +401,8 @@ void search_multi_partition(
   // The codes are those of one dataset, and every partition has its own.
   RAFT_EXPECTS(params.traversal == traversal_codes::DATASET,
                "search_params::traversal is not supported for multi-partition search");
+  RAFT_EXPECTS(params.select_topk,
+               "search_params::select_topk = false is not supported for multi-partition search");
   params.filter_expansion = filter_expansion_mode::SCORE_ALL;
 
   // The index type in this signature pins the dataset view to the default, so every partition is

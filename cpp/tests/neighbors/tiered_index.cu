@@ -274,6 +274,25 @@ TEST(TieredIndexCagra, RejectsQueryBitsets)
   search_params.query_bitsets = reinterpret_cast<const uint32_t* const*>(pointers.data_handle());
   EXPECT_THROW(search(res, search_params, index, queries, neighbors.view(), distances.view()),
                raft::logic_error);
+
+  // The tiers are merged by distance, so the results of each must be sorted. Without a CAGRA index
+  // the parameter would not be read at all.
+  search_params.query_bitsets = nullptr;
+  search_params.select_topk   = false;
+  EXPECT_THROW(search(res, search_params, index, queries, neighbors.view(), distances.view()),
+               raft::logic_error);
+
+  // The index of a padded dataset has its own overload of search().
+  auto padded_index = build(res,
+                            build_params,
+                            cuvs::neighbors::make_device_padded_dataset_view(
+                              res, raft::make_const_mdspan(database.view())));
+  EXPECT_THROW(
+    search(res, search_params, padded_index, queries, neighbors.view(), distances.view()),
+    raft::logic_error);
+  search_params.select_topk = true;
+  EXPECT_NO_THROW(
+    search(res, search_params, padded_index, queries, neighbors.view(), distances.view()));
 }
 
 // The codes of search_params::traversal would only apply to the CAGRA tier, and the index holds

@@ -231,6 +231,12 @@ struct search_plan_impl : public search_plan_impl_base {
         _max_iterations = minimum_depth + raft::ceildiv(mc_itopk_size - minimum_depth, num_ctas);
         // Compensate for the difficult case of large topk
         _max_iterations += raft::ceildiv(static_cast<size_t>(topk), mc_itopk_size);
+        // Without a top-k selection, topk is the number of result slots, so the terms above would
+        // give one iteration per thread block. All slots are returned, so what counts is that every
+        // thread block completes its own list: one iteration for each of its nodes as the parent,
+        // whatever the number of thread blocks. A walk ends by itself when no parent is left, and
+        // more iterations add little recall to a search with hundreds of thread blocks.
+        if (!select_topk) { _max_iterations = mc_itopk_size; }
       } else {
         _max_iterations = itopk_size / search_width;
       }
@@ -441,6 +447,27 @@ struct search_plan_impl : public search_plan_impl_base {
       // Only the MULTI_CTA kernel reads query_bitsets. The other kernels would apply the bitset
       // of the filter object to every query instead.
       error_message += "`query_bitsets` is only supported with the MULTI_CTA search algorithm.";
+    }
+    if (!select_topk) {
+      // Only the single-partition MULTI_CTA search can return its result slots without selecting
+      // the top-k, and only PASSING_TWO_HOP leaves nothing but passing nodes in them. Reject every
+      // other search here, where the algorithm and the filter expansion are resolved.
+      constexpr bool has_filter =
+        !std::is_same_v<SAMPLE_FILTER_T, cuvs::neighbors::filtering::none_sample_filter>;
+      if (!has_filter || filter_expansion != filter_expansion_mode::PASSING_TWO_HOP ||
+          algo != search_algo::MULTI_CTA || persistent) {
+        error_message +=
+          std::string(
+            "`select_topk` = false is only supported by a filtered search that uses "
+            "filter_expansion PASSING_TWO_HOP with the MULTI_CTA algorithm and without "
+            "the persistent kernel; this search has ") +
+          (!has_filter ? "no filter"
+           : filter_expansion != filter_expansion_mode::PASSING_TWO_HOP
+             ? "filter_expansion SCORE_ALL (set, or selected by AUTO)"
+           : persistent ? "`persistent` set"
+                        : "another algorithm (algo = " + std::to_string((int)algo) + ")") +
+          ".";
+      }
     }
     if (hashmap_min_bitlen > 20) {
       error_message += "`hashmap_min_bitlen` must be equal to or smaller than 20. " +

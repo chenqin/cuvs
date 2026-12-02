@@ -28,6 +28,10 @@ void composite_index<T, IdxT, OutputIdxT>::search(
     return;
   }
 
+  RAFT_EXPECTS(params.select_topk,
+               "composite_index::search does not support search_params::select_topk = false: it "
+               "selects the top-k over its children. Use direct cagra::search instead.");
+
   if (children_.size() == 1) {
     cuvs::neighbors::cagra::search(
       handle, params, *children_.front(), queries, neighbors, distances, filter);
