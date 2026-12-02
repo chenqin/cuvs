@@ -538,9 +538,9 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
     const uint64_t bitonic_key =
       (topk_by_bitonic_sort ? 1ULL : 0ULL) ^ (bitonic_sort_and_merge_multi_warps ? 2ULL : 0ULL);
     return uint64_t(graph.data_handle()) ^ uint64_t(source_indices_ptr) ^
-           dataset_desc.get().team_size ^ num_itopk_candidates ^ block_size ^ smem_size ^
-           hash_bitlen ^ small_hash_reset_interval ^ num_random_samplings ^ rand_xor_mask ^
-           num_seeds ^ itopk_size ^ search_width ^ min_iterations ^ max_iterations ^
+           dataset_desc.get().codes_key ^ dataset_desc.get().team_size ^ num_itopk_candidates ^
+           block_size ^ smem_size ^ hash_bitlen ^ small_hash_reset_interval ^ num_random_samplings ^
+           rand_xor_mask ^ num_seeds ^ itopk_size ^ search_width ^ min_iterations ^ max_iterations ^
            uint64_t(persistent_lifetime * 1000) ^ uint64_t(persistent_device_usage * 1000) ^
            bitonic_key ^ filter_key;
   }

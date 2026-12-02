@@ -69,9 +69,14 @@ std::shared_ptr<rtcx::algorithm_launcher> build_single_cta_launcher(
                                                  dataset_desc.smem_dtype);
   } else {
     planner.add_setup_workspace_device_function(dataset_desc.team_size,
-                                                dataset_desc.dataset_block_dim);
-    planner.add_compute_distance_device_function(
-      dataset_desc.metric, dataset_desc.team_size, dataset_desc.dataset_block_dim);
+                                                dataset_desc.dataset_block_dim,
+                                                dataset_desc.pq_bits,
+                                                dataset_desc.pq_len);
+    planner.add_compute_distance_device_function(dataset_desc.metric,
+                                                 dataset_desc.team_size,
+                                                 dataset_desc.dataset_block_dim,
+                                                 dataset_desc.pq_bits,
+                                                 dataset_desc.pq_len);
   }
   planner.add_search_kernel_fragment(
     topk_by_bitonic_sort, bitonic_sort_and_merge_multi_warps, persistent);
@@ -123,9 +128,14 @@ std::shared_ptr<rtcx::algorithm_launcher> build_multi_cta_launcher(
                                                  dataset_desc.smem_dtype);
   } else {
     planner.add_setup_workspace_device_function(dataset_desc.team_size,
-                                                dataset_desc.dataset_block_dim);
-    planner.add_compute_distance_device_function(
-      dataset_desc.metric, dataset_desc.team_size, dataset_desc.dataset_block_dim);
+                                                dataset_desc.dataset_block_dim,
+                                                dataset_desc.pq_bits,
+                                                dataset_desc.pq_len);
+    planner.add_compute_distance_device_function(dataset_desc.metric,
+                                                 dataset_desc.team_size,
+                                                 dataset_desc.dataset_block_dim,
+                                                 dataset_desc.pq_bits,
+                                                 dataset_desc.pq_len);
   }
   planner.add_search_multi_cta_kernel_fragment();
   planner.add_sample_filter_device_function(std::move(sample_filter_udf_fragment));
@@ -175,9 +185,14 @@ std::shared_ptr<rtcx::algorithm_launcher> build_single_cta_mp_launcher(
                                                  dataset_desc.smem_dtype);
   } else {
     planner.add_setup_workspace_device_function(dataset_desc.team_size,
-                                                dataset_desc.dataset_block_dim);
-    planner.add_compute_distance_device_function(
-      dataset_desc.metric, dataset_desc.team_size, dataset_desc.dataset_block_dim);
+                                                dataset_desc.dataset_block_dim,
+                                                dataset_desc.pq_bits,
+                                                dataset_desc.pq_len);
+    planner.add_compute_distance_device_function(dataset_desc.metric,
+                                                 dataset_desc.team_size,
+                                                 dataset_desc.dataset_block_dim,
+                                                 dataset_desc.pq_bits,
+                                                 dataset_desc.pq_len);
   }
   planner.add_search_kernel_fragment(topk_by_bitonic_sort, bitonic_sort_and_merge_multi_warps);
   planner.add_sample_filter_device_function();
@@ -223,9 +238,14 @@ std::shared_ptr<rtcx::algorithm_launcher> build_multi_cta_mp_launcher(
                                                  dataset_desc.smem_dtype);
   } else {
     planner.add_setup_workspace_device_function(dataset_desc.team_size,
-                                                dataset_desc.dataset_block_dim);
-    planner.add_compute_distance_device_function(
-      dataset_desc.metric, dataset_desc.team_size, dataset_desc.dataset_block_dim);
+                                                dataset_desc.dataset_block_dim,
+                                                dataset_desc.pq_bits,
+                                                dataset_desc.pq_len);
+    planner.add_compute_distance_device_function(dataset_desc.metric,
+                                                 dataset_desc.team_size,
+                                                 dataset_desc.dataset_block_dim,
+                                                 dataset_desc.pq_bits,
+                                                 dataset_desc.pq_len);
   }
   planner.add_search_multi_cta_kernel_fragment();
   planner.add_sample_filter_device_function();
@@ -273,9 +293,14 @@ std::shared_ptr<rtcx::algorithm_launcher> build_multi_kernel_launcher(
                                                  dataset_desc.smem_dtype);
   } else {
     planner.add_setup_workspace_device_function(dataset_desc.team_size,
-                                                dataset_desc.dataset_block_dim);
-    planner.add_compute_distance_device_function(
-      dataset_desc.metric, dataset_desc.team_size, dataset_desc.dataset_block_dim);
+                                                dataset_desc.dataset_block_dim,
+                                                dataset_desc.pq_bits,
+                                                dataset_desc.pq_len);
+    planner.add_compute_distance_device_function(dataset_desc.metric,
+                                                 dataset_desc.team_size,
+                                                 dataset_desc.dataset_block_dim,
+                                                 dataset_desc.pq_bits,
+                                                 dataset_desc.pq_len);
   }
   planner.add_sample_filter_device_function(std::move(sample_filter_udf_fragment));
   planner.add_linked_kernel(linked_kernel_name);

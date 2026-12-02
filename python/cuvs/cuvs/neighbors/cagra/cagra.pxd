@@ -119,6 +119,13 @@ cdef extern from "cuvs/neighbors/cagra.h" nogil:
         float filtering_rate
         cuvsCagraFilterExpansion filter_expansion
         uintptr_t query_bitsets
+        uint32_t traversal
+        uintptr_t traversal_data
+        uintptr_t traversal_row_scales
+        uint32_t traversal_row_bytes
+        float traversal_scale
+        uint32_t traversal_flags
+        uintptr_t traversal_dim_scales
 
     ctypedef cuvsCagraSearchParams* cuvsCagraSearchParams_t
 
@@ -135,6 +142,19 @@ cdef extern from "cuvs/neighbors/cagra.h" nogil:
     cuvsError_t cuvsCagraIndexParamsCreate(cuvsCagraIndexParams_t* params)
 
     cuvsError_t cuvsCagraIndexParamsDestroy(cuvsCagraIndexParams_t index)
+
+    cuvsError_t cuvsCagraSearchParamsSetTraversal(
+        cuvsCagraSearchParams_t params,
+        uint32_t kind,
+        const void* data,
+        uint32_t row_bytes,
+        float scale,
+        const float* row_scales)
+
+    cuvsError_t cuvsCagraSearchParamsSetTraversalInt8(
+        cuvsCagraSearchParams_t params,
+        uint32_t flags,
+        const float* dim_scales)
 
     cuvsError_t cuvsCagraSearchParamsCreate(cuvsCagraSearchParams_t* params)
 

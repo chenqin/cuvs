@@ -34,6 +34,11 @@ void composite_index<T, IdxT, OutputIdxT>::search(
     return;
   }
 
+  // The codes are those of one dataset, and every child index has its own.
+  RAFT_EXPECTS(
+    params.traversal == cuvs::neighbors::cagra::traversal_codes::DATASET,
+    "search_params::traversal is not supported for a composite index of several indexes");
+
   size_t num_queries = queries.extent(0);
   size_t K           = neighbors.extent(1);
   size_t num_indices = children_.size();

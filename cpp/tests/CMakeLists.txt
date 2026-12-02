@@ -277,6 +277,13 @@ ConfigureTest(
 )
 
 ConfigureTest(
+  NAME NEIGHBORS_ANN_CAGRA_QUANTIZED_TRAVERSAL_TEST
+  PATH neighbors/ann_cagra/test_quantized_traversal.cu
+  GPUS 1
+  PERCENT 100
+)
+
+ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_HELPERS_TEST
   PATH neighbors/ann_cagra/test_optimize_uint32_t.cu neighbors/ann_cagra/test_batch_load_iterator.cu
        neighbors/ann_cagra/test_serialize_dataset_layouts.cu

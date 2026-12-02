@@ -226,6 +226,10 @@ void search(raft::resources const& res,
   RAFT_EXPECTS(search_params.query_bitsets == nullptr,
                "tiered_index::search does not support search_params::query_bitsets; use direct "
                "cagra::search instead.");
+  // The brute-force search of the rows that are not in the CAGRA index yet has no codes.
+  RAFT_EXPECTS(search_params.traversal == cagra::traversal_codes::DATASET,
+               "tiered_index::search does not support search_params::traversal; use direct "
+               "cagra::search instead.");
   std::shared_lock<std::shared_mutex> lock(index.ann_mutex);
   index.state->search(
     res, search_params, cagra::search, queries, neighbors, distances, sample_filter);
@@ -243,6 +247,10 @@ void search(raft::resources const& res,
   // in the CAGRA index yet would apply the bitset of `sample_filter` to every query instead.
   RAFT_EXPECTS(search_params.query_bitsets == nullptr,
                "tiered_index::search does not support search_params::query_bitsets; use direct "
+               "cagra::search instead.");
+  // The brute-force search of the rows that are not in the CAGRA index yet has no codes.
+  RAFT_EXPECTS(search_params.traversal == cagra::traversal_codes::DATASET,
+               "tiered_index::search does not support search_params::traversal; use direct "
                "cagra::search instead.");
   std::shared_lock<std::shared_mutex> lock(index.ann_mutex);
   if (!index.state->ann_index) {
