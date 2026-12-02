@@ -9,6 +9,7 @@
 #include <cuvs/neighbors/common.hpp>
 
 #include <raft/core/device_resources_snmg.hpp>
+#include <raft/core/error.hpp>
 #include <raft/core/host_mdspan.hpp>
 
 #include <algorithm>
@@ -89,5 +90,50 @@ class mg_cagra_padded_host_test : public ::testing::Test {
 TEST_F(mg_cagra_padded_host_test, aligned_rows_are_viewed) { this->run(8); }
 
 TEST_F(mg_cagra_padded_host_test, unaligned_rows_take_the_padded_width) { this->run(7); }
+
+// The codes of search_params::traversal are on one device, and every rank searches with the same
+// parameters, so a multi-GPU search must reject them.
+TEST(mg_cagra, rejects_traversal_codes)
+{
+  raft::device_resources_snmg clique;
+  constexpr int64_t n_rows = 1000, dim = 16, n_queries = 4, k = 1;
+  std::mt19937 rng(123);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  std::vector<float> rows(n_rows * dim);
+  for (auto& v : rows) {
+    v = dist(rng);
+  }
+  auto dataset =
+    raft::make_host_matrix_view<const float, int64_t, raft::row_major>(rows.data(), n_rows, dim);
+  std::vector<int64_t> neighbors(n_queries * k);
+  std::vector<float> distances(n_queries * k);
+
+  for (auto mode : {REPLICATED, SHARDED}) {
+    cuvs::neighbors::mg_index_params<cagra::index_params> params;
+    params.mode                      = mode;
+    params.graph_degree              = 32;
+    params.intermediate_graph_degree = 64;
+    auto index =
+      cagra::build(clique, params, cuvs::neighbors::make_host_padded_dataset_view(dataset));
+    auto search = [&](mg_search_params<cagra::search_params> const& search_params) {
+      cagra::search(clique,
+                    index,
+                    search_params,
+                    raft::make_host_matrix_view<const float, int64_t, raft::row_major>(
+                      rows.data(), n_queries, dim),
+                    raft::make_host_matrix_view<int64_t, int64_t, raft::row_major>(
+                      neighbors.data(), n_queries, k),
+                    raft::make_host_matrix_view<float, int64_t, raft::row_major>(
+                      distances.data(), n_queries, k));
+    };
+    mg_search_params<cagra::search_params> search_params;
+    EXPECT_NO_THROW(search(search_params));
+    // The codes are never read: the search is rejected first.
+    search_params.traversal           = cagra::traversal_codes::INT8;
+    search_params.traversal_data      = rows.data();
+    search_params.traversal_row_bytes = dim;
+    EXPECT_THROW(search(search_params), raft::logic_error);
+  }
+}
 
 }  // namespace cuvs::neighbors::mg

@@ -70,8 +70,34 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
   /// Standard codebook: workspace fragments always use `pq_bits=0`, `pq_len=0`.
   template <typename CB                                                  = CodebookTag,
             std::enable_if_t<std::is_same_v<CB, tag_codebook_none>, int> = 0>
-  void add_setup_workspace_device_function(uint32_t team_size, uint32_t dataset_block_dim)
+  void add_setup_workspace_device_function(uint32_t team_size,
+                                           uint32_t dataset_block_dim,
+                                           uint32_t traversal_bits = 0,
+                                           uint32_t traversal_len  = 0)
   {
+    // INT8 traversal (pq_bits 8, pq_len 2, no codebook): its own setup puts an int8 query in
+    // shared memory. FP8 / NVFP4 traversals use the standard (FP32 query) setup.
+    if (traversal_bits == 8 && traversal_len == 2) {
+      if constexpr (std::is_same_v<DataTag, cuvs::neighbors::detail::tag_h> &&
+                    std::is_same_v<QueryTag, cuvs::neighbors::detail::tag_f>) {
+        dispatch_cagra_standard_team_dim(
+          team_size, dataset_block_dim, [&]<uint32_t TeamSz, uint32_t Dim>() {
+            this->add_static_fragment<fragment_tag_setup_workspace<DataTag,
+                                                                   IndexTag,
+                                                                   DistanceTag,
+                                                                   QueryTag,
+                                                                   CodebookTag,
+                                                                   TeamSz,
+                                                                   Dim,
+                                                                   8u,
+                                                                   2u,
+                                                                   tag_smem_f16>>();
+          });
+        return;
+      } else {
+        RAFT_FAIL("CAGRA INT8 traversal needs an FP16 dataset");
+      }
+    }
     auto add = [&]<uint32_t TeamSz, uint32_t Dim, uint32_t PqBitsV, uint32_t PqLenV>() {
       this->add_static_fragment<fragment_tag_setup_workspace<DataTag,
                                                              IndexTag,
@@ -131,8 +157,63 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
             std::enable_if_t<std::is_same_v<CB, tag_codebook_none>, int> = 0>
   void add_compute_distance_device_function(cuvs::distance::DistanceType metric,
                                             uint32_t team_size,
-                                            uint32_t dataset_block_dim)
+                                            uint32_t dataset_block_dim,
+                                            uint32_t traversal_bits = 0,
+                                            uint32_t traversal_len  = 1)
   {
+    // Quantized traversal (search_params::traversal) of an FP16 dataset: the descriptor is the
+    // standard one with pq_bits 8 (FP8 E4M3) or 4 (NVFP4) and pq_len 1; only L2 is built.
+    if (traversal_bits != 0) {
+      if constexpr (std::is_same_v<DataTag, cuvs::neighbors::detail::tag_h> &&
+                    std::is_same_v<QueryTag, cuvs::neighbors::detail::tag_f>) {
+        RAFT_EXPECTS(metric == cuvs::distance::DistanceType::L2Expanded ||
+                       metric == cuvs::distance::DistanceType::L2Unexpanded,
+                     "CAGRA quantized traversal supports only L2 metrics");
+        RAFT_EXPECTS(traversal_bits == 8 || traversal_bits == 4,
+                     "CAGRA quantized traversal: unknown code width %u",
+                     static_cast<unsigned>(traversal_bits));
+        dispatch_cagra_standard_team_dim(
+          team_size, dataset_block_dim, [&]<uint32_t TeamSz, uint32_t Dim>() {
+            if (traversal_bits == 8 && traversal_len == 2) {
+              this->add_static_fragment<fragment_tag_compute_distance<DataTag,
+                                                                      IndexTag,
+                                                                      DistanceTag,
+                                                                      QueryTag,
+                                                                      CodebookTag,
+                                                                      TeamSz,
+                                                                      Dim,
+                                                                      8u,
+                                                                      2u,
+                                                                      tag_smem_f16>>();
+            } else if (traversal_bits == 8) {
+              this->add_static_fragment<fragment_tag_compute_distance<DataTag,
+                                                                      IndexTag,
+                                                                      DistanceTag,
+                                                                      QueryTag,
+                                                                      CodebookTag,
+                                                                      TeamSz,
+                                                                      Dim,
+                                                                      8u,
+                                                                      1u,
+                                                                      tag_smem_f16>>();
+            } else {
+              this->add_static_fragment<fragment_tag_compute_distance<DataTag,
+                                                                      IndexTag,
+                                                                      DistanceTag,
+                                                                      QueryTag,
+                                                                      CodebookTag,
+                                                                      TeamSz,
+                                                                      Dim,
+                                                                      4u,
+                                                                      1u,
+                                                                      tag_smem_f16>>();
+            }
+          });
+        return;
+      } else {
+        RAFT_FAIL("CAGRA quantized traversal needs an FP16 dataset");
+      }
+    }
     add_dist_op_device_function(metric);
     add_normalization_device_function(metric, team_size, dataset_block_dim);
     auto add = [&]<uint32_t TeamSz, uint32_t Dim, uint32_t PqBitsV, uint32_t PqLenV>() {

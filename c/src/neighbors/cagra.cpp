@@ -1502,6 +1502,13 @@ void convert_c_search_params(cuvsCagraSearchParams params,
   out->filter_expansion =
     static_cast<cuvs::neighbors::cagra::filter_expansion_mode>(params.filter_expansion);
   out->query_bitsets = reinterpret_cast<const uint32_t* const*>(params.query_bitsets);
+  out->traversal      = static_cast<cuvs::neighbors::cagra::traversal_codes>(params.traversal);
+  out->traversal_data = reinterpret_cast<const void*>(params.traversal_data);
+  out->traversal_row_scales = reinterpret_cast<const float*>(params.traversal_row_scales);
+  out->traversal_row_bytes  = params.traversal_row_bytes;
+  out->traversal_scale      = params.traversal_scale;
+  out->traversal_flags      = params.traversal_flags;
+  out->traversal_dim_scales = reinterpret_cast<const float*>(params.traversal_dim_scales);
 }
 
 void* cagra_c_api_index_ptr(cuvsCagraIndex const* idx)
@@ -2427,7 +2434,58 @@ extern "C" cuvsError_t cuvsCagraSearchParamsCreate(cuvsCagraSearchParams_t* para
       .filtering_rate          = 0.0,
       .filter_expansion        = CUVS_CAGRA_FILTER_SCORE_ALL,
       .query_bitsets           = 0,
+      .traversal               = CUVS_CAGRA_TRAVERSAL_DATASET,
+      .traversal_data          = 0,
+      .traversal_row_scales    = 0,
+      .traversal_row_bytes     = 0,
+      .traversal_scale         = 1.0f,
+      .traversal_flags         = 0,
+      .traversal_dim_scales    = 0,
     };
+  });
+}
+
+extern "C" cuvsError_t cuvsCagraSearchParamsSetTraversal(cuvsCagraSearchParams_t params,
+                                                         uint32_t kind,
+                                                         const void* data,
+                                                         uint32_t row_bytes,
+                                                         float scale,
+                                                         const float* row_scales)
+{
+  return cuvs::core::translate_exceptions([=] {
+    RAFT_EXPECTS(params != nullptr, "cuvsCagraSearchParamsSetTraversal: null params");
+    RAFT_EXPECTS(kind <= CUVS_CAGRA_TRAVERSAL_INT8,
+                 "cuvsCagraSearchParamsSetTraversal: unknown kind %u",
+                 kind);
+    RAFT_EXPECTS(kind == CUVS_CAGRA_TRAVERSAL_DATASET || (data != nullptr && row_bytes > 0),
+                 "cuvsCagraSearchParamsSetTraversal: codes need an address and "
+                 "a row size");
+    params->traversal            = kind;
+    params->traversal_data       = reinterpret_cast<uintptr_t>(data);
+    params->traversal_row_bytes  = row_bytes;
+    params->traversal_scale      = scale;
+    params->traversal_row_scales = reinterpret_cast<uintptr_t>(row_scales);
+    if (kind != CUVS_CAGRA_TRAVERSAL_INT8) {
+      params->traversal_flags      = 0;
+      params->traversal_dim_scales = 0;
+    }
+  });
+}
+
+extern "C" cuvsError_t cuvsCagraSearchParamsSetTraversalInt8(cuvsCagraSearchParams_t params,
+                                                             uint32_t flags,
+                                                             const float* dim_scales)
+{
+  return cuvs::core::translate_exceptions([=] {
+    RAFT_EXPECTS(params != nullptr, "cuvsCagraSearchParamsSetTraversalInt8: null params");
+    RAFT_EXPECTS((flags & ~CUVS_CAGRA_TRAVERSAL_INT8_CONSTANT_NORM) == 0,
+                 "cuvsCagraSearchParamsSetTraversalInt8: unknown flags %u",
+                 flags);
+    RAFT_EXPECTS(dim_scales == nullptr || (flags & CUVS_CAGRA_TRAVERSAL_INT8_CONSTANT_NORM) != 0,
+                 "cuvsCagraSearchParamsSetTraversalInt8: dimension scales need "
+                 "CUVS_CAGRA_TRAVERSAL_INT8_CONSTANT_NORM");
+    params->traversal_flags      = flags;
+    params->traversal_dim_scales = reinterpret_cast<uintptr_t>(dim_scales);
   });
 }
 

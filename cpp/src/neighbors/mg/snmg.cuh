@@ -619,6 +619,15 @@ void search(const raft::resources& clique,
   int64_t n_cols      = queries.extent(1);
   int64_t n_neighbors = neighbors.extent(1);
 
+  if constexpr (std::is_same<AnnIndexType, cagra::device_padded_index<T, IdxT>>::value ||
+                std::is_same<AnnIndexType, cagra::device_standard_index<T, IdxT>>::value) {
+    // Every rank searches with the same parameters, and the codes are on one device.
+    const auto* cagra_search_params =
+      static_cast<const cuvs::neighbors::mg_search_params<cagra::search_params>*>(search_params);
+    RAFT_EXPECTS(cagra_search_params->traversal == cagra::traversal_codes::DATASET,
+                 "search_params::traversal is not supported for multi-GPU search");
+  }
+
   int64_t n_rows_per_batch = -1;
   if (index.mode_ == REPLICATED) {
     cuvs::neighbors::replicated_search_mode search_mode;

@@ -15,6 +15,9 @@
 #include "../device_memory_ops.hpp"
 
 #include <raft/util/integer_utils.hpp>
+
+#include <cuda_fp8.h>
+
 #include <type_traits>
 
 namespace cuvs::neighbors::cagra::detail {
@@ -257,6 +260,123 @@ _RAFT_DEVICE __noinline__ auto compute_distance_vpq_impl(
     args.smem_ws_ptr);
 }
 
+/*
+ * Quantized traversal (search_params::traversal): the standard descriptor of the FP16 dataset,
+ * with extra_ptr1 pointing at the codes, extra_word1 their row pitch in bytes, extra_word2 the
+ * FP32 scale's bits and extra_ptr2 the optional FP32 row scales (FP8). L2 only. A team's thread
+ * takes 16 dimensions at a time, so a team of T covers 16 T dimensions per step; the query is
+ * the standard FP32 workspace (zero past dim up to a multiple of the block dimension).
+ */
+RAFT_DEVICE_INLINE_FUNCTION void ldg_cg_u64(uint2& x, const void* addr)
+{
+  asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];" : "=r"(x.x), "=r"(x.y) : "l"(addr));
+}
+
+RAFT_DEVICE_INLINE_FUNCTION auto ldg_cg_u8(const void* addr) -> uint32_t
+{
+  uint32_t x;
+  asm volatile("ld.global.cg.u8 %0, [%1];" : "=r"(x) : "l"(addr));
+  return x;
+}
+
+RAFT_DEVICE_INLINE_FUNCTION auto e4m3_to_float(uint32_t code) -> float
+{
+  __half_raw h = __nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(code & 0xffu), __NV_E4M3);
+  return __half2float(__half(h));
+}
+
+template <typename DescriptorT>
+_RAFT_DEVICE __noinline__ auto compute_distance_fp8_impl(
+  const typename DescriptorT::args_t args, const typename DescriptorT::INDEX_T dataset_index) ->
+  typename DescriptorT::DISTANCE_T
+{
+  using DISTANCE_T                = typename DescriptorT::DISTANCE_T;
+  constexpr auto kTeamSize        = DescriptorT::kTeamSize;
+  constexpr auto kDatasetBlockDim = DescriptorT::kDatasetBlockDim;
+  constexpr auto kStdVlen =
+    device::get_vlen<typename DescriptorT::LOAD_T, typename DescriptorT::DATA_T>();
+  const auto* row = reinterpret_cast<const uint8_t*>(args.extra_ptr1) +
+                    static_cast<uint64_t>(args.extra_word1) * dataset_index;
+  float scale = __uint_as_float(args.extra_word2);
+  if (args.extra_ptr2 != nullptr) {
+    scale *= __ldg(reinterpret_cast<const float*>(args.extra_ptr2) + dataset_index);
+  }
+  const uint32_t dim = args.dim;
+  DISTANCE_T r       = 0;
+  for (uint32_t e0 = (threadIdx.x % kTeamSize) * 16; e0 < dim; e0 += kTeamSize * 16) {
+    uint4 w;
+    device::ldg_cg(w, reinterpret_cast<const uint4*>(row + e0));
+    const uint32_t words[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+    for (uint32_t i = 0; i < 4; i++) {
+#pragma unroll
+      for (uint32_t h = 0; h < 2; h++) {
+        __half2_raw pair = __nv_cvt_fp8x2_to_halfraw2(
+          static_cast<__nv_fp8x2_storage_t>((words[i] >> (16 * h)) & 0xffffu), __NV_E4M3);
+        const float2 v   = __half22float2(__half2(pair));
+        const uint32_t k = e0 + 4 * i + 2 * h;
+        float q0, q1;
+        device::lds(q0,
+                    args.smem_ws_ptr +
+                      sizeof(float) * device::swizzling<kDatasetBlockDim, kStdVlen * kTeamSize>(k));
+        device::lds(
+          q1,
+          args.smem_ws_ptr +
+            sizeof(float) * device::swizzling<kDatasetBlockDim, kStdVlen * kTeamSize>(k + 1));
+        const float d0 = fmaf(-scale, v.x, q0);
+        const float d1 = fmaf(-scale, v.y, q1);
+        r              = fmaf(d0, d0, r);
+        r              = fmaf(d1, d1, r);
+      }
+    }
+  }
+  return r;
+}
+
+template <typename DescriptorT>
+_RAFT_DEVICE __noinline__ auto compute_distance_nvfp4_impl(
+  const typename DescriptorT::args_t args, const typename DescriptorT::INDEX_T dataset_index) ->
+  typename DescriptorT::DISTANCE_T
+{
+  using DISTANCE_T                = typename DescriptorT::DISTANCE_T;
+  constexpr auto kTeamSize        = DescriptorT::kTeamSize;
+  constexpr auto kDatasetBlockDim = DescriptorT::kDatasetBlockDim;
+  constexpr auto kStdVlen =
+    device::get_vlen<typename DescriptorT::LOAD_T, typename DescriptorT::DATA_T>();
+  // |E2M1| * 2 for the codes 0..7: 0, 1, 2, 3, 4, 6, 8, 12, a nibble each.
+  constexpr uint32_t kE2m1Twice = 0xC8643210u;
+  const auto* row               = reinterpret_cast<const uint8_t*>(args.extra_ptr1) +
+                    static_cast<uint64_t>(args.extra_word1) * dataset_index;
+  const float scale    = __uint_as_float(args.extra_word2) * 0.5f;
+  const uint32_t dim   = args.dim;
+  const uint32_t nblk  = (dim + 15) / 16;
+  const uint8_t* bscal = row + 8 * nblk;
+  DISTANCE_T r         = 0;
+  for (uint32_t b = threadIdx.x % kTeamSize; b < nblk; b += kTeamSize) {
+    uint2 w;
+    ldg_cg_u64(w, row + 8 * b);
+    const float s           = scale * e4m3_to_float(ldg_cg_u8(bscal + b));
+    const uint32_t words[2] = {w.x, w.y};
+#pragma unroll
+    for (uint32_t i = 0; i < 2; i++) {
+#pragma unroll
+      for (uint32_t j = 0; j < 8; j++) {
+        const uint32_t n  = (words[i] >> (4 * j)) & 0xfu;
+        const int32_t mag = static_cast<int32_t>((kE2m1Twice >> (4 * (n & 7u))) & 0xfu);
+        const float v     = static_cast<float>((n & 8u) ? -mag : mag);
+        const uint32_t k  = 16 * b + 8 * i + j;
+        float q;
+        device::lds(q,
+                    args.smem_ws_ptr +
+                      sizeof(float) * device::swizzling<kDatasetBlockDim, kStdVlen * kTeamSize>(k));
+        const float d = fmaf(-s, v, q);
+        r             = fmaf(d, d, r);
+      }
+    }
+  }
+  return r;
+}
+
 template <uint32_t TeamSize,
           uint32_t DatasetBlockDim,
           uint32_t PQ_BITS,
@@ -275,6 +395,14 @@ __device__ DistanceT compute_distance_impl(
     using desc_t =
       standard_dataset_descriptor_t<TeamSize, DatasetBlockDim, DataT, IndexT, DistanceT, QueryT>;
     return compute_distance_standard_impl<desc_t>(args, dataset_index);
+  } else if constexpr (PQ_BITS == 8 && PQ_LEN == 1 && std::is_same_v<CodebookT, void>) {
+    using desc_t =
+      standard_dataset_descriptor_t<TeamSize, DatasetBlockDim, DataT, IndexT, DistanceT, QueryT>;
+    return compute_distance_fp8_impl<desc_t>(args, dataset_index);
+  } else if constexpr (PQ_BITS == 4 && PQ_LEN == 1 && std::is_same_v<CodebookT, void>) {
+    using desc_t =
+      standard_dataset_descriptor_t<TeamSize, DatasetBlockDim, DataT, IndexT, DistanceT, QueryT>;
+    return compute_distance_nvfp4_impl<desc_t>(args, dataset_index);
   } else if constexpr (PQ_BITS > 0 && PQ_LEN > 0 && std::is_same_v<CodebookT, half> &&
                        std::is_same_v<QueryT, half>) {
     using desc_t = cagra_q_dataset_descriptor_t<TeamSize,

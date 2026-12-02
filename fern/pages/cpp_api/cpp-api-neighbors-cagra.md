@@ -31,6 +31,29 @@ enum class search_algo {
 | `MULTI_KERNEL` | `2` |
 | `AUTO` | `100` |
 
+<a id="neighbors-cagra-traversal-codes"></a>
+### neighbors::cagra::traversal_codes
+
+Which vectors a search computes its distances from (see `search_params::traversal`)
+
+```cpp
+enum class traversal_codes : uint32_t {
+  DATASET = 0,
+  FP8_E4M3 = 1,
+  NVFP4 = 2,
+  INT8 = 3
+};
+```
+
+**Values**
+
+| Name | Value |
+| --- | --- |
+| `DATASET` | `0` |
+| `FP8_E4M3` | `1` |
+| `NVFP4` | `2` |
+| `INT8` | `3` |
+
 <a id="neighbors-cagra-filter-expansion-mode"></a>
 ### neighbors::cagra::filter_expansion_mode
 

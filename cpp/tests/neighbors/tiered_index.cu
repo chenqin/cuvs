@@ -275,4 +275,37 @@ TEST(TieredIndexCagra, RejectsQueryBitsets)
   EXPECT_THROW(search(res, search_params, index, queries, neighbors.view(), distances.view()),
                raft::logic_error);
 }
+
+// The codes of search_params::traversal would only apply to the CAGRA tier, and the index holds
+// FP32 rows, so tiered_index::search must reject them, also while all the rows are in the
+// brute-force tier.
+TEST(TieredIndexCagra, RejectsTraversalCodes)
+{
+  raft::resources res;
+  // Not a multiple of 4: tiered_index::search of a standard index with a CAGRA tier makes a padded
+  // copy of the rows, which throws when they do not need padding.
+  constexpr int64_t n_rows = 64, dim = 15, n_queries = 2, k = 4;
+  auto database = raft::make_device_matrix<float, int64_t>(res, n_rows, dim);
+  raft::random::RngState r(42ULL);
+  raft::random::normal(res, r, database.data_handle(), n_rows * dim, 0.1f, 2.0f);
+
+  auto queries =
+    raft::make_device_matrix_view<const float, int64_t>(database.data_handle(), n_queries, dim);
+  auto neighbors = raft::make_device_matrix<int64_t, int64_t>(res, n_queries, k);
+  auto distances = raft::make_device_matrix<float, int64_t>(res, n_queries, k);
+
+  for (int64_t min_ann_rows : {n_rows / 2, 2 * n_rows}) {
+    index_params<cagra::index_params> build_params;
+    build_params.min_ann_rows = min_ann_rows;
+    auto index                = build(res, build_params, raft::make_const_mdspan(database.view()));
+    cagra::search_params search_params;
+    EXPECT_NO_THROW(search(res, search_params, index, queries, neighbors.view(), distances.view()));
+    // The codes are never read: the search is rejected first.
+    search_params.traversal           = cagra::traversal_codes::INT8;
+    search_params.traversal_data      = database.data_handle();
+    search_params.traversal_row_bytes = 16;
+    EXPECT_THROW(search(res, search_params, index, queries, neighbors.view(), distances.view()),
+                 raft::logic_error);
+  }
+}
 }  // namespace cuvs::neighbors::tiered_index

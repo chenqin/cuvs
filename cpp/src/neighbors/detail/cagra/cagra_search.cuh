@@ -6,6 +6,7 @@
 #pragma once
 
 #include "../../../core/nvtx.hpp"
+#include "compute_distance_quantized.hpp"
 #include "factory.cuh"
 #include "sample_filter_utils.cuh"
 #include "search_multi_cta.cuh"
@@ -224,6 +225,27 @@ void search_main(raft::resources const& res,
                    index.dataset_norms().has_value(),
                  "Dataset norms must be provided for CosineExpanded metric");
 
+    if (params.traversal != traversal_codes::DATASET) {
+      // Walk the given codes instead of the dataset (search_params::traversal).
+      if constexpr (std::is_same_v<T, half> && std::is_same_v<DistanceT, float>) {
+        auto desc = quantized_descriptor_init_with_cache(
+          res, params, uint32_t(row_dataset.n_rows()), row_dataset.dim(), index.metric());
+        search_main_core<T, graph_idx_type, DistanceT, CagraSampleFilterT, IdxT, OutputIdxT>(
+          res,
+          params,
+          desc,
+          index.graph(),
+          index.source_indices(),
+          queries,
+          neighbors,
+          distances,
+          query_logical_dim,
+          sample_filter);
+        return;
+      } else {
+        RAFT_FAIL("CAGRA quantized traversal needs an FP16 index");
+      }
+    }
     const float* dataset_norms_ptr = nullptr;
     if (index.metric() == cuvs::distance::DistanceType::CosineExpanded) {
       dataset_norms_ptr = index.dataset_norms().value().data_handle();
@@ -248,6 +270,8 @@ void search_main(raft::resources const& res,
       "Attempted to search without a dataset. Please call "
       "cagra::update_dataset(res, std::move(index), dataset) first.");
   } else if constexpr (cuvs::neighbors::is_device_vpq_f16_dataset_view_v<DatasetViewT>) {
+    RAFT_EXPECTS(params.traversal == traversal_codes::DATASET,
+                 "search_params::traversal is not supported for VPQ-compressed indexes");
     auto const& vv = index.dataset();
     if (params.smem_dtype == cuvs::neighbors::cagra::internal_dtype::E5M2 &&
         raft::getComputeCapability().first < 9) {
@@ -374,6 +398,9 @@ void search_multi_partition(
   // by the filtering rate, as SCORE_ALL requires.
   RAFT_EXPECTS(params.query_bitsets == nullptr,
                "search_params::query_bitsets is not supported for multi-partition search");
+  // The codes are those of one dataset, and every partition has its own.
+  RAFT_EXPECTS(params.traversal == traversal_codes::DATASET,
+               "search_params::traversal is not supported for multi-partition search");
   params.filter_expansion = filter_expansion_mode::SCORE_ALL;
 
   // The index type in this signature pins the dataset view to the default, so every partition is

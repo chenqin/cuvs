@@ -55,6 +55,25 @@ enum class hash_mode { HASH = 0, SMALL = 1, AUTO = 100 };
 enum class internal_dtype { F16 = 0, E5M2 = 1 };
 
 /**
+ * @brief Which vectors a search computes its distances from (see `search_params::traversal`)
+ */
+enum class traversal_codes : uint32_t {
+  /** The index's dataset. */
+  DATASET = 0,
+  /** Per-dimension E4M3 codes with an FP32 scale per index (and optionally per row). */
+  FP8_E4M3 = 1,
+  /** E2M1 codes with an E4M3 scale per 16 dimensions and an FP32 scale per index. */
+  NVFP4 = 2,
+  /** Signed int8 codes per dimension with an FP32 scale per index (and optionally per row). */
+  INT8 = 3
+};
+
+/**
+ * Bit of `search_params::traversal_flags` for `traversal_codes::INT8`: every row has the same norm.
+ */
+inline constexpr uint32_t kTraversalInt8ConstantNorm = 1u;
+
+/**
  * @brief How a filtered CAGRA search traverses the graph
  *
  * - `SCORE_ALL`: The distance is computed for every neighbor of a parent node, whether or not it
@@ -216,6 +235,62 @@ struct search_params : cuvs::neighbors::search_params {
   /** Data type of the query vector and codebook table on shared memory. Currently, only VPQ
    * supports FP8. **/
   internal_dtype smem_dtype = internal_dtype::F16;
+
+  /**
+   * Codes the search walks instead of the index's dataset (an FP16 index with an L2 metric only;
+   * the dataset itself is not read). The search computes every distance, and returns, from the
+   * codes: rescore the results from the dataset for exact distances.
+   *
+   * Row `i` of the codes is the `traversal_row_bytes` bytes at `traversal_data + i *
+   * traversal_row_bytes`. `traversal_data` must be aligned to 16 bytes.
+   *
+   * - FP8_E4M3: one E4M3 code per dimension, zero past the dimensions up to the next multiple of
+   *   16. `traversal_row_bytes` is a multiple of 16. Value = code * traversal_scale (*
+   *   traversal_row_scales[i] when that pointer is given).
+   * - NVFP4: ceil(dim / 16) blocks of 8 bytes (16 E2M1 codes, the even dimension in the low nibble,
+   *   zero codes past the dimensions), then one E4M3 scale byte per block. `traversal_row_bytes` is
+   *   a multiple of 8. Value = code * block scale * traversal_scale.
+   * - INT8: one signed byte per dimension, zero past the dimensions up to the next multiple of 8.
+   *   `traversal_row_bytes` is a multiple of 8, and the index has at least 4 dimensions. Value =
+   *   code * traversal_scale (* traversal_row_scales[i] when that pointer is given). Each query is
+   *   quantized to int8 as well. See `traversal_flags` and `traversal_dim_scales` for its options.
+   *
+   * Only `cagra::search` of one uncompressed index supports the codes. Multi-partition search,
+   * multi-GPU search, VPQ-compressed indexes, tiered indexes and composite indexes of several
+   * indexes fail when this is not DATASET.
+   *
+   * The codes and the scales must reside on the device that the search runs on and must remain
+   * valid until the work that the search submits to the CUDA stream has completed or, with
+   * `persistent`, until the persistent kernel has stopped.
+   */
+  traversal_codes traversal = traversal_codes::DATASET;
+  /** Device address of the codes. */
+  const void* traversal_data = nullptr;
+  /** FP8_E4M3 and INT8: one FP32 scale per row in device memory, or null. */
+  const float* traversal_row_scales = nullptr;
+  /** Bytes from one row of the codes to the next. */
+  uint32_t traversal_row_bytes = 0;
+  /** FP32 scale of all the codes. */
+  float traversal_scale = 1.0f;
+  /**
+   * INT8 options (other kinds ignore them).
+   *
+   * - `kTraversalInt8ConstantNorm`: every row has the same norm, as the inner-product rows
+   *   augmented to L2 do, so the distance drops the rows' |x|^2 term. The order is unchanged, and
+   *   the returned distances are lower by that constant. The codes may then cover only the first
+   *   `traversal_row_bytes` dimensions; the query's dimensions past them must be zero.
+   */
+  uint32_t traversal_flags = 0;
+  /**
+   * INT8: one FP32 scale per dimension in device memory, or null. The value of code `c` of
+   * dimension `d` is then `c * traversal_dim_scales[d]` (times `traversal_scale` and the row scale)
+   * plus any per-dimension offset, which changes only a constant per query. Each query is scaled
+   * per dimension before it is quantized.
+   *
+   * Requires `kTraversalInt8ConstantNorm`, because the rows' |x|^2 term is computed from the codes
+   * without these scales.
+   */
+  const float* traversal_dim_scales = nullptr;
 };
 
 /**

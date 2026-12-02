@@ -1266,10 +1266,17 @@ pub struct cuvsCagraSearchParams {
     pub filtering_rate: f32,
     pub filter_expansion: cuvsCagraFilterExpansion,
     pub query_bitsets: usize,
+    pub traversal: u32,
+    pub traversal_data: usize,
+    pub traversal_row_scales: usize,
+    pub traversal_row_bytes: u32,
+    pub traversal_scale: f32,
+    pub traversal_flags: u32,
+    pub traversal_dim_scales: usize,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of cuvsCagraSearchParams"][::std::mem::size_of::<cuvsCagraSearchParams>() - 128usize];
+    ["Size of cuvsCagraSearchParams"][::std::mem::size_of::<cuvsCagraSearchParams>() - 176usize];
     ["Alignment of cuvsCagraSearchParams"]
         [::std::mem::align_of::<cuvsCagraSearchParams>() - 8usize];
     ["Offset of field: cuvsCagraSearchParams::max_queries"]
@@ -1310,8 +1317,41 @@ const _: () = {
         [::std::mem::offset_of!(cuvsCagraSearchParams, filter_expansion) - 112usize];
     ["Offset of field: cuvsCagraSearchParams::query_bitsets"]
         [::std::mem::offset_of!(cuvsCagraSearchParams, query_bitsets) - 120usize];
+    ["Offset of field: cuvsCagraSearchParams::traversal"]
+        [::std::mem::offset_of!(cuvsCagraSearchParams, traversal) - 128usize];
+    ["Offset of field: cuvsCagraSearchParams::traversal_data"]
+        [::std::mem::offset_of!(cuvsCagraSearchParams, traversal_data) - 136usize];
+    ["Offset of field: cuvsCagraSearchParams::traversal_row_scales"]
+        [::std::mem::offset_of!(cuvsCagraSearchParams, traversal_row_scales) - 144usize];
+    ["Offset of field: cuvsCagraSearchParams::traversal_row_bytes"]
+        [::std::mem::offset_of!(cuvsCagraSearchParams, traversal_row_bytes) - 152usize];
+    ["Offset of field: cuvsCagraSearchParams::traversal_scale"]
+        [::std::mem::offset_of!(cuvsCagraSearchParams, traversal_scale) - 156usize];
+    ["Offset of field: cuvsCagraSearchParams::traversal_flags"]
+        [::std::mem::offset_of!(cuvsCagraSearchParams, traversal_flags) - 160usize];
+    ["Offset of field: cuvsCagraSearchParams::traversal_dim_scales"]
+        [::std::mem::offset_of!(cuvsCagraSearchParams, traversal_dim_scales) - 168usize];
 };
 pub type cuvsCagraSearchParams_t = *mut cuvsCagraSearchParams;
+unsafe extern "C" {
+    #[must_use]
+    pub fn cuvsCagraSearchParamsSetTraversal(
+        params: cuvsCagraSearchParams_t,
+        kind: u32,
+        data: *const ::std::os::raw::c_void,
+        row_bytes: u32,
+        scale: f32,
+        row_scales: *const f32,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    pub fn cuvsCagraSearchParamsSetTraversalInt8(
+        params: cuvsCagraSearchParams_t,
+        flags: u32,
+        dim_scales: *const f32,
+    ) -> cuvsError_t;
+}
 unsafe extern "C" {
     #[must_use]
     pub fn cuvsCagraSearchParamsCreate(params: *mut cuvsCagraSearchParams_t) -> cuvsError_t;

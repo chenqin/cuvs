@@ -211,6 +211,9 @@ struct dataset_descriptor_host {
   cuvs::neighbors::cagra::internal_dtype smem_dtype = cuvs::neighbors::cagra::internal_dtype::F16;
   // Codebook type is determined by DataT for VPQ (always half for now)
 
+  /** Identifies the codes of a quantized traversal (traversal_codes_key); 0 for the dataset. */
+  uint64_t codes_key = 0;
+
   struct state {
     using ready_t = std::tuple<dev_descriptor_t*, cuda::stream_ref>;
     using init_f  = std::tuple<std::function<void(dev_descriptor_t*, cuda::stream_ref)>, size_t>;

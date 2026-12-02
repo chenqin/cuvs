@@ -598,6 +598,13 @@ struct cuvsCagraSearchParams {
   float filtering_rate;
   enum cuvsCagraFilterExpansion filter_expansion;
   uintptr_t query_bitsets;
+  uint32_t traversal;
+  uintptr_t traversal_data;
+  uintptr_t traversal_row_scales;
+  uint32_t traversal_row_bytes;
+  float traversal_scale;
+  uint32_t traversal_flags;
+  uintptr_t traversal_dim_scales;
 };
 ```
 
@@ -624,6 +631,67 @@ struct cuvsCagraSearchParams {
 | `filtering_rate` | `float` | A parameter indicating the rate of nodes to be filtered-out, when filtering is used.<br /><br />The value must be greater than 0.0 and less than 1.0. When set to 0 (default), the filtering rate is automatically calculated when possible. For a BITSET filter, each cuvsCagraSearch call then counts the bits of the bitset and waits for the result, unless `filter_expansion` is CUVS_CAGRA_FILTER_PASSING_TWO_HOP, which does not use the rate. cuvsCagraSearchMultiPartition then counts the bits of the partition bitsets in every call. |
 | `filter_expansion` | [`enum cuvsCagraFilterExpansion`](/api-reference/c-api-neighbors-cagra#cuvscagrafilterexpansion) | How a filtered search traverses the graph (see `cuvsCagraFilterExpansion`).<br />Default: CUVS_CAGRA_FILTER_SCORE_ALL.<br /><br />CUVS_CAGRA_FILTER_PASSING_TWO_HOP is implemented by the MULTI_CTA algorithm only. It selects MULTI_CTA when `algo` is AUTO, unless `persistent` is set. The other algorithms ignore it and log a warning. cuvsCagraSearchParamsCreate leaves `algo` at SINGLE_CTA (0), so `algo` must be set to MULTI_CTA (or AUTO) for CUVS_CAGRA_FILTER_PASSING_TWO_HOP to take effect. cuvsCagraSearchMultiPartition always uses CUVS_CAGRA_FILTER_SCORE_ALL. The value has no effect on a search without a filter. |
 | `query_bitsets` | `uintptr_t` | Per-query filter bitsets for MULTI_CTA search. Not used when 0 (default).<br /><br />When not 0, this is the device address of an array with one pointer per query of the search call. Each pointer is the device address of the 32-bit words of the bitset for that query, with one bit per row of the index: row `i` passes the filter when bit `i % 32` of word `i / 32` is set. A null pointer leaves that query unfiltered. The bitset of the cuvsFilter passed to the search is not read, so queries with different filters can share one search call.<br /><br />Requirements:<br />- The cuvsFilter passed to the search must be a BITSET filter (standard 32-bit packing).<br />- `algo` must be MULTI_CTA or AUTO (cuvsCagraSearchParamsCreate leaves it at SINGLE_CTA). AUTO selects MULTI_CTA unless `persistent` is set. The search fails with any other algorithm.<br />- With CUVS_CAGRA_FILTER_SCORE_ALL, `filtering_rate` must be greater than 0, because it is not calculated from per-query bitsets. CUVS_CAGRA_FILTER_PASSING_TWO_HOP does not use it.<br />- cuvsCagraSearchMultiPartition and cuvsTieredIndexSearch do not support per-query bitsets and fail when this value is not 0.<br /><br />The array and the bitsets must reside on the device that the search runs on and must remain valid until the work that the search submits to the CUDA stream has completed (see cuvsStreamSync). |
+| `traversal` | `uint32_t` | Codes the search walks instead of the index's dataset: one of CUVS_CAGRA_TRAVERSAL_*, by default CUVS_CAGRA_TRAVERSAL_DATASET (the dataset). Set with cuvsCagraSearchParamsSetTraversal.<br /><br />The codes need an FP16 index with an L2 metric. Distances are computed, and returned, from the codes. cuvs::neighbors::cagra::search_params::traversal describes the row layouts. The codes and the scales must reside on the device that the search runs on and must remain valid until the work that the search submits to the CUDA stream has completed or, with `persistent`, until the persistent kernel has stopped.<br /><br />cuvsCagraSearchMultiPartition, cuvsTieredIndexSearch, multi-GPU search and VPQ-compressed indexes do not support the codes and fail when this value is not 0. |
+| `traversal_data` | `uintptr_t` | Device address of the codes, aligned to 16 bytes. |
+| `traversal_row_scales` | `uintptr_t` | Device address of one FP32 scale per row (FP8_E4M3 and INT8), or 0. |
+| `traversal_row_bytes` | `uint32_t` | Bytes from one row of the codes to the next. |
+| `traversal_scale` | `float` | FP32 scale of all the codes. |
+| `traversal_flags` | `uint32_t` | INT8 options (CUVS_CAGRA_TRAVERSAL_INT8_*). Set with cuvsCagraSearchParamsSetTraversalInt8. |
+| `traversal_dim_scales` | `uintptr_t` | Device address of one FP32 scale per dimension (INT8), or 0. Requires CUVS_CAGRA_TRAVERSAL_INT8_CONSTANT_NORM in `traversal_flags`. |
+
+<a id="cuvscagrasearchparamssettraversal"></a>
+### cuvsCagraSearchParamsSetTraversal
+
+Set the codes that a CAGRA search walks instead of the index's dataset
+
+```c
+cuvsError_t cuvsCagraSearchParamsSetTraversal(cuvsCagraSearchParams_t params,
+uint32_t kind,
+const void* data,
+uint32_t row_bytes,
+float scale,
+const float* row_scales);
+```
+
+See `cuvsCagraSearchParams::traversal`. This is a function so that a caller can look it up at run time. A `kind` other than CUVS_CAGRA_TRAVERSAL_INT8 also clears the INT8 options.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `params` | in | [`cuvsCagraSearchParams_t`](/api-reference/c-api-neighbors-cagra#cuvscagrasearchparams) | CAGRA search params to modify |
+| `kind` | in | `uint32_t` | CUVS_CAGRA_TRAVERSAL_*; CUVS_CAGRA_TRAVERSAL_DATASET selects the dataset |
+| `data` | in | `const void*` | device address of the codes, aligned to 16 bytes |
+| `row_bytes` | in | `uint32_t` | bytes from one row of the codes to the next |
+| `scale` | in | `float` | FP32 scale of all the codes |
+| `row_scales` | in | `const float*` | one FP32 scale per row in device memory (FP8_E4M3 and INT8), or NULL |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
+
+<a id="cuvscagrasearchparamssettraversalint8"></a>
+### cuvsCagraSearchParamsSetTraversalInt8
+
+Set the options of CUVS_CAGRA_TRAVERSAL_INT8
+
+```c
+cuvsError_t cuvsCagraSearchParamsSetTraversalInt8(cuvsCagraSearchParams_t params,
+uint32_t flags,
+const float* dim_scales);
+```
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `params` | in | [`cuvsCagraSearchParams_t`](/api-reference/c-api-neighbors-cagra#cuvscagrasearchparams) | CAGRA search params to modify |
+| `flags` | in | `uint32_t` | 0 or CUVS_CAGRA_TRAVERSAL_INT8_CONSTANT_NORM |
+| `dim_scales` | in | `const float*` | one FP32 scale per dimension in device memory, or NULL. Requires CUVS_CAGRA_TRAVERSAL_INT8_CONSTANT_NORM. |
+
+**Returns**
+
+[`cuvsError_t`](/api-reference/c-api-core-c-api#cuvserror-t)
 
 <a id="cuvscagrasearchparamscreate"></a>
 ### cuvsCagraSearchParamsCreate

@@ -1131,6 +1131,116 @@ TEST(CagraC, BuildSearchFilterExpansionAndQueryBitsets)
   cuvsResourcesDestroy(res);
 }
 
+// cuvsCagraSearchParamsSetTraversal and cuvsCagraSearchParamsSetTraversalInt8:
+// defaults, argument checks, and a search of an FP16 index that walks INT8
+// codes.
+TEST(CagraC, SearchInt8Traversal)
+{
+  cuvsResources_t res;
+  ASSERT_EQ(cuvsResourcesCreate(&res), CUVS_SUCCESS);
+  cudaStream_t stream;
+  ASSERT_EQ(cuvsStreamGet(res, &stream), CUVS_SUCCESS);
+
+  // Row i is 0 except for the value i / 16 in dimension 0, and its code is i
+  // times 1 / 16.
+  constexpr int64_t n_rows = 64, dim = 8, n_queries = 2, k = 1;
+  constexpr float scale = 1.0f / 16.0f;
+  std::vector<half> rows(n_rows * dim, __float2half(0.0f));
+  std::vector<int8_t> codes(n_rows * dim, 0);
+  for (int64_t i = 0; i < n_rows; i++) {
+    rows[i * dim]  = __float2half(i * scale);
+    codes[i * dim] = static_cast<int8_t>(i);
+  }
+  std::vector<half> host_queries(n_queries * dim, __float2half(0.0f));
+  host_queries[0]   = __float2half(5 * scale);
+  host_queries[dim] = __float2half(40 * scale);
+
+  rmm::device_uvector<half> rows_d(rows.size(), stream);
+  rmm::device_uvector<int8_t> codes_d(codes.size(), stream);
+  rmm::device_uvector<half> queries_d(host_queries.size(), stream);
+  rmm::device_uvector<uint32_t> neighbors_d(n_queries * k, stream);
+  rmm::device_uvector<float> distances_d(n_queries * k, stream);
+  raft::copy(rows_d.data(), rows.data(), rows.size(), stream);
+  raft::copy(codes_d.data(), codes.data(), codes.size(), stream);
+  raft::copy(queries_d.data(), host_queries.data(), host_queries.size(), stream);
+  auto rows_tensor      = make_device_matrix_tensor(rows_d.data(), n_rows, dim);
+  auto queries_tensor   = make_device_matrix_tensor(queries_d.data(), n_queries, dim);
+  auto neighbors_tensor = make_device_matrix_tensor(neighbors_d.data(), n_queries, k);
+  auto distances_tensor = make_device_matrix_tensor(distances_d.data(), n_queries, k);
+
+  cuvsCagraIndexParams_t build_params;
+  ASSERT_EQ(cuvsCagraIndexParamsCreate(&build_params), CUVS_SUCCESS);
+  set_small_dataset_build_params(build_params);
+  cuvsDataset_t padded_dataset;
+  // Rows of 8 FP16 values are 16 bytes wide, which is the row width that CAGRA search requires.
+  ASSERT_EQ(cuvsDatasetMakePaddedView(res, &rows_tensor, &padded_dataset), CUVS_SUCCESS)
+    << cuvsGetLastErrorText();
+  cuvsCagraIndex_t index;
+  ASSERT_EQ(cuvsCagraIndexCreate(&index), CUVS_SUCCESS);
+  ASSERT_EQ(cuvsCagraBuild(res, build_params, padded_dataset, index), CUVS_SUCCESS)
+    << cuvsGetLastErrorText();
+
+  cuvsCagraSearchParams_t params;
+  ASSERT_EQ(cuvsCagraSearchParamsCreate(&params), CUVS_SUCCESS);
+  EXPECT_EQ(params->traversal, (uint32_t)CUVS_CAGRA_TRAVERSAL_DATASET);
+  EXPECT_EQ(params->traversal_data, (uintptr_t)0);
+  EXPECT_EQ(params->traversal_scale, 1.0f);
+
+  // Argument checks; a rejected call leaves the parameters unchanged.
+  EXPECT_EQ(cuvsCagraSearchParamsSetTraversal(params, 4, codes_d.data(), dim, scale, nullptr),
+            CUVS_ERROR);
+  EXPECT_EQ(cuvsCagraSearchParamsSetTraversal(
+              params, CUVS_CAGRA_TRAVERSAL_INT8, nullptr, dim, scale, nullptr),
+            CUVS_ERROR);
+  EXPECT_EQ(cuvsCagraSearchParamsSetTraversalInt8(params, 2, nullptr), CUVS_ERROR);
+  const float* dim_scales = distances_d.data();  // only the address is used here
+  EXPECT_EQ(cuvsCagraSearchParamsSetTraversalInt8(params, 0, dim_scales), CUVS_ERROR);
+  EXPECT_EQ(params->traversal, (uint32_t)CUVS_CAGRA_TRAVERSAL_DATASET);
+  EXPECT_EQ(params->traversal_dim_scales, (uintptr_t)0);
+
+  // Another kind clears the INT8 options.
+  ASSERT_EQ(cuvsCagraSearchParamsSetTraversalInt8(
+              params, CUVS_CAGRA_TRAVERSAL_INT8_CONSTANT_NORM, dim_scales),
+            CUVS_SUCCESS);
+  EXPECT_EQ(params->traversal_dim_scales, (uintptr_t)dim_scales);
+  ASSERT_EQ(cuvsCagraSearchParamsSetTraversal(
+              params, CUVS_CAGRA_TRAVERSAL_DATASET, nullptr, 0, 1.0f, nullptr),
+            CUVS_SUCCESS);
+  EXPECT_EQ(params->traversal_flags, 0u);
+  EXPECT_EQ(params->traversal_dim_scales, (uintptr_t)0);
+
+  // The codes are doubled by the scale, so the distances show that they are
+  // read: query 0 is 5 / 16, between rows 2 and 3 of the codes, and query 1 is
+  // 40 / 16, row 20.
+  ASSERT_EQ(cuvsCagraSearchParamsSetTraversal(
+              params, CUVS_CAGRA_TRAVERSAL_INT8, codes_d.data(), dim, 2 * scale, nullptr),
+            CUVS_SUCCESS);
+  cuvsFilter no_filter{.addr = 0, .type = NO_FILTER};
+  ASSERT_EQ(cuvsCagraSearch(
+              res, params, index, &queries_tensor, &neighbors_tensor, &distances_tensor, no_filter),
+            CUVS_SUCCESS)
+    << cuvsGetLastErrorText();
+  std::vector<uint32_t> neighbors_h(n_queries * k);
+  std::vector<float> distances_h(n_queries * k);
+  raft::copy(neighbors_h.data(), neighbors_d.data(), neighbors_h.size(), stream);
+  raft::copy(distances_h.data(), distances_d.data(), distances_h.size(), stream);
+  ASSERT_EQ(cuvsStreamSync(res), CUVS_SUCCESS);
+  EXPECT_TRUE(neighbors_h[0] == 2 || neighbors_h[0] == 3) << neighbors_h[0];
+  EXPECT_NEAR(distances_h[0], scale * scale, 1e-4);
+  EXPECT_EQ(neighbors_h[1], 20u);
+  EXPECT_NEAR(distances_h[1], 0.0f, 1e-4);
+
+  free_tensor(rows_tensor);
+  free_tensor(queries_tensor);
+  free_tensor(neighbors_tensor);
+  free_tensor(distances_tensor);
+  cuvsCagraSearchParamsDestroy(params);
+  cuvsCagraIndexDestroy(index);
+  cuvsDatasetDestroy(padded_dataset);
+  cuvsCagraIndexParamsDestroy(build_params);
+  cuvsResourcesDestroy(res);
+}
+
 TEST(CagraC, BuildMergeSearch)
 {
   cuvsResources_t res;

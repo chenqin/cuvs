@@ -609,9 +609,94 @@ struct cuvsCagraSearchParams {
    * cuvsStreamSync).
    */
   uintptr_t query_bitsets;
+
+  /**
+   * Codes the search walks instead of the index's dataset: one of
+   * CUVS_CAGRA_TRAVERSAL_*, by default CUVS_CAGRA_TRAVERSAL_DATASET (the
+   * dataset). Set with cuvsCagraSearchParamsSetTraversal.
+   *
+   * The codes need an FP16 index with an L2 metric. Distances are computed, and
+   * returned, from the codes. cuvs::neighbors::cagra::search_params::traversal
+   * describes the row layouts. The codes and the scales must reside on the
+   * device that the search runs on and must remain valid until the work that
+   * the search submits to the CUDA stream has completed or, with `persistent`,
+   * until the persistent kernel has stopped.
+   *
+   * cuvsCagraSearchMultiPartition, cuvsTieredIndexSearch, multi-GPU search and
+   * VPQ-compressed indexes do not support the codes and fail when this value is
+   * not 0.
+   */
+  uint32_t traversal;
+  /** Device address of the codes, aligned to 16 bytes. */
+  uintptr_t traversal_data;
+  /** Device address of one FP32 scale per row (FP8_E4M3 and INT8), or 0. */
+  uintptr_t traversal_row_scales;
+  /** Bytes from one row of the codes to the next. */
+  uint32_t traversal_row_bytes;
+  /** FP32 scale of all the codes. */
+  float traversal_scale;
+  /** INT8 options (CUVS_CAGRA_TRAVERSAL_INT8_*). Set with
+   * cuvsCagraSearchParamsSetTraversalInt8. */
+  uint32_t traversal_flags;
+  /** Device address of one FP32 scale per dimension (INT8), or 0. Requires
+   * CUVS_CAGRA_TRAVERSAL_INT8_CONSTANT_NORM in `traversal_flags`. */
+  uintptr_t traversal_dim_scales;
 };
 
 typedef struct cuvsCagraSearchParams* cuvsCagraSearchParams_t;
+
+/** @brief Defined when cuvsCagraSearchParams has the `traversal` fields. */
+#define CUVS_CAGRA_HAS_QUANTIZED_TRAVERSAL 1
+
+/** Distances from the index's dataset. */
+#define CUVS_CAGRA_TRAVERSAL_DATASET 0
+/** Distances from per-dimension E4M3 codes. */
+#define CUVS_CAGRA_TRAVERSAL_FP8_E4M3 1
+/** Distances from E2M1 codes with an E4M3 scale per 16 dimensions. */
+#define CUVS_CAGRA_TRAVERSAL_NVFP4 2
+/** Distances from signed int8 codes per dimension (int8 query, dp4a). */
+#define CUVS_CAGRA_TRAVERSAL_INT8 3
+
+/** INT8 option: every row has the same norm, as inner-product rows augmented to
+ * L2 do; see cuvs::neighbors::cagra::search_params::traversal_flags. */
+#define CUVS_CAGRA_TRAVERSAL_INT8_CONSTANT_NORM 1u
+
+/**
+ * @brief Set the codes that a CAGRA search walks instead of the index's dataset
+ *
+ * See `cuvsCagraSearchParams::traversal`. This is a function so that a caller
+ * can look it up at run time. A `kind` other than CUVS_CAGRA_TRAVERSAL_INT8
+ * also clears the INT8 options.
+ *
+ * @param[in] params CAGRA search params to modify
+ * @param[in] kind CUVS_CAGRA_TRAVERSAL_*; CUVS_CAGRA_TRAVERSAL_DATASET selects
+ * the dataset
+ * @param[in] data device address of the codes, aligned to 16 bytes
+ * @param[in] row_bytes bytes from one row of the codes to the next
+ * @param[in] scale FP32 scale of all the codes
+ * @param[in] row_scales one FP32 scale per row in device memory (FP8_E4M3 and
+ * INT8), or NULL
+ * @return cuvsError_t
+ */
+CUVS_EXPORT cuvsError_t cuvsCagraSearchParamsSetTraversal(cuvsCagraSearchParams_t params,
+                                                          uint32_t kind,
+                                                          const void* data,
+                                                          uint32_t row_bytes,
+                                                          float scale,
+                                                          const float* row_scales);
+
+/**
+ * @brief Set the options of CUVS_CAGRA_TRAVERSAL_INT8
+ *
+ * @param[in] params CAGRA search params to modify
+ * @param[in] flags 0 or CUVS_CAGRA_TRAVERSAL_INT8_CONSTANT_NORM
+ * @param[in] dim_scales one FP32 scale per dimension in device memory, or NULL.
+ * Requires CUVS_CAGRA_TRAVERSAL_INT8_CONSTANT_NORM.
+ * @return cuvsError_t
+ */
+CUVS_EXPORT cuvsError_t cuvsCagraSearchParamsSetTraversalInt8(cuvsCagraSearchParams_t params,
+                                                              uint32_t flags,
+                                                              const float* dim_scales);
 
 /**
  * @brief Allocate CAGRA search params, and populate with default values
