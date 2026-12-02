@@ -262,10 +262,18 @@ void search(raft::resources const& res,
   auto storage = index.state->storage;
   auto vectors = raft::make_device_matrix_view<const float, int64_t>(
     storage->dataset.data(), index.size(), static_cast<int64_t>(storage->dim));
-  auto padded_dataset = cuvs::neighbors::make_device_padded_dataset(res, vectors);
-  auto padded_index   = convert_standard_to_padded_index(res, index, padded_dataset->view());
-  padded_index.state->search(
-    res, search_params, cagra::search, queries, neighbors, distances, sample_filter);
+  auto search_padded = [&](auto const& padded_view) {
+    auto padded_index = convert_standard_to_padded_index(res, index, padded_view);
+    padded_index.state->search(
+      res, search_params, cagra::search, queries, neighbors, distances, sample_filter);
+  };
+  // make_device_padded_dataset() throws when the rows already have the width that CAGRA requires.
+  if (cuvs::neighbors::matrix_row_width_matches_cagra_required(vectors)) {
+    search_padded(cuvs::neighbors::make_device_padded_dataset_view(res, vectors));
+  } else {
+    auto padded_dataset = cuvs::neighbors::make_device_padded_dataset(res, vectors);
+    search_padded(padded_dataset->view());
+  }
 }
 
 void search(raft::resources const& res,
