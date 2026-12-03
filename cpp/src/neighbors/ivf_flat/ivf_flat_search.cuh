@@ -309,7 +309,11 @@ void search_impl(raft::resources const& handle,
                                      n_queries,
                                      n_probes,
                                      k,
-                                     stream);
+                                     stream,
+                                     distances,
+                                     select_min,
+                                     manage_local_topk,
+                                     sample_filter);
 }
 
 /** See cuvs::neighbors::ivf_flat::search docs */

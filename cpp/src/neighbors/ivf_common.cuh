@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "sample_filter.cuh"
+
 #include <cuda/stream>
 #include <cuvs/distance/distance.hpp>
 #include <raft/core/copy.cuh>
@@ -25,8 +27,8 @@ void sort_cluster_sizes_descending(uint32_t* input,
 
 /**
  * Default value returned by `search` when the `n_probes` is too small and top-k is too large.
- * One may encounter it if the combined size of probed clusters is smaller than the requested
- * number of results per query.
+ * One may encounter it if the combined size of probed clusters, or the number of their records that
+ * pass the filter, is smaller than the requested number of results per query.
  */
 template <typename IdxT>
 constexpr static IdxT kOutOfBoundsRecord = std::numeric_limits<IdxT>::max();
@@ -119,7 +121,11 @@ __launch_bounds__(BlockDim) RAFT_KERNEL
                                const uint32_t* chunk_indices,      // [n_queries, n_probes]
                                uint32_t n_queries,
                                uint32_t n_probes,
-                               uint32_t topk)
+                               uint32_t topk,
+                               const float* distances,  // [n_queries, topk]
+                               float empty_distance,
+                               bool local_topk,
+                               filtering::ivf_filter_dev sample_filter)
 {
   static_assert(!raft::is_narrowing_v<uint32_t, IdxT>,
                 "IdxT must be able to represent all values of uint32_t");
@@ -133,7 +139,13 @@ __launch_bounds__(BlockDim) RAFT_KERNEL
   clusters_to_probe += query_ix * n_probes;
   uint32_t data_ix        = neighbors_in[k];
   const uint32_t chunk_ix = find_chunk_ix(data_ix, n_probes, chunk_indices);
-  const bool valid        = chunk_ix < n_probes;
+  bool valid              = chunk_ix < n_probes;
+  if (valid && distances != nullptr) {
+    const float distance = distances[query_ix * uint64_t(topk) + k];
+    if (distance == empty_distance || isnan(distance)) {
+      valid = !local_topk && sample_filter(query_ix, clusters_to_probe[chunk_ix], data_ix);
+    }
+  }
   neighbors_out[k] = valid ? static_cast<IdxT>(db_indices[clusters_to_probe[chunk_ix]][data_ix])
                            : kOutOfBoundsRecord<IdxT>;
 }
@@ -144,8 +156,18 @@ __launch_bounds__(BlockDim) RAFT_KERNEL
  * The sample indices are the record indices as they appear in the database view formed by the
  * probed clusters / defined by the `chunk_indices`.
  * We assume the searched sample sizes (for a single query) fit into `uint32_t`.
+ *
+ * If `distances` are given (after `postprocess_distances`), the slots that the search could not
+ * fill get `kOutOfBoundsRecord` instead of the index of the record they happen to point to. Such a
+ * slot has the worst possible distance. With `local_topk` (top-k in the scan kernel) a record with
+ * this distance never enters the queue, so every slot with this distance is empty. Otherwise (top-k
+ * over the distances of all probed records) the slot points to the record it was selected from: a
+ * rejected one, or one that passes the filter but whose distance overflows. The latter keeps its
+ * index. An overflow in IVF-PQ can also give NaN; such a slot gets the same test.
  */
-template <typename IdxT, typename DbIdxT>
+template <typename IdxT,
+          typename DbIdxT,
+          typename IvfSampleFilterT = cuvs::neighbors::filtering::none_sample_filter>
 void postprocess_neighbors(IdxT* neighbors_out,                // [n_queries, topk]
                            const uint32_t* neighbors_in,       // [n_queries, topk]
                            const DbIdxT* const* db_indices,    // [n_clusters][..]
@@ -154,8 +176,19 @@ void postprocess_neighbors(IdxT* neighbors_out,                // [n_queries, to
                            uint32_t n_queries,
                            uint32_t n_probes,
                            uint32_t topk,
-                           cuda::stream_ref stream)
+                           cuda::stream_ref stream,
+                           const float* distances         = nullptr,  // [n_queries, topk]
+                           bool select_min                = true,
+                           bool local_topk                = true,
+                           IvfSampleFilterT sample_filter = IvfSampleFilterT())
 {
+  filtering::ivf_filter_dev filter_dev{};
+  if constexpr (std::is_same_v<IvfSampleFilterT, filtering::bitset_filter<uint32_t, int64_t>>) {
+    filter_dev =
+      filtering::ivf_filter_dev{filtering::bitset_filter_args_t{db_indices, sample_filter.view()}};
+  }
+  constexpr float kInfinity = std::numeric_limits<float>::infinity();
+
   constexpr int kPNThreads = 256;
   const int pn_blocks      = raft::div_rounding_up_unsafe<size_t>(n_queries * topk, kPNThreads);
   postprocess_neighbors_kernel<kPNThreads, IdxT>
@@ -166,7 +199,11 @@ void postprocess_neighbors(IdxT* neighbors_out,                // [n_queries, to
                                                  chunk_indices,
                                                  n_queries,
                                                  n_probes,
-                                                 topk);
+                                                 topk,
+                                                 distances,
+                                                 select_min ? kInfinity : -kInfinity,
+                                                 local_topk,
+                                                 filter_dev);
 }
 
 /**

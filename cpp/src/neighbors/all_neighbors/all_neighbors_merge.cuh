@@ -247,6 +247,21 @@ void merge_subgraphs(raft::resources const& res,
   }
 }
 
+/**
+ * Map a cluster-local neighbor id to its global id. An ANN search that finds fewer than k neighbors
+ * returns an out-of-range id in the remaining slots; these get the id that an unfilled slot of the
+ * global graph has (see `reset_global_matrices`).
+ */
+template <typename IdxT>
+IdxT remap_neighbor(raft::host_vector_view<IdxT, IdxT> inverted_indices,
+                    size_t local_idx,
+                    size_t num_data_in_cluster,
+                    bool select_min)
+{
+  if (local_idx < num_data_in_cluster) { return inverted_indices(local_idx); }
+  return select_min ? std::numeric_limits<IdxT>::max() : std::numeric_limits<IdxT>::lowest();
+}
+
 template <typename T,
           typename IdxT         = int64_t,
           typename BeforeRemapT = int64_t,
@@ -270,8 +285,8 @@ void remap_and_merge_subgraphs(raft::resources const& res,
 #pragma omp parallel for
   for (size_t i = 0; i < num_data_in_cluster; i++) {
     for (size_t j = 0; j < k; j++) {
-      size_t local_idx        = indices_for_remap_h(i, j);
-      batch_neighbors_h(i, j) = inverted_indices(local_idx);
+      batch_neighbors_h(i, j) = remap_neighbor(
+        inverted_indices, indices_for_remap_h(i, j), num_data_in_cluster, select_min);
     }
   }
 
@@ -340,7 +355,10 @@ void remap_and_merge_subgraphs(raft::resources const& res,
       merged.push_back({global_distances(global_row, j), global_neighbors(global_row, j)});
     }
     for (size_t j = 0; j < k; j++) {
-      merged.push_back({batch_distances_h(i, j), inverted_indices(indices_for_remap_h(i, j))});
+      merged.push_back(
+        {batch_distances_h(i, j),
+         remap_neighbor(
+           inverted_indices, indices_for_remap_h(i, j), num_data_in_cluster, select_min)});
     }
 
     if (select_min) {

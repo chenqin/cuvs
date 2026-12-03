@@ -204,6 +204,9 @@ void extend(raft::resources const& handle,
  * Unused bits in the final byte must be zero. The supplied codes are searched as-is, without
  * quantization or threshold comparisons; choosing the quantizer is the caller's responsibility.
  *
+ * If fewer than k rows of the probed lists pass the filter, the remaining slots are empty: their
+ * index is `std::numeric_limits<int64_t>::max()` and their distance is infinity.
+ *
  * @param[in] handle
  * @param[in] params configure the search
  * @param[in] index the index

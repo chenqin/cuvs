@@ -130,7 +130,9 @@ void refine_device(
                                                       n_queries,
                                                       1,
                                                       k,
-                                                      raft::resource::get_cuda_stream(handle));
+                                                      raft::resource::get_cuda_stream(handle),
+                                                      distances.data_handle(),
+                                                      cuvs::distance::is_min_close(metric));
 }
 
 }  // namespace detail
