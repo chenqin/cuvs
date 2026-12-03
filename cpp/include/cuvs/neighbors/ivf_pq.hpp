@@ -225,8 +225,8 @@ constexpr static uint32_t kIndexGroupVecLen = 16;
 
 /**
  * Default value returned by `search` when the `n_probes` is too small and top-k is too large.
- * One may encounter it if the combined size of probed clusters is smaller than the requested
- * number of results per query.
+ * One may encounter it if the combined size of probed clusters, or the number of their records that
+ * pass the filter, is smaller than the requested number of results per query.
  */
 template <typename IdxT>
 constexpr static IdxT kOutOfBoundsRecord = std::numeric_limits<IdxT>::max();
@@ -1807,6 +1807,12 @@ void extend(raft::resources const& handle,
  *   ...
  * @endcode
  *
+ * If fewer than k rows of the probed lists pass the filter, the remaining slots are empty: their
+ * index is `std::numeric_limits<int64_t>::max()` and their distance is infinity (minus infinity for
+ * inner product). `refine` skips such candidates.
+ * With `internal_distance_dtype = CUDA_R_16F`, a row whose distance does not fit the type also has
+ * this distance, and is returned with or without its index.
+ *
  * @param[in] handle
  * @param[in] search_params configure the search
  * @param[in] index ivf-pq constructed index
@@ -1851,6 +1857,12 @@ void search(raft::resources const& handle,
  *   ivf_pq::search(handle, search_params, index, queries3, out_inds3, out_dists3);
  *   ...
  * @endcode
+ *
+ * If fewer than k rows of the probed lists pass the filter, the remaining slots are empty: their
+ * index is `std::numeric_limits<int64_t>::max()` and their distance is infinity (minus infinity for
+ * inner product). `refine` skips such candidates.
+ * With `internal_distance_dtype = CUDA_R_16F`, a row whose distance does not fit the type also has
+ * this distance, and is returned with or without its index.
  *
  * @param[in] handle
  * @param[in] search_params configure the search
@@ -1897,6 +1909,12 @@ void search(raft::resources const& handle,
  *   ...
  * @endcode
  *
+ * If fewer than k rows of the probed lists pass the filter, the remaining slots are empty: their
+ * index is `std::numeric_limits<int64_t>::max()` and their distance is infinity (minus infinity for
+ * inner product). `refine` skips such candidates.
+ * With `internal_distance_dtype = CUDA_R_16F`, a row whose distance does not fit the type also has
+ * this distance, and is returned with or without its index.
+ *
  * @param[in] handle
  * @param[in] search_params configure the search
  * @param[in] index ivf-pq constructed index
@@ -1941,6 +1959,12 @@ void search(raft::resources const& handle,
  *   ivf_pq::search(handle, search_params, index, queries3, out_inds3, out_dists3);
  *   ...
  * @endcode
+ *
+ * If fewer than k rows of the probed lists pass the filter, the remaining slots are empty: their
+ * index is `std::numeric_limits<int64_t>::max()` and their distance is infinity (minus infinity for
+ * inner product). `refine` skips such candidates.
+ * With `internal_distance_dtype = CUDA_R_16F`, a row whose distance does not fit the type also has
+ * this distance, and is returned with or without its index.
  *
  * @param[in] handle
  * @param[in] search_params configure the search
