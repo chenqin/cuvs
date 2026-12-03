@@ -152,13 +152,6 @@ struct search
       }
     }
 
-    if (!std::is_same_v<SAMPLE_FILTER_T, cuvs::neighbors::filtering::none_sample_filter>) {
-      // For filtering postprocess
-      using scan_op_t = cub::WarpScan<unsigned>;
-      additional_smem_size =
-        std::max<std::uint32_t>(additional_smem_size, sizeof(scan_op_t::TempStorage));
-    }
-
     smem_size = base_smem_size + additional_smem_size;
 
     uint32_t block_size = thread_block_size;
