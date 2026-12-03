@@ -22,6 +22,7 @@
 #include <cuvs/neighbors/cagra.hpp>
 #include <raft/util/pow2_utils.cuh>
 
+#include <algorithm>
 #include <optional>
 #include <tuple>
 #include <variant>
@@ -148,7 +149,7 @@ struct search_plan_impl : public search_plan_impl_base {
 
   size_t small_hash_bitlen;
   size_t small_hash_reset_interval;
-  size_t hashmap_size;
+  size_t hashmap_size;  // number of entries of the hash tables of max_queries queries
   uint32_t result_buffer_size;
 
   uint32_t smem_size;
@@ -400,15 +401,38 @@ struct search_plan_impl : public search_plan_impl_base {
     if (small_hash_bitlen > 0) {
       RAFT_LOG_DEBUG("# small_hash_reset_interval = %lu", small_hash_reset_interval);
     }
-    hashmap_size = sizeof(INDEX_T) * max_queries * hashmap::get_size(hash_bitlen);
-    RAFT_LOG_DEBUG("# hashmap size: %lu", hashmap_size);
-    if (hashmap_size >= 1024 * 1024 * 1024) {
-      RAFT_LOG_DEBUG(" (%.2f GiB)", (double)hashmap_size / (1024 * 1024 * 1024));
-    } else if (hashmap_size >= 1024 * 1024) {
-      RAFT_LOG_DEBUG(" (%.2f MiB)", (double)hashmap_size / (1024 * 1024));
-    } else if (hashmap_size >= 1024) {
-      RAFT_LOG_DEBUG(" (%.2f KiB)", (double)hashmap_size / (1024));
+    hashmap_size                = max_queries * hashmap::get_size(hash_bitlen);
+    const size_t hashmap_nbytes = sizeof(INDEX_T) * hashmap_size;
+    RAFT_LOG_DEBUG("# hashmap size: %lu", hashmap_nbytes);
+    if (hashmap_nbytes >= 1024 * 1024 * 1024) {
+      RAFT_LOG_DEBUG(" (%.2f GiB)", (double)hashmap_nbytes / (1024 * 1024 * 1024));
+    } else if (hashmap_nbytes >= 1024 * 1024) {
+      RAFT_LOG_DEBUG(" (%.2f MiB)", (double)hashmap_nbytes / (1024 * 1024));
+    } else if (hashmap_nbytes >= 1024) {
+      RAFT_LOG_DEBUG(" (%.2f KiB)", (double)hashmap_nbytes / (1024));
     }
+  }
+
+  /**
+   * The MULTI_CTA and MULTI_KERNEL kernels compute the position of a hash table entry, and of an
+   * entry of the result buffer, over all rows of a launch in 32 bits. Larger launches would make
+   * queries share the memory of others.
+   *
+   * @param result_buffer_row_size entries of the result buffer per row
+   * @param max_launch_rows rows of the largest launch of the search: queries, times partitions in a
+   * multi-partition search. `max_queries` can be larger than the number of queries.
+   */
+  void check_launch_size(uint64_t result_buffer_row_size, uint64_t max_launch_rows) const
+  {
+    constexpr uint64_t max_positions = uint64_t{1} << 32;
+    const uint64_t hash_size         = hashmap::get_size(hash_bitlen);
+    RAFT_EXPECTS(std::max(hash_size, result_buffer_row_size) * max_launch_rows <= max_positions,
+                 "%lu hash table entries and %lu result slots per query exceed 2^32 positions for "
+                 "the %lu queries (times partitions) of a batch. Set a smaller "
+                 "search_params::max_queries; the search then runs the queries in more batches.",
+                 static_cast<unsigned long>(hash_size),
+                 static_cast<unsigned long>(result_buffer_row_size),
+                 static_cast<unsigned long>(max_launch_rows));
   }
 
   virtual void check(const uint32_t topk)

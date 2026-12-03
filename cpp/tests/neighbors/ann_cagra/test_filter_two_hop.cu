@@ -1058,14 +1058,6 @@ TEST_F(CagraFilterTwoHopAllSlotsTest, RejectsWrongWidth)
       EXPECT_NE(std::string(e.what()).find("2048"), std::string::npos) << e.what();
     }
   }
-  // Positions of the result slots and of the hash table entries over all queries of a launch are
-  // 32-bit numbers in the kernel. A query has 2^11 slots and 2^13 entries here.
-  auto params        = all_slots_params(2048);
-  params.max_queries = size_t{1} << 22;
-  expect_rejected([&] { search_slots(params, filter(0), 2048); }, "2^33 result slots");
-  params.max_queries = size_t{1} << 20;
-  expect_rejected([&] { search_slots(params, filter(0), 2048); },
-                  "2^31 result slots with 2^33 hash table entries");
 }
 
 // select_topk = false must fail, not be ignored, wherever the search is not a PASSING_TWO_HOP

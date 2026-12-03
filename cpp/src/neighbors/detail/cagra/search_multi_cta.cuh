@@ -108,7 +108,8 @@ struct search
          int64_t dim,
          int64_t dataset_size,
          int64_t graph_degree,
-         uint32_t topk)
+         uint32_t topk,
+         uint64_t max_launch_rows)
     : base_type(res, params, dataset_desc, dim, dataset_size, graph_degree, topk),
       intermediate_indices(
         0, raft::resource::get_cuda_stream(res), raft::resource::get_workspace_resource_ref(res)),
@@ -117,10 +118,10 @@ struct search
       topk_workspace(
         0, raft::resource::get_cuda_stream(res), raft::resource::get_workspace_resource_ref(res))
   {
-    set_params(res, params);
+    set_params(res, params, max_launch_rows);
   }
 
-  void set_params(raft::resources const& res, const search_params& params)
+  void set_params(raft::resources const& res, const search_params& params, uint64_t max_launch_rows)
   {
     size_t global_itopk_size                = itopk_size;
     constexpr unsigned multi_cta_itopk_size = 32;
@@ -131,6 +132,8 @@ struct search
     num_cta_per_query =
       max(params.search_width, raft::ceildiv(global_itopk_size, (size_t)multi_cta_itopk_size));
     if (!select_topk) { check_all_slots_output(); }
+    base_type::check_launch_size(static_cast<uint64_t>(num_cta_per_query) * itopk_size,
+                                 max_launch_rows);
     result_buffer_size = itopk_size + (search_width * graph_degree);
     typedef raft::Pow2<32> AlignBytes;
     unsigned result_buffer_size_32 = AlignBytes::roundUp(result_buffer_size);
@@ -200,8 +203,10 @@ struct search
       topk_workspace_size = 0;
       return;
     }
+    // With output indices that are wider than the graph indices, the top-k selection writes its
+    // topk indices per query after the intermediate results.
     intermediate_indices.resize(
-      num_intermediate_results * max_queries + (kNeedIndexCopy ? itopk_size * max_queries : 0),
+      (num_intermediate_results + (kNeedIndexCopy ? static_cast<size_t>(topk) : 0)) * max_queries,
       raft::resource::get_cuda_stream(res));
     intermediate_distances.resize(num_intermediate_results * max_queries,
                                   raft::resource::get_cuda_stream(res));
@@ -216,8 +221,7 @@ struct search
 
   /**
    * With `select_topk = false` the output matrices receive every result slot of the search, so
-   * they must have one column per slot. The kernel computes the position of a slot (and of an
-   * entry of the traversed hash table) over all queries of a launch in 32 bits.
+   * they must have one column per slot.
    */
   void check_all_slots_output() const
   {
@@ -228,16 +232,6 @@ struct search
                  "W = 32 * max(search_width, ceil(itopk_size / 32)) = %lu columns (got %u).",
                  static_cast<unsigned long>(num_slots),
                  topk);
-    constexpr uint64_t max_positions = uint64_t{1} << 32;
-    RAFT_EXPECTS(
-      num_slots * max_queries <= max_positions &&
-        static_cast<uint64_t>(hashmap::get_size(hash_bitlen)) * max_queries <= max_positions,
-      "search_params::select_topk = false: %lu result slots and %lu hash table entries "
-      "per query exceed 2^32 positions for max_queries = %lu. Set a smaller "
-      "search_params::max_queries; the search then runs the queries in several batches.",
-      static_cast<unsigned long>(num_slots),
-      static_cast<unsigned long>(hashmap::get_size(hash_bitlen)),
-      static_cast<unsigned long>(max_queries));
   }
 
   void check(const uint32_t topk) override

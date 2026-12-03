@@ -494,7 +494,14 @@ enum cuvsCagraFilterExpansion {
  *
  */
 struct cuvsCagraSearchParams {
-  /** Maximum number of queries to search at the same time (batch size). Auto select when 0.*/
+  /**
+   * Maximum number of queries to search at the same time (batch size). Auto select when 0.
+   *
+   * With MULTI_CTA and MULTI_KERNEL, the hash tables of the queries of one batch must not have more
+   * than 2^32 entries in total, and neither must their result buffers; the search fails otherwise.
+   * In a multi-partition search, a query has one of each per partition. A smaller value splits the
+   * call into more batches.
+   */
   size_t max_queries;
 
   /** Number of intermediate search results retained during the search.

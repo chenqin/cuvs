@@ -494,6 +494,65 @@ TEST(CagraQuantizedTraversal, FilteredSearch)
   }
 }
 
+// With select_topk = false, the result slots have the distances to the codes too.
+TEST(CagraQuantizedTraversal, AllSlotsHaveTheDistancesToTheCodes)
+{
+  constexpr int64_t width = 1024;
+  quantized_traversal f(104, false);
+  // Every sixteenth row passes, fewer rows than slots.
+  std::vector<uint32_t> words((n_rows + 31) / 32, 0x00010001u);
+  auto passes = [](int64_t row) { return row % 16 == 0; };
+  auto bits   = raft::make_device_vector<uint32_t, int64_t>(f.res, words.size());
+  auto stream = raft::resource::get_cuda_stream(f.res);
+  raft::copy(bits.data_handle(), words.data(), words.size(), stream);
+  filtering::bitset_filter<uint32_t, int64_t> filter(
+    cuvs::core::bitset_view<uint32_t, int64_t>(bits.data_handle(), n_rows));
+  auto neighbors = raft::make_device_matrix<uint32_t, int64_t>(f.res, n_queries, width);
+  auto distances = raft::make_device_matrix<float, int64_t>(f.res, n_queries, width);
+  for (auto const& codes :
+       {f.fp8_codes(false), f.nvfp4_codes(), f.int8_codes(false, false, false)}) {
+    SCOPED_TRACE("codes " + std::to_string(static_cast<int>(codes.kind)));
+    const device_codes on_device(f.res, codes);
+    auto params             = f.params(search_algo::MULTI_CTA);
+    params.itopk_size       = width;
+    params.filter_expansion = filter_expansion_mode::PASSING_TWO_HOP;
+    params.select_topk      = false;
+    on_device.select(params, codes);
+    cagra::search(f.res,
+                  params,
+                  *f.index,
+                  raft::make_const_mdspan(f.device_queries->view()),
+                  neighbors.view(),
+                  distances.view(),
+                  filter);
+    std::vector<uint32_t> ids(n_queries * width);
+    std::vector<float> found(n_queries * width);
+    raft::copy(ids.data(), neighbors.data_handle(), ids.size(), stream);
+    raft::copy(found.data(), distances.data_handle(), found.size(), stream);
+    raft::resource::sync_stream(f.res);
+
+    // The nearest k rows of the slots, by the returned distances.
+    found_t nearest;
+    for (int64_t q = 0; q < n_queries; q++) {
+      std::vector<std::pair<float, uint32_t>> slots;
+      std::set<uint32_t> rows;
+      for (int64_t i = q * width; i < (q + 1) * width; i++) {
+        if (ids[i] == 0xffffffffu) { continue; }
+        slots.emplace_back(found[i], ids[i]);
+        ASSERT_TRUE(rows.insert(ids[i]).second) << "query " << q << " returned a row twice";
+      }
+      ASSERT_GE(slots.size(), k) << "query " << q;
+      ASSERT_LT(slots.size(), width) << "query " << q;
+      std::sort(slots.begin(), slots.end());
+      for (int64_t i = 0; i < k; i++) {
+        nearest.distances.push_back(slots[i].first);
+        nearest.neighbors.push_back(slots[i].second);
+      }
+    }
+    f.expect_matches_codes(nearest, codes, passes);
+  }
+}
+
 // Inner product as L2: each row gets one more dimension that makes the norms equal, and each query
 // a zero. The INT8 codes cover only the original dimensions, and the order is that of the inner
 // product.

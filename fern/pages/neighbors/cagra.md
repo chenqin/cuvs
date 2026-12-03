@@ -1182,9 +1182,9 @@ The last step of a `MULTI_CTA` search selects the `k` nearest of its result slot
 - `neighbors` and `distances` must have exactly `W = 32 * max(search_width, ceil(itopk_size / 32))` columns. The search fails with any other width, and the error states the width it needs. For 10,000 candidates, set `itopk_size` to 10,000 or more: a value of 10,000 gives 10,016 columns, and a larger one finds more of the true nearest vectors.
 - The columns are not sorted, and empty slots can be anywhere in a row: each thread block of the search fills its own 32 consecutive columns. Slots can be empty even when more than `W` vectors pass the filter, and most are when few vectors pass.
 - An empty slot has the index `4294967295` (`0xffffffff`), also in a 64-bit `neighbors` matrix and with source indices. Its distance is the worst one for the metric, after the scaling of the metric. Test the index, not the distance.
-- The indices of a query are unique, all pass its filter, and their distances are the same as those of a search with `select_topk = true`.
+- The indices of a query are unique, all pass its filter, and their distances are the same as those of a search with `select_topk = true`. When `search_params::traversal` selects quantized codes, they are the distances to the codes.
 - `max_iterations = 0` does not grow with the number of columns, as it does with `k` when `select_topk` is `true`. It selects 32 iterations, one for each result slot of a thread block, plus the number of hops needed to reach any vector of the index: about 40 for tens of millions of vectors. A smaller value is faster and finds fewer of the true nearest vectors, mostly among the farthest of the candidates. A larger one adds little when `W` is about 10,000 or more. With `W` near 1,000 it still finds more, and a search with `select_topk = true` and a `k` near `W` selects more iterations automatically: set `max_iterations` to get the same depth.
-- `max_queries` times the number of hash table entries of a query must not exceed 2^32, and neither must `max_queries * W`. The hash tables reach the limit first: with the default settings a query with `W` = 100,000 typically has 2^18 entries, which allows 16,384 queries. The search fails above the limit. Set `max_queries` to split a larger call into batches.
+- The hash tables of the queries that are searched at the same time must not have more than 2^32 entries in total. With the default settings a query with `W` = 100,000 typically has 2^18 entries, which allows 16,384 queries. The search fails above the limit. Set `max_queries` to split a larger call into batches.
 
 Any other search fails when `select_topk` is `false`: a search without a filter, with `SCORE_ALL` (also when `AUTO` selects it), with another `algo` or with `persistent`, and multi-partition, multi-GPU, tiered-index and composite-index search, dynamic batching, and the searches of an iterative index build.
 
@@ -1336,7 +1336,7 @@ The product of that value and `leaf_degree` must not exceed `255`. Fanouts must 
 
 | Name | Default | Description |
 | --- | --- | --- |
-| `max_queries` | `0` | Maximum number of queries searched concurrently. `0` lets NVIDIA cuVS choose automatically. |
+| `max_queries` | `0` | Maximum number of queries searched concurrently. `0` lets NVIDIA cuVS choose automatically. With `MULTI_CTA` and `MULTI_KERNEL`, a search fails when the hash tables of the queries searched concurrently have more than 2^32 entries in total (a multi-partition search has one table per query and partition); set a smaller value then. |
 | `itopk_size` | 64 | Number of intermediate search results kept during search. This must be at least `k` and is the main search tuning knob. |
 | `max_iterations` | 0 | Maximum number of search iterations. `0` lets NVIDIA cuVS choose automatically. |
 | `algo` | `AUTO` | Search implementation. Options include `SINGLE_CTA`, `MULTI_CTA`, `MULTI_KERNEL`, and `AUTO`. |

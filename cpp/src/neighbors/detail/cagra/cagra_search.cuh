@@ -83,16 +83,6 @@ void search_main_core(
     topk,
     query_logical_dim);
 
-  using CagraSampleFilterT_s = typename CagraSampleFilterT_Selector<CagraSampleFilterT>::type;
-  std::unique_ptr<
-    search_plan_impl<DataT, IndexT, DistanceT, CagraSampleFilterT_s, SourceIdxT, OutputIdxT>>
-    plan = factory<DataT, IndexT, DistanceT, CagraSampleFilterT_s, SourceIdxT, OutputIdxT>::create(
-      res, params, dataset_desc, query_logical_dim, graph.extent(0), graph.extent(1), topk);
-
-  plan->check(topk);
-
-  RAFT_LOG_DEBUG("Cagra search");
-  const uint32_t max_queries = plan->max_queries;
   // Same 16B row-pitch rule as make_device_padded_dataset. Tight [n, dim] rows can be misaligned
   // between rows (e.g. float, dim=1) and trigger misaligned access in CAGRA search. Callers may
   // also pass an already-padded [n, stride] matrix; `query_logical_dim` is the feature width used
@@ -113,6 +103,24 @@ void search_main_core(
     query_row_stride   = v.data_const_view().stride(0);
   }
   const bool can_batch_n_queries = (query_row_stride == query_logical_dim);
+
+  using CagraSampleFilterT_s = typename CagraSampleFilterT_Selector<CagraSampleFilterT>::type;
+  std::unique_ptr<
+    search_plan_impl<DataT, IndexT, DistanceT, CagraSampleFilterT_s, SourceIdxT, OutputIdxT>>
+    plan = factory<DataT, IndexT, DistanceT, CagraSampleFilterT_s, SourceIdxT, OutputIdxT>::create(
+      res,
+      params,
+      dataset_desc,
+      query_logical_dim,
+      graph.extent(0),
+      graph.extent(1),
+      topk,
+      can_batch_n_queries ? std::min<uint64_t>(params.max_queries, queries.extent(0)) : 1);
+
+  plan->check(topk);
+
+  RAFT_LOG_DEBUG("Cagra search");
+  const uint32_t max_queries = plan->max_queries;
 
   for (unsigned qid = 0; qid < queries.extent(0); qid += max_queries) {
     const uint32_t n_queries = std::min<std::size_t>(max_queries, queries.extent(0) - qid);
@@ -772,7 +780,14 @@ void search_multi_partition(
   } else /* MULTI_CTA */ {
     multi_cta_search::
       search<T, graph_idx_type, DistanceT, CagraSampleFilterT_s, graph_idx_type, graph_idx_type>
-        plan(res, params, plan_desc, dim, max_dataset_size, graph_degree, topk);
+        plan(res,
+             params,
+             plan_desc,
+             dim,
+             max_dataset_size,
+             graph_degree,
+             topk,
+             static_cast<uint64_t>(std::min(max_queries, n_queries)) * num_partitions);
 
     // MULTI_CTA splits the global itopk pool across num_cta_per_query CTAs of 32 candidates
     // each. The kernel emits all num_cta_per_query * itopk_size candidates per (query,

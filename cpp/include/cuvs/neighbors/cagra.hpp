@@ -122,7 +122,14 @@ enum class filter_expansion_mode {
 };
 
 struct search_params : cuvs::neighbors::search_params {
-  /** Maximum number of queries to search at the same time (batch size). Auto select when 0.*/
+  /**
+   * Maximum number of queries to search at the same time (batch size). Auto select when 0.
+   *
+   * With MULTI_CTA and MULTI_KERNEL, the hash tables of the queries of one batch must not have more
+   * than 2^32 entries in total, and neither must their result buffers; the search fails otherwise.
+   * In a multi-partition search, a query has one of each per partition. A smaller value splits the
+   * call into more batches.
+   */
   size_t max_queries = 0;
 
   /** Number of intermediate search results retained during the search.
@@ -317,6 +324,8 @@ struct search_params : cuvs::neighbors::search_params {
    *     has a 64-bit type and when the index has source indices. Its distance is the worst distance
    *     as post-processed for the metric (for example a very large value for L2 and a very large
    *     negative one for InnerProduct, or an infinity). Recognize empty slots by the index.
+   *   - The distances are the ones the search computed, as with `true`: with `traversal` set, those
+   *     to the codes.
    *   - The row ids of a query are unique and all pass the filter. Most slots are empty when few
    *     rows pass, and some can be empty when more than `W` rows pass.
    *   - To keep only the filled slots, copy those whose index is valid. To get the `k` nearest of
@@ -332,12 +341,9 @@ struct search_params : cuvs::neighbors::search_params {
    * is about 10,000 or larger. With `W` near 1,000 they still find more rows, and `true` with a `k`
    * near `W` runs more of them automatically: set `max_iterations` to get the same depth.
    *
-   * The number of entries of the hash tables for `max_queries` queries, and `W * max_queries`, must
-   * not exceed 2^32; the search fails otherwise. The hash tables reach the limit first: with the
-   * automatic `max_iterations` and the default `hashmap_max_fill_rate`, a query with `W` = 100,000
-   * typically has 2^18 entries, which allows 16,384 queries. `max_queries` counts as it is set,
-   * also when the call has fewer queries; 0 stands for the number of queries of the call. A smaller
-   * value splits the call into batches.
+   * The limit of 2^32 hash table entries per batch (see `max_queries`) matters for a wide search:
+   * with the automatic `max_iterations` and the default `hashmap_max_fill_rate`, a query with `W` =
+   * 100,000 typically has 2^18 entries, which allows 16,384 queries per batch.
    */
   bool select_topk = true;
 };
