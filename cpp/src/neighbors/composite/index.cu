@@ -9,8 +9,10 @@
 #include <cuvs/selection/select_k.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/cuda_stream_pool.hpp>
-#include <raft/linalg/add.cuh>
+#include <raft/linalg/map.cuh>
 #include <rmm/device_uvector.hpp>
+
+#include <cstdint>
 
 namespace cuvs::neighbors::composite {
 
@@ -27,6 +29,10 @@ void composite_index<T, IdxT, OutputIdxT>::search(
     RAFT_FAIL("The composite index is empty!");
     return;
   }
+
+  RAFT_EXPECTS(params.select_topk,
+               "composite_index::search does not support search_params::select_topk = false: it "
+               "selects the top-k over its children. Use direct cagra::search instead.");
 
   if (children_.size() == 1) {
     cuvs::neighbors::cagra::search(
@@ -85,11 +91,16 @@ void composite_index<T, IdxT, OutputIdxT>::search(
                                    filter);
 
     if (offset != 0) {
-      raft::linalg::addScalar(temp_neighbors[i].data(),
-                              temp_neighbors[i].data(),
-                              offset,
-                              temp_neighbors[i].size(),
-                              stream.get());
+      // A slot that the search of the child could not fill holds an all-ones 32-bit index, or the
+      // same without its most significant bit. Adding the offset could turn it into a valid index.
+      raft::linalg::map(stream_pool_handle,
+                        raft::make_const_mdspan(temp_neighbors_view),
+                        temp_neighbors_view,
+                        [offset] __device__(out_index_type x) {
+                          const bool empty =
+                            (static_cast<uint64_t>(x) | 0x80000000u) == 0xffffffffu;
+                          return empty ? x : static_cast<out_index_type>(x + offset);
+                        });
     }
 
     raft::copy_matrix(

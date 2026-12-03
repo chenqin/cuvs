@@ -22,6 +22,7 @@
 #include <cuvs/neighbors/cagra.hpp>
 #include <raft/util/pow2_utils.cuh>
 
+#include <algorithm>
 #include <optional>
 #include <tuple>
 #include <variant>
@@ -148,7 +149,7 @@ struct search_plan_impl : public search_plan_impl_base {
 
   size_t small_hash_bitlen;
   size_t small_hash_reset_interval;
-  size_t hashmap_size;
+  size_t hashmap_size;  // number of entries of the hash tables of max_queries queries
   uint32_t result_buffer_size;
 
   uint32_t smem_size;
@@ -231,6 +232,12 @@ struct search_plan_impl : public search_plan_impl_base {
         _max_iterations = minimum_depth + raft::ceildiv(mc_itopk_size - minimum_depth, num_ctas);
         // Compensate for the difficult case of large topk
         _max_iterations += raft::ceildiv(static_cast<size_t>(topk), mc_itopk_size);
+        // Without a top-k selection, topk is the number of result slots, so the terms above would
+        // give one iteration per thread block. All slots are returned, so what counts is that every
+        // thread block completes its own list: one iteration for each of its nodes as the parent,
+        // whatever the number of thread blocks. A walk ends by itself when no parent is left, and
+        // more iterations add little recall to a search with hundreds of thread blocks.
+        if (!select_topk) { _max_iterations = mc_itopk_size; }
       } else {
         _max_iterations = itopk_size / search_width;
       }
@@ -394,15 +401,38 @@ struct search_plan_impl : public search_plan_impl_base {
     if (small_hash_bitlen > 0) {
       RAFT_LOG_DEBUG("# small_hash_reset_interval = %lu", small_hash_reset_interval);
     }
-    hashmap_size = sizeof(INDEX_T) * max_queries * hashmap::get_size(hash_bitlen);
-    RAFT_LOG_DEBUG("# hashmap size: %lu", hashmap_size);
-    if (hashmap_size >= 1024 * 1024 * 1024) {
-      RAFT_LOG_DEBUG(" (%.2f GiB)", (double)hashmap_size / (1024 * 1024 * 1024));
-    } else if (hashmap_size >= 1024 * 1024) {
-      RAFT_LOG_DEBUG(" (%.2f MiB)", (double)hashmap_size / (1024 * 1024));
-    } else if (hashmap_size >= 1024) {
-      RAFT_LOG_DEBUG(" (%.2f KiB)", (double)hashmap_size / (1024));
+    hashmap_size                = max_queries * hashmap::get_size(hash_bitlen);
+    const size_t hashmap_nbytes = sizeof(INDEX_T) * hashmap_size;
+    RAFT_LOG_DEBUG("# hashmap size: %lu", hashmap_nbytes);
+    if (hashmap_nbytes >= 1024 * 1024 * 1024) {
+      RAFT_LOG_DEBUG(" (%.2f GiB)", (double)hashmap_nbytes / (1024 * 1024 * 1024));
+    } else if (hashmap_nbytes >= 1024 * 1024) {
+      RAFT_LOG_DEBUG(" (%.2f MiB)", (double)hashmap_nbytes / (1024 * 1024));
+    } else if (hashmap_nbytes >= 1024) {
+      RAFT_LOG_DEBUG(" (%.2f KiB)", (double)hashmap_nbytes / (1024));
     }
+  }
+
+  /**
+   * The MULTI_CTA and MULTI_KERNEL kernels compute the position of a hash table entry, and of an
+   * entry of the result buffer, over all rows of a launch in 32 bits. Larger launches would make
+   * queries share the memory of others.
+   *
+   * @param result_buffer_row_size entries of the result buffer per row
+   * @param max_launch_rows rows of the largest launch of the search: queries, times partitions in a
+   * multi-partition search. `max_queries` can be larger than the number of queries.
+   */
+  void check_launch_size(uint64_t result_buffer_row_size, uint64_t max_launch_rows) const
+  {
+    constexpr uint64_t max_positions = uint64_t{1} << 32;
+    const uint64_t hash_size         = hashmap::get_size(hash_bitlen);
+    RAFT_EXPECTS(std::max(hash_size, result_buffer_row_size) * max_launch_rows <= max_positions,
+                 "%lu hash table entries and %lu result slots per query exceed 2^32 positions for "
+                 "the %lu queries (times partitions) of a batch. Set a smaller "
+                 "search_params::max_queries; the search then runs the queries in more batches.",
+                 static_cast<unsigned long>(hash_size),
+                 static_cast<unsigned long>(result_buffer_row_size),
+                 static_cast<unsigned long>(max_launch_rows));
   }
 
   virtual void check(const uint32_t topk)
@@ -441,6 +471,27 @@ struct search_plan_impl : public search_plan_impl_base {
       // Only the MULTI_CTA kernel reads query_bitsets. The other kernels would apply the bitset
       // of the filter object to every query instead.
       error_message += "`query_bitsets` is only supported with the MULTI_CTA search algorithm.";
+    }
+    if (!select_topk) {
+      // Only the single-partition MULTI_CTA search can return its result slots without selecting
+      // the top-k, and only PASSING_TWO_HOP leaves nothing but passing nodes in them. Reject every
+      // other search here, where the algorithm and the filter expansion are resolved.
+      constexpr bool has_filter =
+        !std::is_same_v<SAMPLE_FILTER_T, cuvs::neighbors::filtering::none_sample_filter>;
+      if (!has_filter || filter_expansion != filter_expansion_mode::PASSING_TWO_HOP ||
+          algo != search_algo::MULTI_CTA || persistent) {
+        error_message +=
+          std::string(
+            "`select_topk` = false is only supported by a filtered search that uses "
+            "filter_expansion PASSING_TWO_HOP with the MULTI_CTA algorithm and without "
+            "the persistent kernel; this search has ") +
+          (!has_filter ? "no filter"
+           : filter_expansion != filter_expansion_mode::PASSING_TWO_HOP
+             ? "filter_expansion SCORE_ALL (set, or selected by AUTO)"
+           : persistent ? "`persistent` set"
+                        : "another algorithm (algo = " + std::to_string((int)algo) + ")") +
+          ".";
+      }
     }
     if (hashmap_min_bitlen > 20) {
       error_message += "`hashmap_min_bitlen` must be equal to or smaller than 20. " +

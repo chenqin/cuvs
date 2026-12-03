@@ -659,7 +659,7 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
 
     index_type* hashmap_ptr = nullptr;
     if (small_hash_bitlen == 0) {
-      hashmap.resize(gs.y * hashmap::get_size(hash_bitlen), stream);
+      hashmap.resize(static_cast<size_t>(gs.y) * hashmap::get_size(hash_bitlen), stream);
       hashmap_ptr = hashmap.data();
     }
 

@@ -1175,6 +1175,35 @@ distances, neighbors = cagra.search(
 </Tab>
 </Tabs>
 
+### All candidates without a top-k selection
+
+The last step of a `MULTI_CTA` search selects the `k` nearest of its result slots and sorts them. It supports `k` up to 1,024. A retrieval stage that passes 10,000 or more candidates to a later ranking model needs neither the order nor that limit. With `select_topk = false`, a filtered `PASSING_TWO_HOP` search skips the selection and returns all of its result slots as an unordered set of candidates. Use it for the number of results, not for speed: the selection is a small part of the search time. This parameter exists in C++ only: the C API and the Python, Java, Rust, and Go bindings do not have it.
+
+- `neighbors` and `distances` must have exactly `W = 32 * max(search_width, ceil(itopk_size / 32))` columns. The search fails with any other width, and the error states the width it needs. For 10,000 candidates, set `itopk_size` to 10,000 or more: a value of 10,000 gives 10,016 columns, and a larger one finds more of the true nearest vectors.
+- The columns are not sorted, and empty slots can be anywhere in a row: each thread block of the search fills its own 32 consecutive columns. Slots can be empty even when more than `W` vectors pass the filter, and most are when few vectors pass.
+- An empty slot has the index `4294967295` (`0xffffffff`), also in a 64-bit `neighbors` matrix and with source indices. Its distance is the worst one for the metric, after the scaling of the metric. Test the index, not the distance.
+- The indices of a query are unique, all pass its filter, and their distances are the same as those of a search with `select_topk = true`. When `search_params::traversal` selects quantized codes, they are the distances to the codes.
+- `max_iterations = 0` does not grow with the number of columns, as it does with `k` when `select_topk` is `true`. It selects 32 iterations, one for each result slot of a thread block, plus the number of hops needed to reach any vector of the index: about 40 for tens of millions of vectors. A smaller value is faster and finds fewer of the true nearest vectors, mostly among the farthest of the candidates. A larger one adds little when `W` is about 10,000 or more. With `W` near 1,000 it still finds more, and a search with `select_topk = true` and a `k` near `W` selects more iterations automatically: set `max_iterations` to get the same depth.
+- The hash tables of the queries that are searched at the same time must not have more than 2^32 entries in total. With the default settings a query with `W` = 100,000 typically has 2^18 entries, which allows 16,384 queries. The search fails above the limit. Set `max_queries` to split a larger call into batches.
+
+Any other search fails when `select_topk` is `false`: a search without a filter, with `SCORE_ALL` (also when `AUTO` selects it), with another `algo` or with `persistent`, and multi-partition, multi-GPU, tiered-index and composite-index search, dynamic batching, and the searches of an iterative index build.
+
+```cpp
+cagra::search_params search_params;
+search_params.algo             = cagra::search_algo::MULTI_CTA;
+search_params.filter_expansion = cagra::filter_expansion_mode::PASSING_TWO_HOP;
+search_params.itopk_size       = 20000;
+search_params.select_topk      = false;
+
+int64_t width  = 32 * raft::ceildiv<int64_t>(search_params.itopk_size, 32);  // search_width is 1
+auto neighbors = raft::make_device_matrix<uint32_t, int64_t>(res, n_queries, width);
+auto distances = raft::make_device_matrix<float, int64_t>(res, n_queries, width);
+cagra::search(
+  res, search_params, index, queries, neighbors.view(), distances.view(), bitset_filter);
+```
+
+To drop the empty slots, copy the ones whose index is valid. To keep the `k` nearest candidates, select over `distances`, for example with `cuvs::selection::select_k`, which also takes `k` above 1,024; empty slots have the worst distance and are selected last. The exception is a cosine query whose norm is zero: all of its slots have the same distance, so test the index after the selection too.
+
 ### Bitset filters from postings lists
 
 When the attributes a filter reads are kept as postings lists (for each value, the rows that hold it), `cuvs::core::postings::evaluate` (`cuvsPostingsEvaluate` in C) builds the filter's bitset on the GPU from the lists, without reading the attribute of every row. A filter is a postfix program: each leaf is the union of runs of a list (the rows of one value, or of a range of values, which are adjacent in the list), optionally complemented and then less the rows of one more run; `AND`, `OR`, `NOT`, `ALL` and `NONE` combine them. The work is proportional to the rows the leaves name plus one pass over the bitset per step, so a filter that names a few thousand rows of a 46-million-row index is built in tens of microseconds. The caller plans the program from its sorted values: a leaf that names most rows of a single-valued attribute is cheaper as the complement of the other values' runs, and a negated comparison that must not pass rows whose value is NULL excludes the NULL value's run.
@@ -1307,7 +1336,7 @@ The product of that value and `leaf_degree` must not exceed `255`. Fanouts must 
 
 | Name | Default | Description |
 | --- | --- | --- |
-| `max_queries` | `0` | Maximum number of queries searched concurrently. `0` lets NVIDIA cuVS choose automatically. |
+| `max_queries` | `0` | Maximum number of queries searched concurrently. `0` lets NVIDIA cuVS choose automatically. With `MULTI_CTA` and `MULTI_KERNEL`, a search fails when the hash tables of the queries searched concurrently have more than 2^32 entries in total (a multi-partition search has one table per query and partition); set a smaller value then. |
 | `itopk_size` | 64 | Number of intermediate search results kept during search. This must be at least `k` and is the main search tuning knob. |
 | `max_iterations` | 0 | Maximum number of search iterations. `0` lets NVIDIA cuVS choose automatically. |
 | `algo` | `AUTO` | Search implementation. Options include `SINGLE_CTA`, `MULTI_CTA`, `MULTI_KERNEL`, and `AUTO`. |
@@ -1326,6 +1355,7 @@ The product of that value and `leaf_degree` must not exceed `255`. Fanouts must 
 | `filtering_rate` | `-1.0` | Expected fraction of nodes filtered out during filtered search. Negative values let NVIDIA cuVS estimate it automatically. In the C API and the language bindings built on it, the default is `0`, which also means automatic. |
 | `filter_expansion` | `SCORE_ALL` | How a filtered search traverses the graph. `SCORE_ALL` computes the distance to every neighbor and removes filtered-out vectors from the result; `PASSING_TWO_HOP` (`MULTI_CTA` only) computes distances only to vectors that pass the filter, and only those become parent nodes. See [Filter expansion](#filter-expansion). |
 | `query_bitsets` | `nullptr` | Device array with one bitset pointer per query, for `MULTI_CTA` searches whose queries have different bitset filters. See [One bitset per query](#one-bitset-per-query). |
+| `select_topk` | `true` | C++ only. With `false`, a filtered `PASSING_TWO_HOP` search returns all of its result slots, unsorted, instead of the `k` nearest. See [All candidates without a top-k selection](#all-candidates-without-a-top-k-selection). |
 
 ## Tuning
 

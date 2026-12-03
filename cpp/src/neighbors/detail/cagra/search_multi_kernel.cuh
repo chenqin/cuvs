@@ -333,7 +333,8 @@ struct search
          int64_t dim,
          int64_t dataset_size,
          int64_t graph_degree,
-         uint32_t topk)
+         uint32_t topk,
+         uint64_t max_launch_rows)
     : base_type(res, params, dataset_desc, dim, dataset_size, graph_degree, topk),
       result_indices(
         0, raft::resource::get_cuda_stream(res), raft::resource::get_workspace_resource_ref(res)),
@@ -356,16 +357,17 @@ struct search
       output_values_storage(
         0, raft::resource::get_cuda_stream(res), raft::resource::get_workspace_resource_ref(res))
   {
-    set_params(res);
+    set_params(res, max_launch_rows);
   }
 
-  void set_params(raft::resources const& res)
+  void set_params(raft::resources const& res, uint64_t max_launch_rows)
   {
     //
     // Allocate memory for intermediate buffer and workspace.
     //
     result_buffer_size            = itopk_size + (search_width * graph_degree);
     result_buffer_allocation_size = result_buffer_size + itopk_size;
+    base_type::check_launch_size(result_buffer_allocation_size, max_launch_rows);
     result_indices.resize(result_buffer_allocation_size * max_queries,
                           raft::resource::get_cuda_stream(res));
     result_distances.resize(result_buffer_allocation_size * max_queries,
@@ -691,7 +693,13 @@ struct search
         [source_indices_ptr, buf_result_indices, topk] __device__(auto offset) {
           auto i = offset / topk;
           auto j = offset % topk;
-          return static_cast<OutputIndexT>(source_indices_ptr[buf_result_indices(i, j)]);
+          // A slot that the search could not fill holds an all-ones index, whose most significant
+          // bit remove_parent_bit() may have cleared. It has no source index.
+          constexpr INDEX_T invalid_index = ~INDEX_T{0};
+          const INDEX_T x                 = buf_result_indices(i, j);
+          return (x | utils::gen_index_msb_1_mask<INDEX_T>::value) == invalid_index
+                   ? static_cast<OutputIndexT>(invalid_index)
+                   : static_cast<OutputIndexT>(source_indices_ptr[x]);
         });
     } else {
       batched_memcpy(topk_indices_ptr,

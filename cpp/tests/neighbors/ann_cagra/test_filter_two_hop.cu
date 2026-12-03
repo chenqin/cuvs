@@ -14,6 +14,7 @@
 #include <cuvs/core/bloom_filter.hpp>
 #include <cuvs/core/roaring_allowlist.hpp>
 #include <cuvs/neighbors/cagra.hpp>
+#include <cuvs/neighbors/composite/index.hpp>
 
 #include <raft/core/copy.cuh>
 #include <raft/core/device_mdarray.hpp>
@@ -24,11 +25,14 @@
 #include <raft/core/resource/device_properties.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <random>
 #include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -54,13 +58,16 @@ constexpr float known_filtering_rate = 0.9f;
 
 class CagraFilterTwoHopTest : public ::testing::Test {
  protected:
-  explicit CagraFilterTwoHopTest(int64_t n_dim = 16) : n_dim(n_dim) {}
+  explicit CagraFilterTwoHopTest(int64_t n_dim = 16, float cluster_sigma = 0.05f)
+    : n_dim(n_dim), cluster_sigma(cluster_sigma)
+  {
+  }
 
   void SetUp() override
   {
     std::mt19937 gen(1234);
     std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
-    std::normal_distribution<float> noise(0.0f, 0.05f);
+    std::normal_distribution<float> noise(0.0f, cluster_sigma);
     const int64_t n_clusters = n_rows / per_cluster;
     std::vector<float> centers(n_clusters * n_dim);
     for (auto& x : centers) {
@@ -323,6 +330,7 @@ class CagraFilterTwoHopTest : public ::testing::Test {
 
   raft::resources res;
   const int64_t n_dim;
+  const float cluster_sigma;
   std::vector<float> host_rows;
   std::vector<float> host_queries;
   std::vector<std::vector<uint32_t>> host_bits;
@@ -532,6 +540,609 @@ TEST_F(CagraFilterTwoHopTest, QueryBitsetsNeedBitsetFilter)
   cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t> bytes_filter(
     cuvs::core::bitset_view<uint32_t, int64_t>(bits[0].data_handle(), n_rows, 8));
   EXPECT_THROW(search(params, bytes_filter), raft::logic_error);
+}
+
+// With search_params::select_topk = false the search returns all of its result slots, unsorted.
+constexpr double min_recall_all_slots = 0.95;
+
+class CagraFilterTwoHopAllSlotsTest : public CagraFilterTwoHopTest {
+ protected:
+  explicit CagraFilterTwoHopAllSlotsTest(int64_t n_dim = 16, float cluster_sigma = 0.05f)
+    : CagraFilterTwoHopTest(n_dim, cluster_sigma)
+  {
+  }
+
+  template <typename OutT = uint32_t>
+  struct slots {
+    int64_t width;
+    std::vector<OutT> ids;
+    std::vector<float> distances;
+  };
+
+  // The filter passes nine clusters in ten, 18,000 rows: more than the result slots of any search
+  // below.
+  int add_wide_filter()
+  {
+    std::vector<uint32_t> words((n_rows + 31) / 32, 0u);
+    for (int64_t i = 0; i < n_rows; i++) {
+      if ((i / per_cluster) % 10 != 0) { words[i / 32] |= 1u << (i % 32); }
+    }
+    return add_filter(std::move(words));
+  }
+
+  static cagra::search_params all_slots_params(int64_t width)
+  {
+    auto params           = two_hop_params();
+    params.itopk_size     = width;
+    params.max_iterations = 0;
+    params.select_topk    = false;
+    return params;
+  }
+
+  template <typename OutT = uint32_t>
+  slots<OutT> search_slots(cagra::search_params const& params,
+                           cuvs::neighbors::filtering::base_filter const& sample_filter,
+                           int64_t width,
+                           cagra::index<float, uint32_t> const& idx)
+  {
+    auto stream    = raft::resource::get_cuda_stream(res);
+    auto neighbors = raft::make_device_matrix<OutT, int64_t>(res, n_queries, width);
+    auto distances = raft::make_device_matrix<float, int64_t>(res, n_queries, width);
+    cagra::search(res,
+                  params,
+                  idx,
+                  raft::make_const_mdspan(queries->view()),
+                  neighbors.view(),
+                  distances.view(),
+                  sample_filter);
+    slots<OutT> out{
+      width, std::vector<OutT>(n_queries * width), std::vector<float>(n_queries * width)};
+    raft::copy(out.ids.data(), neighbors.data_handle(), out.ids.size(), stream);
+    raft::copy(out.distances.data(), distances.data_handle(), out.distances.size(), stream);
+    raft::resource::sync_stream(res);
+    return out;
+  }
+
+  template <typename OutT = uint32_t>
+  slots<OutT> search_slots(cagra::search_params const& params,
+                           cuvs::neighbors::filtering::base_filter const& sample_filter,
+                           int64_t width)
+  {
+    return search_slots<OutT>(params, sample_filter, width, *index);
+  }
+
+  // Squared L2 distance, or the negated inner product: smaller is closer for both.
+  double score(int64_t q, int64_t row, bool inner_product) const
+  {
+    double l2 = 0, ip = 0;
+    for (int64_t d = 0; d < n_dim; d++) {
+      const double x = host_rows[row * n_dim + d], y = host_queries[q * n_dim + d];
+      l2 += (x - y) * (x - y);
+      ip += x * y;
+    }
+    return inner_product ? -ip : l2;
+  }
+
+  struct summary {
+    int64_t min_filled = std::numeric_limits<int64_t>::max();  // fewest filled slots of a query
+    double mean_filled = 0;                                    // filled slots per query
+    double recall      = 0;  // share of the exact n_truth nearest rows that are in the slots
+    double recall_cut  = 0;  // the same after sorting the slots and keeping n_truth of them
+  };
+
+  // Checks every slot: a filled one holds a row that passes the filter of its query, once, with its
+  // exact distance; an empty one holds invalid_row and the worst distance. `to_row` maps a returned
+  // index to the row of the dataset.
+  template <typename OutT, typename FilterOf, typename ToRow>
+  summary check(
+    slots<OutT> const& found, FilterOf filter_of, int64_t n_truth, bool inner_product, ToRow to_row)
+  {
+    const float worst =
+      inner_product ? -std::numeric_limits<float>::max() : std::numeric_limits<float>::max();
+    summary out;
+    int64_t hits = 0, hits_cut = 0, total = 0;
+    for (int64_t q = 0; q < n_queries; q++) {
+      const int f = filter_of(q);
+      std::vector<std::pair<double, int64_t>> ranked;
+      for (int64_t row = 0; row < n_rows; row++) {
+        if (passes(f, row)) { ranked.emplace_back(score(q, row, inner_product), row); }
+      }
+      const auto n = std::min<int64_t>(n_truth, ranked.size());
+      std::partial_sort(ranked.begin(), ranked.begin() + n, ranked.end());
+      std::vector<bool> is_truth(n_rows, false);
+      for (int64_t i = 0; i < n; i++) {
+        is_truth[ranked[i].second] = true;
+      }
+
+      std::vector<bool> seen(n_rows, false);
+      std::vector<std::pair<float, int64_t>> filled;
+      int64_t wrong_rows = 0, repeated = 0, wrong_distances = 0, wrong_empty = 0;
+      for (int64_t i = 0; i < found.width; i++) {
+        const OutT id        = found.ids[q * found.width + i];
+        const float distance = found.distances[q * found.width + i];
+        if (id == static_cast<OutT>(invalid_row)) {
+          wrong_empty += distance != worst;
+          continue;
+        }
+        const int64_t row = static_cast<uint64_t>(id) < n_rows ? to_row(id) : -1;
+        if (row < 0 || !passes(f, static_cast<uint32_t>(row))) {
+          wrong_rows++;
+          continue;
+        }
+        repeated += seen[row];
+        seen[row]             = true;
+        const double expected = score(q, row, inner_product) * (inner_product ? -1 : 1);
+        wrong_distances += std::abs(distance - expected) > 1e-4 * (1 + std::abs(expected));
+        filled.emplace_back(inner_product ? -distance : distance, row);
+        hits += is_truth[row];
+      }
+      EXPECT_EQ(wrong_rows, 0) << "query " << q << " returned rows that do not pass its filter";
+      EXPECT_EQ(repeated, 0) << "query " << q << " returned rows more than once";
+      EXPECT_EQ(wrong_distances, 0) << "query " << q;
+      EXPECT_EQ(wrong_empty, 0) << "query " << q << " has empty slots without the worst distance";
+      std::sort(filled.begin(), filled.end());
+      for (int64_t i = 0; i < std::min<int64_t>(n, filled.size()); i++) {
+        hits_cut += is_truth[filled[i].second];
+      }
+      out.min_filled = std::min<int64_t>(out.min_filled, filled.size());
+      out.mean_filled += static_cast<double>(filled.size()) / static_cast<double>(n_queries);
+      total += n;
+    }
+    out.recall     = static_cast<double>(hits) / static_cast<double>(total);
+    out.recall_cut = static_cast<double>(hits_cut) / static_cast<double>(total);
+    return out;
+  }
+
+  template <typename OutT, typename FilterOf>
+  summary check(slots<OutT> const& found,
+                FilterOf filter_of,
+                int64_t n_truth,
+                bool inner_product = false)
+  {
+    return check(found, filter_of, n_truth, inner_product, [](int64_t id) { return id; });
+  }
+
+  // Expects the search to fail with a message that names select_topk.
+  template <typename Search>
+  static void expect_rejected(Search search, std::string const& what)
+  {
+    try {
+      search();
+      ADD_FAILURE() << what << " was not rejected";
+    } catch (raft::exception const& e) {
+      EXPECT_NE(std::string(e.what()).find("select_topk"), std::string::npos)
+        << what << " failed with another error: " << e.what();
+    }
+  }
+
+  void one_bitset_per_query_in_batches_all_slots()
+  {
+    constexpr int64_t width = 1056;
+    const int wide          = add_wide_filter();
+    auto filter_of          = [wide](int64_t q) { return q % 3 == 2 ? wide : int(q % 3); };
+    auto pointers           = query_pointers(filter_of);
+    auto params             = all_slots_params(width);
+    params.max_queries      = 5;
+    params.query_bitsets    = as_query_bitsets(pointers);
+    const auto result       = check(search_slots(params, filter(0), width), filter_of, 100);
+    EXPECT_GE(result.recall, min_recall_all_slots);
+    EXPECT_GE(result.min_filled, width * 2 / 5);
+  }
+};
+
+class CagraFilterTwoHopAllSlotsOddWidthTest : public CagraFilterTwoHopAllSlotsTest {
+ protected:
+  CagraFilterTwoHopAllSlotsOddWidthTest() : CagraFilterTwoHopAllSlotsTest(17) {}
+};
+
+// Clusters so wide that they overlap: the walks of a query spread over the graph, and the thread
+// blocks of a search fill nearly all of their slots.
+class CagraFilterTwoHopAllSlotsSpreadTest : public CagraFilterTwoHopAllSlotsTest {
+ protected:
+  CagraFilterTwoHopAllSlotsSpreadTest() : CagraFilterTwoHopAllSlotsTest(16, 1.0f) {}
+};
+
+// More result slots than the 1,024 that a top-k selection supports. `max_iterations` is automatic.
+TEST_F(CagraFilterTwoHopAllSlotsTest, ReturnsMoreThan1024Candidates)
+{
+  const int wide = add_wide_filter();
+  for (int64_t width : {1024, 2048, 10016}) {
+    const auto found  = search_slots(all_slots_params(width), filter(wide), width);
+    const auto result = check(found, [wide](int64_t) { return wide; }, width / 2);
+    EXPECT_GE(result.recall, min_recall_all_slots) << "width " << width;
+    // The walks converge to the clusters near the query, so some thread blocks find no more rows.
+    EXPECT_GE(result.min_filled, width * 2 / 5) << "width " << width;
+  }
+}
+
+// The automatic `max_iterations` does not grow with the number of slots. If it did, as it does with
+// k in a search with the selection, this search would run thousands of iterations, for which the
+// traversed hash table would need more entries than it supports, and it would fail.
+TEST_F(CagraFilterTwoHopAllSlotsTest, AutomaticDepthAllowsVeryWideSearch)
+{
+  constexpr int64_t width = 160000, n_passing = n_rows * 9 / 10;
+  const int wide    = add_wide_filter();
+  const auto found  = search_slots(all_slots_params(width), filter(wide), width);
+  const auto result = check(found, [wide](int64_t) { return wide; }, 2000);
+  EXPECT_GE(result.recall, min_recall_all_slots);
+  // Only 18,000 rows pass, so most slots are empty.
+  EXPECT_GE(result.min_filled, n_passing * 4 / 5);
+}
+
+TEST_F(CagraFilterTwoHopAllSlotsSpreadTest, FillsNearlyAllSlots)
+{
+  const int wide = add_wide_filter();
+  for (int64_t width : {2048, 10016}) {
+    const auto found  = search_slots(all_slots_params(width), filter(wide), width);
+    const auto result = check(found, [wide](int64_t) { return wide; }, width / 2);
+    EXPECT_GE(result.recall, min_recall_two_hop) << "width " << width;
+    EXPECT_GE(result.min_filled, width * 9 / 10) << "width " << width;
+  }
+}
+
+// The same search with and without the selection. Two searches do not return identical results, so
+// both are held to a recall floor: the default one, and the slots sorted here and cut to k.
+TEST_F(CagraFilterTwoHopAllSlotsTest, SortedSlotsReachTheRecallOfTopK)
+{
+  constexpr int64_t top_k = 1000, width = 2048;
+  const int wide        = add_wide_filter();
+  auto filter_of        = [wide](int64_t) { return wide; };
+  auto params           = all_slots_params(width);
+  params.max_iterations = 32;
+  const auto all        = check(search_slots(params, filter(wide), width), filter_of, top_k);
+  params.select_topk    = true;
+  const auto selected   = check(search_slots(params, filter(wide), top_k), filter_of, top_k);
+  EXPECT_GE(selected.recall, min_recall_two_hop);
+  EXPECT_GE(all.recall_cut, min_recall_two_hop);
+  EXPECT_GE(all.recall_cut, selected.recall - 0.02);
+}
+
+TEST_F(CagraFilterTwoHopAllSlotsTest, SearchWidthSetsTheNumberOfSlots)
+{
+  // itopk_size is rounded up to a multiple of 32, and search_width counts thread blocks of 32
+  // slots.
+  auto params = all_slots_params(100);
+  EXPECT_GE(check(
+              search_slots(params, filter(0), 128), [](int64_t) { return 0; }, 10)
+              .recall,
+            min_recall_two_hop);
+  params.search_width = 64;
+  EXPECT_GE(check(
+              search_slots(params, filter(0), 2048), [](int64_t) { return 0; }, 100)
+              .recall,
+            min_recall_all_slots);
+}
+
+TEST_F(CagraFilterTwoHopAllSlotsTest, QueryBitsetsFollowBatchOffset)
+{
+  one_bitset_per_query_in_batches_all_slots();
+}
+
+// Queries of 17 floats are searched one per launch.
+TEST_F(CagraFilterTwoHopAllSlotsOddWidthTest, QueryBitsetsFollowBatchOffset)
+{
+  one_bitset_per_query_in_batches_all_slots();
+}
+
+TEST_F(CagraFilterTwoHopAllSlotsTest, WideOutputIndices)
+{
+  constexpr int64_t width = 2048;
+  const int wide          = add_wide_filter();
+  auto filter_of          = [wide](int64_t q) { return q % 2 == 0 ? wide : 0; };
+  auto pointers           = query_pointers(filter_of);
+  auto params             = all_slots_params(width);
+  params.max_queries      = 5;
+  params.query_bitsets    = as_query_bitsets(pointers);
+  const auto found        = search_slots<int64_t>(params, filter(0), width);
+  EXPECT_GE(check(found, filter_of, 1000).recall, min_recall_all_slots);
+  // Filter 0 passes 2,000 rows, fewer than the slots: check() accepts only 0xffffffff, not -1, as
+  // the index of an empty slot, which is also what a search with select_topk = true returns.
+  EXPECT_GT(std::count(found.ids.begin(), found.ids.end(), int64_t{invalid_row}), 0);
+}
+
+// The distances of an inner product index are negated by the search and restored afterwards.
+TEST_F(CagraFilterTwoHopAllSlotsTest, InnerProduct)
+{
+  cagra::index_params index_params;
+  index_params.metric                    = cuvs::distance::DistanceType::InnerProduct;
+  index_params.graph_degree              = 32;
+  index_params.intermediate_graph_degree = 64;
+  auto ip_index                          = cagra::build(res, index_params, padded->view);
+  constexpr int64_t width                = 2048;
+  const int wide                         = add_wide_filter();
+  auto result                            = check(
+    search_slots(all_slots_params(width), filter(wide), width, ip_index),
+    [wide](int64_t) { return wide; },
+    500,
+    true);
+  EXPECT_GE(result.recall, min_recall_two_hop);
+  EXPECT_GE(result.min_filled, width / 2);
+  // Empty slots have the worst inner product.
+  const int none   = add_filter(std::vector<uint32_t>((n_rows + 31) / 32, 0u));
+  const auto found = search_slots(all_slots_params(width), filter(none), width, ip_index);
+  EXPECT_EQ(std::count(found.ids.begin(), found.ids.end(), invalid_row), n_queries * width);
+  EXPECT_EQ(
+    std::count(found.distances.begin(), found.distances.end(), -std::numeric_limits<float>::max()),
+    n_queries * width);
+}
+
+// The distances of a cosine index are scaled by the norm of the query and can be infinite in empty
+// slots. Only six rows pass, so that both searches return all of them and have empty slots.
+TEST_F(CagraFilterTwoHopAllSlotsTest, CosineMatchesTopK)
+{
+  cagra::index_params index_params;
+  index_params.metric                    = cuvs::distance::DistanceType::CosineExpanded;
+  index_params.graph_degree              = 32;
+  index_params.intermediate_graph_degree = 64;
+  auto cosine_index                      = cagra::build(res, index_params, padded->view);
+  std::vector<uint32_t> words((n_rows + 31) / 32, 0u);
+  for (auto row : {4203, 4217, 4230, 4244, 4268, 4291}) {
+    words[row / 32] |= 1u << (row % 32);
+  }
+  const int few           = add_filter(std::move(words));
+  constexpr int64_t width = 2048;
+  auto params             = all_slots_params(width);
+  const auto all          = search_slots(params, filter(few), width, cosine_index);
+  params.select_topk      = true;
+  const auto selected     = search_slots(params, filter(few), k, cosine_index);
+  for (int64_t q = 0; q < n_queries; q++) {
+    std::vector<std::pair<float, uint32_t>> slots;
+    for (int64_t i = 0; i < width; i++) {
+      slots.emplace_back(all.distances[q * width + i], all.ids[q * width + i]);
+    }
+    // Empty slots have the worst distance, so the first k are the six rows and four empty slots.
+    std::sort(slots.begin(), slots.end());
+    for (int64_t i = 0; i < k; i++) {
+      EXPECT_EQ(slots[i].second, selected.ids[q * k + i]) << "query " << q << ", neighbor " << i;
+      EXPECT_FLOAT_EQ(slots[i].first, selected.distances[q * k + i]) << "query " << q;
+      EXPECT_EQ(slots[i].second == invalid_row, i >= 6) << "query " << q << ", neighbor " << i;
+    }
+  }
+}
+
+// Only six rows pass: most slots are empty, also after the map to source indices, and the filled
+// ones can be in the slots of any thread block.
+TEST_F(CagraFilterTwoHopAllSlotsTest, SourceIndicesKeepEmptySlots)
+{
+  // Node i of the graph is row n_rows - 1 - i of the source dataset. Filters are over source rows.
+  std::vector<uint32_t> source(n_rows);
+  for (int64_t i = 0; i < n_rows; i++) {
+    source[i] = static_cast<uint32_t>(n_rows - 1 - i);
+  }
+  index->update_source_indices(
+    res, raft::make_host_vector_view<const uint32_t, int64_t>(source.data(), n_rows));
+  auto to_node = [](int64_t id) { return n_rows - 1 - id; };
+
+  std::vector<uint32_t> few((n_rows + 31) / 32, 0u), half((n_rows + 31) / 32, 0u);
+  std::vector<uint32_t> few_nodes((n_rows + 31) / 32, 0u), half_nodes((n_rows + 31) / 32, 0u);
+  auto set = [](std::vector<uint32_t>& words, int64_t i) { words[i / 32] |= 1u << (i % 32); };
+  for (int64_t node : {4203, 4217, 4230, 4244, 4268, 4291}) {
+    set(few, source[node]);
+    set(few_nodes, node);
+  }
+  for (int64_t node = 0; node < n_rows; node++) {
+    if ((node / per_cluster) % 2 == 0) {
+      set(half, source[node]);
+      set(half_nodes, node);
+    }
+  }
+  const int few_f = add_filter(std::move(few)), half_f = add_filter(std::move(half));
+  // check() works on rows of the dataset, which are the graph nodes here.
+  const int few_n = add_filter(std::move(few_nodes)), half_n = add_filter(std::move(half_nodes));
+
+  constexpr int64_t width = 2048;
+  const auto params       = all_slots_params(width);
+  auto result             = check(
+    search_slots(params, filter(half_f), width),
+    [half_n](int64_t) { return half_n; },
+    1000,
+    false,
+    to_node);
+  EXPECT_GE(result.recall, min_recall_all_slots);
+  EXPECT_GE(result.min_filled, width * 2 / 5);
+  // A seed node is searched for in random words of the bitset, or among random nodes when there are
+  // source indices. Six rows of 20,000 are found by most queries, not by every one.
+  auto few_of = [few_n](int64_t) { return few_n; };
+  EXPECT_GE(check(search_slots(params, filter(few_f), width), few_of, 6, false, to_node).recall,
+            min_recall_two_hop);
+  EXPECT_GE(
+    check(search_slots<int64_t>(params, filter(few_f), width), few_of, 6, false, to_node).recall,
+    min_recall_two_hop);
+
+  // The default search maps its empty slots in the same way.
+  auto topk_params        = params;
+  topk_params.select_topk = true;
+  EXPECT_GE(check(search_slots(topk_params, filter(few_f), k), few_of, 6, false, to_node).recall,
+            min_recall_two_hop);
+}
+
+TEST_F(CagraFilterTwoHopAllSlotsTest, FewOrNoPassingRows)
+{
+  constexpr int64_t width = 2048;
+  std::vector<uint32_t> words((n_rows + 31) / 32, 0u);
+  for (auto row : {4203, 4217, 4230, 4244, 4268, 4291}) {
+    words[row / 32] |= 1u << (row % 32);
+  }
+  const int few     = add_filter(std::move(words));
+  const auto result = check(
+    search_slots(all_slots_params(width), filter(few), width), [few](int64_t) { return few; }, 6);
+  EXPECT_EQ(result.recall, 1.0);
+  EXPECT_EQ(result.min_filled, 6);
+
+  const int none   = add_filter(std::vector<uint32_t>((n_rows + 31) / 32, 0u));
+  const auto empty = search_slots(all_slots_params(width), filter(none), width);
+  EXPECT_EQ(std::count(empty.ids.begin(), empty.ids.end(), invalid_row), n_queries * width);
+}
+
+// When the traversed hash table that the thread blocks of a query share is full, the search must
+// drop nodes, not return them twice. 113 thread blocks need 113 * 32 = 3,616 entries, for which a
+// fill rate of 0.89 selects a table of 4,096. A parent node that is pushed out of the list of a
+// thread block keeps its entry, so the table can run out of entries. With the larger table of the
+// second search it does not, and more slots are filled: in the runs this test was written with, all
+// 3,616 slots of a query against 3,561 to 3,568 on average with the small table.
+TEST_F(CagraFilterTwoHopAllSlotsSpreadTest, FullHashTableKeepsRowsUnique)
+{
+  constexpr int64_t width      = 113 * 32;
+  const int wide               = add_wide_filter();
+  auto filter_of               = [wide](int64_t) { return wide; };
+  auto params                  = all_slots_params(width);
+  params.hashmap_max_fill_rate = 0.89;
+  params.max_iterations        = 32;
+  const auto small             = check(search_slots(params, filter(wide), width), filter_of, 1000);
+  params.hashmap_min_bitlen    = 14;
+  const auto large             = check(search_slots(params, filter(wide), width), filter_of, 1000);
+  EXPECT_LT(small.mean_filled, large.mean_filled);
+  EXPECT_GE(small.min_filled, width / 2);
+  EXPECT_GE(small.recall, min_recall_two_hop);
+}
+
+// Filters that the kernel calls instead of reading bitset words, and AUTO when it selects
+// PASSING_TWO_HOP.
+TEST_F(CagraFilterTwoHopAllSlotsTest, OtherFiltersAndAuto)
+{
+  constexpr int64_t width = 2048;
+  auto params             = all_slots_params(width);
+  auto filter_0           = [](int64_t) { return 0; };
+
+  cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t> bytes_filter(
+    cuvs::core::bitset_view<uint32_t, int64_t>(bits[0].data_handle(), n_rows, 8));
+  EXPECT_GE(check(search_slots(params, bytes_filter, width), filter_0, 500).recall,
+            min_recall_all_slots);
+
+  // Filter 0: the clusters of 100 rows whose number is 3 modulo 10.
+  cuvs::neighbors::filtering::udf_filter udf_filter(
+    "__device__ bool cuvs_filter_udf(uint32_t, source_index_t row, void*) {"
+    " return (row / 100) % 10 == 3; }");
+  EXPECT_GE(check(search_slots(params, udf_filter, width), filter_0, 500).recall,
+            min_recall_all_slots);
+
+  std::vector<uint32_t> ids;
+  for (uint32_t row = 0; row < n_rows; row++) {
+    if (passes(0, row)) { ids.push_back(row); }
+  }
+  auto allowlist = cuvs::core::roaring_allowlist::from_ids(
+    res,
+    n_rows,
+    raft::make_host_vector_view<const uint32_t, int64_t>(ids.data(), ids.size()),
+    true);
+  std::vector<cuvs::core::roaring_allowlist_view> views(n_queries, allowlist.view());
+  cuvs::neighbors::filtering::roaring_bitmap_filter roaring_filter(res, views);
+  EXPECT_GE(check(search_slots(params, roaring_filter, width), filter_0, 500).recall,
+            min_recall_all_slots);
+
+  // At this false-positive rate the bloom filter is expected to pass exactly the rows added to it.
+  auto rows = raft::make_device_vector<uint32_t, int64_t>(res, ids.size());
+  raft::copy(rows.data_handle(), ids.data(), ids.size(), raft::resource::get_cuda_stream(res));
+  cuvs::core::bloom_filter bloom(
+    res, n_rows, static_cast<float>(ids.size()) / static_cast<float>(n_rows), 1e-6f);
+  bloom.add(res, raft::make_const_mdspan(rows.view()));
+  EXPECT_GE(
+    check(
+      search_slots(params, cuvs::neighbors::filtering::bloom_filter(bloom), width), filter_0, 500)
+      .recall,
+    min_recall_all_slots);
+
+  params.algo             = cagra::search_algo::AUTO;
+  params.filter_expansion = cagra::filter_expansion_mode::AUTO;
+  EXPECT_GE(check(search_slots(params, filter(0), width), filter_0, 500).recall,
+            min_recall_all_slots);
+}
+
+TEST_F(CagraFilterTwoHopAllSlotsTest, RejectsWrongWidth)
+{
+  for (int64_t width : {10, 2016, 2047, 2080}) {
+    try {
+      search_slots(all_slots_params(2048), filter(0), width);
+      ADD_FAILURE() << "width " << width << " was not rejected";
+    } catch (raft::logic_error const& e) {
+      EXPECT_NE(std::string(e.what()).find("2048"), std::string::npos) << e.what();
+    }
+  }
+}
+
+// select_topk = false must fail, not be ignored, wherever the search is not a PASSING_TWO_HOP
+// search of a single index by MULTI_CTA.
+TEST_F(CagraFilterTwoHopAllSlotsTest, RejectsOtherSearches)
+{
+  constexpr int64_t width = 256;
+  auto rejects            = [&](cagra::search_params const& params,
+                     cuvs::neighbors::filtering::base_filter const& sample_filter,
+                     std::string const& what) {
+    expect_rejected([&] { search_slots(params, sample_filter, width); }, what);
+    // Also with a number of columns that the search would accept.
+    expect_rejected([&] { search_slots(params, sample_filter, k); }, what);
+  };
+
+  cuvs::neighbors::filtering::none_sample_filter no_filter;
+  for (auto algo : {cagra::search_algo::MULTI_CTA, cagra::search_algo::AUTO}) {
+    auto params = all_slots_params(width);
+    params.algo = algo;
+    rejects(params, no_filter, "a search without a filter");
+    params.filter_expansion = cagra::filter_expansion_mode::SCORE_ALL;
+    rejects(params, filter(0), "SCORE_ALL");
+  }
+
+  for (auto algo : {cagra::search_algo::SINGLE_CTA, cagra::search_algo::MULTI_KERNEL}) {
+    auto params = all_slots_params(width);
+    params.algo = algo;
+    rejects(params, filter(0), "another algorithm");
+  }
+
+  for (auto algo : {cagra::search_algo::MULTI_CTA, cagra::search_algo::AUTO}) {
+    auto params       = all_slots_params(width);
+    params.algo       = algo;
+    params.persistent = true;
+    rejects(params, filter(0), "persistent");
+  }
+
+  // AUTO selects SCORE_ALL for a filter whose rows are spread uniformly.
+  std::mt19937 gen(42);
+  std::vector<uint32_t> words((n_rows + 31) / 32, 0u);
+  for (int64_t i = 0; i < n_rows; i++) {
+    if (gen() % 10 == 0) { words[i / 32] |= 1u << (i % 32); }
+  }
+  auto params             = all_slots_params(width);
+  params.filter_expansion = cagra::filter_expansion_mode::AUTO;
+  rejects(params, filter(add_filter(std::move(words))), "AUTO with a uniform filter");
+
+  params         = all_slots_params(width);
+  auto neighbors = raft::make_device_matrix<uint32_t, int64_t>(res, n_queries, width);
+  auto distances = raft::make_device_matrix<float, int64_t>(res, n_queries, width);
+  const auto q   = raft::make_const_mdspan(queries->view());
+
+  auto partition_ids = raft::make_device_matrix<uint32_t, int64_t>(res, n_queries, width);
+  std::vector<const cagra::index<float, uint32_t>*> partitions{&*index, &*index};
+  std::vector<cuvs::core::bitset_view<uint32_t, int64_t>> partition_bitsets(
+    2, cuvs::core::bitset_view<uint32_t, int64_t>(bits[0].data_handle(), n_rows));
+  expect_rejected(
+    [&] {
+      cagra::search(res,
+                    params,
+                    partitions,
+                    q,
+                    partition_ids.view(),
+                    neighbors.view(),
+                    distances.view(),
+                    partition_bitsets);
+    },
+    "multi-partition search");
+
+  for (size_t n_children : {1, 2}) {
+    cuvs::neighbors::composite::composite_index<float, uint32_t> composite(
+      std::vector<cagra::device_padded_index<float, uint32_t>*>(n_children, &*index));
+    expect_rejected(
+      [&] { composite.search(res, params, q, neighbors.view(), distances.view(), filter(0)); },
+      "composite index search");
+  }
+
+  // The searches of an iterative build have no filter.
+  cagra::graph_build_params::iterative_search_params build_search;
+  build_search.select_topk = false;
+  cagra::index_params index_params;
+  index_params.graph_degree              = 32;
+  index_params.intermediate_graph_degree = 64;
+  index_params.graph_build_params        = build_search;
+  expect_rejected([&] { cagra::build(res, index_params, padded->view); }, "an iterative build");
 }
 
 // Only six rows, all in one cluster, pass the filter: fewer than k.

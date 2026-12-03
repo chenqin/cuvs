@@ -27,7 +27,8 @@ template <typename DataT,
 class factory {
  public:
   /**
-   * Create a search structure for dataset with dim features.
+   * Create a search structure for dataset with dim features. `max_launch_rows` is the largest
+   * number of queries that the structure will be called with.
    */
   static std::unique_ptr<
     search_plan_impl<DataT, IndexT, DistanceT, CagraSampleFilterT, SourceIndexT, OutputIndexT>>
@@ -37,10 +38,11 @@ class factory {
          int64_t dim,
          int64_t dataset_size,
          int64_t graph_degree,
-         uint32_t topk)
+         uint32_t topk,
+         uint64_t max_launch_rows)
   {
     search_plan_impl_base plan(params, dim, dataset_size, graph_degree, topk);
-    return dispatch_kernel(res, plan, dataset_desc);
+    return dispatch_kernel(res, plan, dataset_desc, max_launch_rows);
   }
 
  private:
@@ -48,7 +50,8 @@ class factory {
     search_plan_impl<DataT, IndexT, DistanceT, CagraSampleFilterT, SourceIndexT, OutputIndexT>>
   dispatch_kernel(raft::resources const& res,
                   search_plan_impl_base& plan,
-                  const dataset_descriptor_host<DataT, IndexT, DistanceT>& dataset_desc)
+                  const dataset_descriptor_host<DataT, IndexT, DistanceT>& dataset_desc,
+                  uint64_t max_launch_rows)
   {
     if (plan.algo == search_algo::SINGLE_CTA) {
       return std::make_unique<
@@ -59,12 +62,26 @@ class factory {
       return std::make_unique<
         multi_cta_search::
           search<DataT, IndexT, DistanceT, CagraSampleFilterT, SourceIndexT, OutputIndexT>>(
-        res, plan, dataset_desc, plan.dim, plan.dataset_size, plan.graph_degree, plan.topk);
+        res,
+        plan,
+        dataset_desc,
+        plan.dim,
+        plan.dataset_size,
+        plan.graph_degree,
+        plan.topk,
+        max_launch_rows);
     } else {
       return std::make_unique<
         multi_kernel_search::
           search<DataT, IndexT, DistanceT, CagraSampleFilterT, SourceIndexT, OutputIndexT>>(
-        res, plan, dataset_desc, plan.dim, plan.dataset_size, plan.graph_degree, plan.topk);
+        res,
+        plan,
+        dataset_desc,
+        plan.dim,
+        plan.dataset_size,
+        plan.graph_degree,
+        plan.topk,
+        max_launch_rows);
     }
   }
 };

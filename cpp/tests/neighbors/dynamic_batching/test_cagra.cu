@@ -196,6 +196,11 @@ TEST(dynamic_batching_upstream_params, query_bitsets_rejected)
   const uint32_t* const query_bitsets[] = {nullptr};
   upstream_params.query_bitsets         = query_bitsets;
   EXPECT_THROW(make_index(upstream_params), raft::logic_error);
+
+  // Only a direct cagra::search can return its result slots without selecting the top-k.
+  upstream_params.query_bitsets = nullptr;
+  upstream_params.select_topk   = false;
+  EXPECT_THROW(make_index(upstream_params), raft::logic_error);
 }
 
 }  // namespace cuvs::neighbors::dynamic_batching

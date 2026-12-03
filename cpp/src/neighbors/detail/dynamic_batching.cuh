@@ -876,7 +876,8 @@ inline auto validate_sample_filter(cuvs::neighbors::filtering::base_filter const
  * Reject upstream search parameters that hold one entry per query (`query_bitsets`). Dynamic
  * batching combines requests into a different query-row layout, so the entries would no longer
  * match the rows of the batched queries. validate_sample_filter() rejects roaring_bitmap_filter
- * for the same reason.
+ * for the same reason. Reject `select_topk = false` too, which only a direct cagra::search
+ * supports.
  */
 template <typename SearchParamsT>
 inline auto validate_upstream_params(const SearchParamsT& upstream_params) -> const SearchParamsT&
@@ -884,6 +885,11 @@ inline auto validate_upstream_params(const SearchParamsT& upstream_params) -> co
   if constexpr (requires { upstream_params.query_bitsets; }) {
     RAFT_EXPECTS(upstream_params.query_bitsets == nullptr,
                  "dynamic_batching does not support search_params::query_bitsets; use direct "
+                 "cagra::search instead.");
+  }
+  if constexpr (requires { upstream_params.select_topk; }) {
+    RAFT_EXPECTS(upstream_params.select_topk,
+                 "dynamic_batching does not support search_params::select_topk = false; use direct "
                  "cagra::search instead.");
   }
   return upstream_params;

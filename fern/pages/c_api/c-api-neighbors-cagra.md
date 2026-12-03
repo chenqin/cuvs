@@ -612,7 +612,7 @@ struct cuvsCagraSearchParams {
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `max_queries` | `size_t` | Maximum number of queries to search at the same time (batch size). Auto select when 0. |
+| `max_queries` | `size_t` | Maximum number of queries to search at the same time (batch size). Auto select when 0.<br /><br />With MULTI_CTA and MULTI_KERNEL, the hash tables of the queries of one batch must not have more than 2^32 entries in total, and neither must their result buffers; the search fails otherwise. In a multi-partition search, a query has one of each per partition. A smaller value splits the call into more batches. |
 | `itopk_size` | `size_t` | Number of intermediate search results retained during the search.<br /><br />This is the main knob to adjust trade off between accuracy and search speed. Higher values improve the search accuracy. |
 | `max_iterations` | `size_t` | Upper limit of search iterations. Auto select when 0. |
 | `algo` | [`enum cuvsCagraSearchAlgo`](/api-reference/c-api-neighbors-cagra#cuvscagrasearchalgo) | Which search implementation to use. |
