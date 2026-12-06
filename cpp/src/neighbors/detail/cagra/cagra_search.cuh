@@ -652,7 +652,8 @@ void search_multi_partition(
       std::nullopt,
       distances_slice,
       positions_view,
-      select_min);
+      select_min,
+      true);  // sorted: the selection alone does not sort the rows when topk > 256
 
     // Decode positions into partition_ids and neighbors (chunk slices):
     //   partition_ids[q, j] = pos / per_partition_topk

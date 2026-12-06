@@ -278,6 +278,13 @@ ConfigureTest(
 )
 
 ConfigureTest(
+  NAME NEIGHBORS_ANN_CAGRA_FILTER_SINGLE_CTA_TEST
+  PATH neighbors/ann_cagra/test_filter_single_cta.cu
+  GPUS 1
+  PERCENT 100
+)
+
+ConfigureTest(
   NAME NEIGHBORS_ANN_CAGRA_FILTER_TWO_HOP_TEST
   PATH neighbors/ann_cagra/test_filter_two_hop.cu
   GPUS 1

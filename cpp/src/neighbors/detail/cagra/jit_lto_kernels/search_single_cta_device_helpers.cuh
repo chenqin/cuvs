@@ -132,7 +132,7 @@ RAFT_DEVICE_INLINE_FUNCTION void pickup_next_parents(std::uint32_t* const termin
     num_new_parents += __popc(ballot_mask);
     if (num_new_parents >= search_width) { break; }
   }
-  if (threadIdx.x == 0 && (num_new_parents == 0)) { *terminate_flag = 1; }
+  if (threadIdx.x == 0) { *terminate_flag = (num_new_parents == 0); }
 }
 
 // Helper function for bitonic sort and full
@@ -620,45 +620,37 @@ RAFT_DEVICE_INLINE_FUNCTION void topk_by_bitonic_sort_and_merge(
   }
 }
 
-// This function move the invalid index element to the end of the itopk list.
-// Require : array_length % 32 == 0 && The invalid entry is only one.
+// Moves the invalid entries of a list that is in the order of the bitonic sort (swizzled) to its
+// end. The other entries keep their order. An entry only moves towards the start of the list, to a
+// position that the warp has already read.
+// Require : array_length % 32 == 0
 template <class IdxT>
 RAFT_DEVICE_INLINE_FUNCTION void move_invalid_to_end_of_list(IdxT* const index_array,
                                                              float* const distance_array,
                                                              const std::uint32_t array_length)
 {
-  constexpr std::uint32_t warp_size     = 32;
-  constexpr std::uint32_t invalid_index = utils::get_max_value<IdxT>();
-  const std::uint32_t lane_id           = threadIdx.x % warp_size;
+  constexpr std::uint32_t warp_size = 32;
+  constexpr IdxT invalid_index      = utils::get_max_value<IdxT>();
+  const std::uint32_t lane_id       = threadIdx.x;
+  if (lane_id >= warp_size) { return; }
 
-  if (threadIdx.x >= warp_size) { return; }
-
-  bool found_invalid = false;
-  if (array_length % warp_size == 0) {
-    for (std::uint32_t i = lane_id; i < array_length; i += warp_size) {
-      const auto index    = index_array[i];
-      const auto distance = distance_array[i];
-
-      if (found_invalid) {
-        index_array[i - 1]    = index;
-        distance_array[i - 1] = distance;
-      } else {
-        // Check if the index is invalid
-        const auto I_found_invalid = (index == invalid_index);
-        const auto who_has_invalid = raft::ballot(I_found_invalid);
-        // if a value that is loaded by a smaller lane id thread, shift the array
-        if (who_has_invalid << (warp_size - lane_id)) {
-          index_array[i - 1]    = index;
-          distance_array[i - 1] = distance;
-        }
-
-        found_invalid = who_has_invalid;
-      }
+  std::uint32_t num_valid = 0;
+  for (std::uint32_t i = lane_id; i < array_length; i += warp_size) {
+    const IdxT index               = index_array[device::swizzling(i)];
+    const float distance           = distance_array[device::swizzling(i)];
+    const bool is_valid            = index != invalid_index;
+    const std::uint32_t valid_mask = __ballot_sync(0xffffffff, is_valid);
+    __syncwarp();  // the ballot is no memory barrier between these reads and the writes below
+    if (is_valid) {
+      const auto j      = device::swizzling(num_valid + __popc(valid_mask & ((1u << lane_id) - 1)));
+      index_array[j]    = index;
+      distance_array[j] = distance;
     }
+    num_valid += __popc(valid_mask);
   }
-  if (lane_id == 0) {
-    index_array[array_length - 1]    = invalid_index;
-    distance_array[array_length - 1] = utils::get_max_value<float>();
+  for (std::uint32_t i = num_valid + lane_id; i < array_length; i += warp_size) {
+    index_array[device::swizzling(i)]    = invalid_index;
+    distance_array[device::swizzling(i)] = utils::get_max_value<float>();
   }
 }
 
