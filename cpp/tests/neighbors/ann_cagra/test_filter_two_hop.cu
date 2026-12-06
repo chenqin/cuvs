@@ -8,6 +8,7 @@
 #include "../cagra_padded_build_helpers.cuh"
 
 #include "../../../src/neighbors/detail/cagra/filter_expansion_choice.cuh"
+#include "../../../src/neighbors/detail/cagra/jit_lto_kernels/cagra_filter_payload.cuh"
 #include "../../../src/neighbors/detail/cagra/search_multi_cta_waves.hpp"
 
 #include <cuvs/core/bitset.hpp>
@@ -1232,6 +1233,142 @@ TEST_F(CagraFilterTwoHopTest, BitsetOfBytesFindsFilteredNeighbors)
     cuvs::core::bitset_view<uint32_t, int64_t>(bits[0].data_handle(), n_rows, 8));
   const auto found = search(two_hop_params(), bytes_filter);
   EXPECT_GE(filtered_recall(found, [](int64_t) { return 0; }), min_recall_two_hop);
+}
+
+// The words of a filter that passes the rows of the clusters whose number modulo `every` is in
+// `kept`.
+std::vector<uint32_t> cluster_filter_words(int64_t every, std::vector<int64_t> const& kept)
+{
+  std::vector<uint32_t> words((n_rows + 31) / 32, 0u);
+  for (int64_t i = 0; i < n_rows; i++) {
+    if (std::find(kept.begin(), kept.end(), (i / per_cluster) % every) != kept.end()) {
+      words[i / 32] |= 1u << (i % 32);
+    }
+  }
+  return words;
+}
+
+// The words of a filter that passes each row independently with probability `percent` / 100.
+std::vector<uint32_t> uniform_filter_words(uint32_t percent, uint32_t seed)
+{
+  std::mt19937 gen(seed);
+  std::vector<uint32_t> words((n_rows + 31) / 32, 0u);
+  for (int64_t i = 0; i < n_rows; i++) {
+    if (gen() % 100 < percent) { words[i / 32] |= 1u << (i % 32); }
+  }
+  return words;
+}
+
+// The automatic number of bridges of PASSING_TWO_HOP (search_params::two_hop_bridges = 0): the
+// multiple of 8 nearest to the b for which d p + b d p (1 - p) reaches 10.5, at least 8 and at most
+// the degree d.
+TEST(CagraFilterTwoHopBridges, AutomaticCountRule)
+{
+  using cuvs::neighbors::cagra::detail::two_hop_bridge_count;
+  EXPECT_EQ(two_hop_bridge_count(0.02f, 32), 16u);   // (10.5 - 0.64) / 0.6272 = 15.7
+  EXPECT_EQ(two_hop_bridge_count(0.04f, 32), 8u);    // 7.5
+  EXPECT_EQ(two_hop_bridge_count(0.035f, 32), 8u);   // 8.7
+  EXPECT_EQ(two_hop_bridge_count(0.03f, 32), 8u);    // 10.2
+  EXPECT_EQ(two_hop_bridge_count(0.025f, 32), 16u);  // 12.4
+  EXPECT_EQ(two_hop_bridge_count(0.015f, 32), 24u);  // 21.2
+  EXPECT_EQ(two_hop_bridge_count(0.08f, 32), 8u);    // 3.4, raised to 8
+  EXPECT_EQ(two_hop_bridge_count(0.5f, 32), 8u);     // d p alone is above 10.5
+  EXPECT_EQ(two_hop_bridge_count(1.0f, 32), 8u);     // every row passes: there is no bridge
+  EXPECT_EQ(two_hop_bridge_count(0.01f, 32), 32u);   // 32.1: every bridge
+  EXPECT_EQ(two_hop_bridge_count(0.0f, 32), 32u);    // no passing row was seen: every bridge
+  EXPECT_EQ(two_hop_bridge_count(0.01f, 64), 16u);   // (10.5 - 0.64) / 0.6336 = 15.6
+  EXPECT_EQ(two_hop_bridge_count(0.02f, 64), 8u);    // 7.4
+  EXPECT_EQ(two_hop_bridge_count(0.02f, 6), 6u);     // at most the degree
+}
+
+// two_hop_bridges = b below graph_degree (32) follows the b bridges nearest to the query, and b of
+// graph_degree or more every bridge, on a clustered filter and on a uniform one.
+TEST_F(CagraFilterTwoHopTest, BridgeCountsFindFilteredNeighbors)
+{
+  const int uniform = add_filter(uniform_filter_words(2, 11));
+  for (int f : {0, uniform}) {
+    for (uint32_t bridges : {1u, 4u, 8u, 16u, 31u, 32u, 1000u}) {
+      auto params            = two_hop_params();
+      params.two_hop_bridges = bridges;
+      EXPECT_GE(filtered_recall(search(params, f), [f](int64_t) { return f; }), min_recall_two_hop)
+        << "filter " << f << ", two_hop_bridges " << bridges;
+    }
+  }
+}
+
+// A number of bridges of graph_degree or more follows every bridge, in graph order, and computes
+// no distance for them, which is the search before two_hop_bridges existed. With one thread block
+// per query and a filter under which no step finds more child nodes than the result buffer holds,
+// the search is repeatable, so every such number returns the same rows.
+TEST_F(CagraFilterTwoHopTest, BridgeCountOfDegreeOrMoreFollowsEveryBridge)
+{
+  const int f             = add_filter(uniform_filter_words(1, 12));
+  auto params             = two_hop_params();
+  params.itopk_size       = 32;
+  params.two_hop_bridges  = 32;
+  const auto every_bridge = search(params, f);
+  for (int64_t q = 0; q < n_queries; q++) {
+    hits(every_bridge, q, f);  // every row passes the filter, once
+  }
+  for (uint32_t bridges : {32u, 33u, 64u, std::numeric_limits<uint32_t>::max()}) {
+    params.two_hop_bridges = bridges;
+    EXPECT_EQ(search(params, f), every_bridge) << "two_hop_bridges " << bridges;
+  }
+}
+
+// The automatic number of bridges (the default) at several pass rates: clustered filters that pass
+// one cluster in 50, one in 10 and three in 10, and uniform filters that pass 5% and 30% of the
+// rows.
+TEST_F(CagraFilterTwoHopTest, AutomaticBridgeCountFindsFilteredNeighbors)
+{
+  const std::vector<int> filters = {add_filter(cluster_filter_words(50, {1})),
+                                    0,
+                                    add_filter(cluster_filter_words(10, {1, 4, 7})),
+                                    add_filter(uniform_filter_words(5, 13)),
+                                    add_filter(uniform_filter_words(30, 14))};
+  for (int f : filters) {
+    EXPECT_GE(filtered_recall(search(two_hop_params(), f), [f](int64_t) { return f; }),
+              min_recall_two_hop)
+      << "filter " << f;
+  }
+}
+
+// The automatic number of bridges with one bitset per query: the filters of the queries pass
+// different shares of the rows, so the queries follow different numbers of bridges, and the query
+// with a null pointer is not filtered. Batches of five queries read their pointers at an offset.
+TEST_F(CagraFilterTwoHopTest, AutomaticBridgeCountWithQueryBitsets)
+{
+  const int sparse             = add_filter(cluster_filter_words(50, {1}));
+  const int dense              = add_filter(uniform_filter_words(30, 15));
+  constexpr int64_t unfiltered = 7;
+  auto filter_of               = [=](int64_t q) {
+    return q == unfiltered ? -1 : q % 3 == 0 ? sparse : q % 3 == 1 ? 0 : dense;
+  };
+  auto pointers        = query_pointers(filter_of);
+  auto params          = two_hop_params();
+  params.max_queries   = 5;
+  params.query_bitsets = as_query_bitsets(pointers);
+  const auto found     = search(params, 0);
+  EXPECT_GE(filtered_recall(found, filter_of), min_recall_two_hop);
+  // The unfiltered query may miss at most one of its k exact nearest rows.
+  EXPECT_GE(hits(found, unfiltered, -1), k - 1) << "the query with a null pointer";
+}
+
+// A filter without bitset words: the automatic number of bridges comes from filtering_rate when it
+// is above 0 (8 for 0.9, 16 for 0.98), and every bridge is followed otherwise.
+TEST_F(CagraFilterTwoHopTest, AutomaticBridgeCountFromFilteringRate)
+{
+  // Filter 0: the clusters of 100 rows whose number is 3 modulo 10.
+  cuvs::neighbors::filtering::udf_filter udf_filter(
+    "__device__ bool cuvs_filter_udf(uint32_t, source_index_t row, void*) {"
+    " return (row / 100) % 10 == 3; }");
+  for (float rate : {-1.0f, known_filtering_rate, 0.98f}) {
+    auto params           = two_hop_params();
+    params.filtering_rate = rate;
+    EXPECT_GE(filtered_recall(search(params, udf_filter), [](int64_t) { return 0; }),
+              min_recall_two_hop)
+      << "filtering_rate " << rate;
+  }
 }
 
 // With algo = AUTO, PASSING_TWO_HOP and query_bitsets each select MULTI_CTA. max_queries is set

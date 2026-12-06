@@ -83,6 +83,41 @@ void set_multi_cta_filter_flags(cagra_sample_filter<SourceIndexT>& payload,
   }
 }
 
+// Host: set the kCagraFilterBridgeCount* flags of `payload` (see cagra_filter_payload.cuh) for a
+// PASSING_TWO_HOP search whose `ps.two_hop_bridges` is below the graph degree. The search plan has
+// then added the distances of the bridges and their number to the shared memory (see smem_size in
+// search_multi_cta.cuh). The number of bridges the search follows:
+//   - two_hop_bridges in [1, graph_degree): that number.
+//   - 0 with bitset words (kCagraFilterBitsetWords or kCagraFilterQueryBitsets):
+//     kCagraFilterBridgeCountFromBitset, the kernel computes it for each query from its bitset.
+//   - 0 otherwise: two_hop_bridge_count() of 1 - ps.filtering_rate for a rate above 0.
+// Otherwise, or when the number reaches the graph degree, no flag is set and the search follows
+// every bridge.
+template <typename SourceIndexT>
+void set_two_hop_bridge_flags(cagra_sample_filter<SourceIndexT>& payload,
+                              const search_params& ps,
+                              uint32_t graph_degree)
+{
+  if ((payload.flags & kCagraFilterPassingTwoHop) == 0 || ps.two_hop_bridges >= graph_degree) {
+    return;
+  }
+  if (ps.two_hop_bridges == 0 &&
+      (payload.flags & (kCagraFilterBitsetWords | kCagraFilterQueryBitsets)) != 0) {
+    payload.flags |= kCagraFilterBridgeCountFromBitset;
+    return;
+  }
+  uint32_t count = ps.two_hop_bridges;
+  if (count == 0) {
+    count = ps.filtering_rate > 0.0f && ps.filtering_rate < 1.0f
+              ? two_hop_bridge_count(1.0f - ps.filtering_rate, graph_degree)
+              : graph_degree;
+  }
+  constexpr uint32_t kMaxCount = kCagraFilterBridgeCountMask >> kCagraFilterBridgeCountShift;
+  if (count < graph_degree && count <= kMaxCount) {
+    payload.flags |= count << kCagraFilterBridgeCountShift;
+  }
+}
+
 // Whether select_and_run() launches the search_multi_cta_small entry point. It does for thread
 // blocks of at most kSmallBlockMaxThreads threads, if the multiprocessors of the current device
 // hold kSmallBlockMinBlocksPerSm such thread blocks. Its default register cap is chosen for that
@@ -130,6 +165,7 @@ void select_and_run(const dataset_descriptor_host<DataT, IndexT, DistanceT>& dat
 {
   auto filter_payload = extract_cagra_sample_filter<SourceIndexT>(sample_filter, stream);
   set_multi_cta_filter_flags(filter_payload, sample_filter, ps);
+  set_two_hop_bridge_flags(filter_payload, ps, static_cast<uint32_t>(graph.extent(1)));
   const uint32_t query_id_offset = filter_payload.query_id_offset;
 
   const bool small   = use_small_block_entry_point(block_size);
