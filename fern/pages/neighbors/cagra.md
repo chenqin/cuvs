@@ -1204,6 +1204,13 @@ cagra::search(
 
 To drop the empty slots, copy the ones whose index is valid. To keep the `k` nearest candidates, select over `distances`, for example with `cuvs::selection::select_k`, which also takes `k` above 1,024; empty slots have the worst distance and are selected last. The exception is a cosine query whose norm is zero: all of its slots have the same distance, so test the index after the selection too.
 
+The example `examples/cpp/src/cagra_batched_dispatch_example.cu` serves searches from many caller threads this way. A caller puts a query and its own bitset into a shared lock-free queue and gets a ticket back at once. A dispatcher thread takes whatever is queued when one of its CUDA streams is free and sends it as one search call with `query_bitsets`, so several batches are in flight on separate streams. The device memory resource is a pool and each stream has its own handle with a pooled workspace, and the results are copied to pinned host memory, so the search call returns at once and the dispatcher never waits for the GPU. The example checks the batched results against one search per query and against exact answers:
+
+```bash
+./CAGRA_BATCHED_DISPATCH_EXAMPLE                                  # 200,000 random rows, 4,096 queries
+./CAGRA_BATCHED_DISPATCH_EXAMPLE --callers 16 --batch 128 --streams 2
+```
+
 ### Bitset filters from postings lists
 
 When the attributes a filter reads are kept as postings lists (for each value, the rows that hold it), `cuvs::core::postings::evaluate` (`cuvsPostingsEvaluate` in C) builds the filter's bitset on the GPU from the lists, without reading the attribute of every row. A filter is a postfix program: each leaf is the union of runs of a list (the rows of one value, or of a range of values, which are adjacent in the list), optionally complemented and then less the rows of one more run; `AND`, `OR`, `NOT`, `ALL` and `NONE` combine them. The work is proportional to the rows the leaves name plus one pass over the bitset per step, so a filter that names a few thousand rows of a 46-million-row index is built in tens of microseconds. The caller plans the program from its sorted values: a leaf that names most rows of a single-valued attribute is cheaper as the complement of the other values' runs, and a negated comparison that must not pass rows whose value is NULL excludes the NULL value's run.
