@@ -73,6 +73,7 @@ struct search
   using base_type::select_topk;
   using base_type::team_size;
   using base_type::thread_block_size;
+  using base_type::two_hop_bridges;
 
   using base_type::dim;
   using base_type::graph_degree;
@@ -148,6 +149,11 @@ struct search
       sizeof(int);                                              // result_position
     if (filter_expansion == filter_expansion_mode::PASSING_TWO_HOP) {
       smem_size += sizeof(INDEX_T) * graph_degree;  // bridges
+      // When the search may follow only the bridges nearest to the query (two_hop_bridges below
+      // the graph degree; see set_two_hop_bridge_flags): their distances and their number.
+      if (static_cast<int64_t>(two_hop_bridges) < graph_degree) {
+        smem_size += sizeof(DISTANCE_T) * graph_degree + sizeof(uint32_t);
+      }
     }
     RAFT_LOG_DEBUG("# smem_size: %u", smem_size);
 

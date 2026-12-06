@@ -1072,10 +1072,12 @@ TEST(CagraC, BuildSearchFilterExpansionAndQueryBitsets)
 
   cuvsCagraSearchParams_t search_params;
   cuvsCagraSearchParamsCreate(&search_params);
-  // Defaults: automatic filtering rate (0), CUVS_CAGRA_FILTER_SCORE_ALL and no per-query bitsets.
+  // Defaults: automatic filtering rate (0), CUVS_CAGRA_FILTER_SCORE_ALL, no per-query bitsets and
+  // the automatic number of bridges of CUVS_CAGRA_FILTER_PASSING_TWO_HOP (0).
   ASSERT_EQ(search_params->filtering_rate, 0.0f);
   ASSERT_EQ(search_params->filter_expansion, CUVS_CAGRA_FILTER_SCORE_ALL);
   ASSERT_EQ(search_params->query_bitsets, (uintptr_t)0);
+  ASSERT_EQ(search_params->two_hop_bridges, 0u);
 
   // CUVS_CAGRA_FILTER_PASSING_TWO_HOP finds the same neighbors and does not need a filtering
   // rate. cuvsCagraSearchParamsCreate leaves algo at SINGLE_CTA, so algo is set to MULTI_CTA.
@@ -1083,6 +1085,11 @@ TEST(CagraC, BuildSearchFilterExpansionAndQueryBitsets)
   search_params->filter_expansion = CUVS_CAGRA_FILTER_PASSING_TWO_HOP;
   ASSERT_EQ(search(search_params), CUVS_SUCCESS);
   expect_filtered_results();
+  // Following only the bridge nearest to the query finds them too.
+  search_params->two_hop_bridges = 1;
+  ASSERT_EQ(search(search_params), CUVS_SUCCESS);
+  expect_filtered_results();
+  search_params->two_hop_bridges = 0;
 
   // One bitset per query: rows 1 and 2 pass for queries 0 and 1, rows 0 and 3 pass for query 2,
   // and the null pointer leaves query 3 unfiltered. The bitset of `prefilter` is not read.
