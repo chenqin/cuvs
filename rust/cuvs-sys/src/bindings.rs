@@ -1273,10 +1273,11 @@ pub struct cuvsCagraSearchParams {
     pub traversal_scale: f32,
     pub traversal_flags: u32,
     pub traversal_dim_scales: usize,
+    pub two_hop_bridges: u32,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of cuvsCagraSearchParams"][::std::mem::size_of::<cuvsCagraSearchParams>() - 176usize];
+    ["Size of cuvsCagraSearchParams"][::std::mem::size_of::<cuvsCagraSearchParams>() - 184usize];
     ["Alignment of cuvsCagraSearchParams"]
         [::std::mem::align_of::<cuvsCagraSearchParams>() - 8usize];
     ["Offset of field: cuvsCagraSearchParams::max_queries"]
@@ -1331,6 +1332,8 @@ const _: () = {
         [::std::mem::offset_of!(cuvsCagraSearchParams, traversal_flags) - 160usize];
     ["Offset of field: cuvsCagraSearchParams::traversal_dim_scales"]
         [::std::mem::offset_of!(cuvsCagraSearchParams, traversal_dim_scales) - 168usize];
+    ["Offset of field: cuvsCagraSearchParams::two_hop_bridges"]
+        [::std::mem::offset_of!(cuvsCagraSearchParams, two_hop_bridges) - 176usize];
 };
 pub type cuvsCagraSearchParams_t = *mut cuvsCagraSearchParams;
 unsafe extern "C" {

@@ -461,10 +461,12 @@ enum cuvsCagraHashMode { HASH = 0, SMALL = 1, AUTO_HASH = 100 };
  * list.
  * - `CUVS_CAGRA_FILTER_PASSING_TWO_HOP`: The distance is computed only for nodes that pass the
  * filter, and only these nodes enter the itopk list and are selected as parent nodes. The child
- * nodes of a parent node are its neighbors that pass the filter and, for each neighbor that is
- * filtered out (a bridge), the neighbors of the bridge that pass the filter, up to the child
- * capacity of the result buffer (about `graph_degree` nodes). The initial random seed nodes are
- * random nodes that pass the filter, each the nearest of up to `num_random_samplings` such nodes.
+ * nodes of a parent node are its neighbors that pass the filter and, for neighbors that are
+ * filtered out (bridges), the neighbors of the bridge that pass the filter, up to the child
+ * capacity of the result buffer (about `graph_degree` nodes). `two_hop_bridges` sets how many
+ * bridges of a parent node are followed: by default, the ones nearest to the query, as many as
+ * the share of rows that pass the filter calls for. The initial random seed nodes are random
+ * nodes that pass the filter, each the nearest of up to `num_random_samplings` such nodes.
  * `itopk_size` is not increased according to `filtering_rate`, and the filtering rate of a BITSET
  * filter is not computed.
  *
@@ -573,7 +575,9 @@ struct cuvsCagraSearchParams {
    * The value must be greater than 0.0 and less than 1.0. When set to 0 (default), the filtering
    * rate is automatically calculated when possible. For a BITSET filter, each cuvsCagraSearch
    * call then counts the bits of the bitset and waits for the result, unless `filter_expansion`
-   * is CUVS_CAGRA_FILTER_PASSING_TWO_HOP, which does not use the rate.
+   * is CUVS_CAGRA_FILTER_PASSING_TWO_HOP, which does not use the rate of a BITSET filter. For
+   * other filters, CUVS_CAGRA_FILTER_PASSING_TWO_HOP uses a rate above 0 for the automatic
+   * number of bridges (see `two_hop_bridges`).
    * cuvsCagraSearchMultiPartition then counts the bits of the partition bitsets in every call.
    */
   float filtering_rate;
@@ -607,7 +611,8 @@ struct cuvsCagraSearchParams {
    *     AUTO selects MULTI_CTA unless `persistent` is set. The search fails with any other
    *     algorithm.
    *   - With CUVS_CAGRA_FILTER_SCORE_ALL, `filtering_rate` must be greater than 0, because it is
-   *     not calculated from per-query bitsets. CUVS_CAGRA_FILTER_PASSING_TWO_HOP does not use it.
+   *     not calculated from per-query bitsets. CUVS_CAGRA_FILTER_PASSING_TWO_HOP does not use it:
+   *     its automatic `two_hop_bridges` reads each query's bitset.
    *   - cuvsCagraSearchMultiPartition and cuvsTieredIndexSearch do not support per-query bitsets
    *     and fail when this value is not 0.
    *
@@ -648,12 +653,32 @@ struct cuvsCagraSearchParams {
   /** Device address of one FP32 scale per dimension (INT8), or 0. Requires
    * CUVS_CAGRA_TRAVERSAL_INT8_CONSTANT_NORM in `traversal_flags`. */
   uintptr_t traversal_dim_scales;
+
+  /**
+   * CUVS_CAGRA_FILTER_PASSING_TWO_HOP: how many bridges of a parent node (neighbors that are
+   * filtered out) the search follows, reading their graph rows for neighbors that pass the filter.
+   *
+   * - 0 (default): automatic. A query follows its `b` bridges nearest to the query, where `b` is
+   *   the multiple of 8 nearest to `(10.5 - d * p) / (d * p * (1 - p))`, at least 8 and at most the
+   *   graph degree `d`, and `p` is the share of rows that pass the query's filter: estimated in the
+   *   search from
+   *   512 words of the query's bitset for a BITSET filter and for `query_bitsets`, and
+   *   `1 - filtering_rate` for other filters when the rate is above 0 (every bridge otherwise).
+   * - 1 to graph_degree - 1: that many bridges, the nearest to the query.
+   * - graph_degree or more: every bridge, in graph order.
+   *
+   * See cuvs::neighbors::cagra::search_params::two_hop_bridges for the cost and the details.
+   */
+  uint32_t two_hop_bridges;
 };
 
 typedef struct cuvsCagraSearchParams* cuvsCagraSearchParams_t;
 
 /** @brief Defined when cuvsCagraSearchParams has the `traversal` fields. */
 #define CUVS_CAGRA_HAS_QUANTIZED_TRAVERSAL 1
+
+/** @brief Defined when cuvsCagraSearchParams has `two_hop_bridges`. */
+#define CUVS_CAGRA_HAS_TWO_HOP_BRIDGES 1
 
 /** Distances from the index's dataset. */
 #define CUVS_CAGRA_TRAVERSAL_DATASET 0

@@ -27,6 +27,11 @@
 
 namespace cuvs::neighbors::cagra::detail::multi_cta_search {
 
+// PASSING_TWO_HOP with kCagraFilterBridgeCountFromBitset: the number of 32-bit words of a query's
+// bitset that a thread block reads, at evenly spaced positions, for the share of rows that pass
+// the query's filter.
+inline constexpr uint32_t kTwoHopSampleWords = 512;
+
 using cuvs::neighbors::cagra::detail::device::compute_distance_to_child_nodes_jit;
 using cuvs::neighbors::cagra::detail::device::compute_distance_to_random_nodes_jit;
 using cuvs::neighbors::detail::sample_filter;
@@ -151,11 +156,62 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_random_passing_nodes_jit(
   }
 }
 
+// PASSING_TWO_HOP, following only the nearest bridges: computes the distance between the query and
+// each of the knn_k entries of `bridges` (an entry that is not a bridge, invalid_index, gets the
+// largest distance) and moves the `num_kept` nearest to the front of `bridges`, the nearest first
+// (equal distances: the lower position first). Requires knn_k <= blockDim.x.
+template <typename IndexT, typename DistanceT, typename DataT>
+RAFT_DEVICE_INLINE_FUNCTION void keep_nearest_bridges_jit(
+  IndexT* __restrict__ bridges,         // [knn_k], shared memory
+  DistanceT* __restrict__ bridge_dist,  // [knn_k], shared memory
+  const dataset_descriptor_base_t<DataT, IndexT, DistanceT>* smem_desc,
+  const uint32_t knn_k,
+  const uint32_t num_kept)
+{
+  constexpr IndexT invalid_index = ~static_cast<IndexT>(0);
+  const auto team_size_bits      = smem_desc->team_size_bitshift_from_smem();
+  const auto max_i     = raft::round_up_safe<uint32_t>(knn_k, device::warp_size >> team_size_bits);
+  const auto args      = smem_desc->args.load();
+  const bool lead_lane = (threadIdx.x & ((1u << team_size_bits) - 1u)) == 0;
+  for (uint32_t i = threadIdx.x >> team_size_bits; i < max_i; i += blockDim.x >> team_size_bits) {
+    const bool valid_i = (i < knn_k);
+    const auto node_id = valid_i ? bridges[i] : invalid_index;
+    const auto per_thread =
+      (node_id != invalid_index)
+        ? cuvs::neighbors::cagra::detail::compute_distance_per_thread<DataT, IndexT, DistanceT>(
+            args, node_id)
+        : (lead_lane ? raft::upper_bound<DistanceT>() : 0);
+    const DistanceT dist = device::team_sum(per_thread, team_size_bits);
+    __syncwarp();
+    if (valid_i && lead_lane) { bridge_dist[i] = dist; }
+  }
+  __syncthreads();
+
+  // The rank of an entry is the number of entries that are nearer, or as near and at a lower
+  // position, so the ranks are a permutation of [0, knn_k).
+  IndexT node_id = invalid_index;
+  uint32_t rank  = knn_k;
+  if (threadIdx.x < knn_k) {
+    const uint32_t i     = threadIdx.x;
+    node_id              = bridges[i];
+    const DistanceT dist = bridge_dist[i];
+    rank                 = 0;
+    for (uint32_t j = 0; j < knn_k; j++) {
+      const DistanceT other = bridge_dist[j];
+      rank += (other < dist || (other == dist && j < i)) ? 1u : 0u;
+    }
+  }
+  __syncthreads();
+  if (rank < num_kept) { bridges[rank] = node_id; }
+  __syncthreads();
+}
+
 // PASSING_TWO_HOP version of compute_distance_to_child_nodes_jit, for one parent node. The child
 // nodes of the parent are
 //   - first hop: the neighbors of the parent that pass the filter, and
-//   - second hop: for every neighbor of the parent that is filtered out (a "bridge"), the
-//     neighbors of the bridge that pass the filter.
+//   - second hop: for the neighbors of the parent that are filtered out ("bridges"), all of them or
+//     the `num_nearest_bridges` nearest to the query, the neighbors of the bridge that pass the
+//     filter.
 // Distances are computed for the child nodes only; a filtered-out node is never written to the
 // result buffer.
 //
@@ -181,7 +237,9 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_passing_child_nodes_jit(
   const int min_result_position,
   const int max_result_position,
   const uint32_t* __restrict__ filter_words,  // indexed by graph node id, or nullptr
-  PassT passes)
+  PassT passes,
+  const uint32_t num_nearest_bridges,   // 0: every bridge, in graph order
+  DistanceT* __restrict__ bridge_dist)  // [knn_k], shared memory, if num_nearest_bridges != 0
 {
   constexpr IndexT invalid_index = ~static_cast<IndexT>(0);
 
@@ -213,8 +271,10 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_passing_child_nodes_jit(
   }
   __syncthreads();
 
-  // Second hop: examine the neighbors of every bridge until the child part of the result buffer
-  // is full.
+  // Second hop: examine the neighbors of the bridges until the child part of the result buffer is
+  // full. With num_nearest_bridges in [1, knn_k), and knn_k at most the thread block size, only the
+  // graph rows of that many bridges are examined, the nearest to the query first
+  // (keep_nearest_bridges_jit); otherwise the rows of every bridge, in graph order.
   //
   // Slot `s` is entry `s % knn_k` of the graph row of `bridges[s / knn_k]`. In one round (one
   // iteration of the loop below) a thread handles `unroll` slots. It first loads all their graph
@@ -232,7 +292,16 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_passing_child_nodes_jit(
   // drops the child node.
   constexpr uint32_t kSlotsPerRound = 256;  // slots per round for the thread block
   constexpr uint32_t kMaxUnroll     = 4;    // max slots per round for a thread
-  const uint32_t num_slots          = knn_k * knn_k;
+  // result_position[0] has not changed since the barrier after the first hop, so every thread
+  // takes the same branch.
+  uint32_t num_bridges = knn_k;
+  if (num_nearest_bridges != 0 && num_nearest_bridges < knn_k && knn_k <= blockDim.x &&
+      result_position[0] > min_result_position) {
+    keep_nearest_bridges_jit<IndexT, DistanceT, DataT>(
+      bridges, bridge_dist, smem_desc, knn_k, num_nearest_bridges);
+    num_bridges = num_nearest_bridges;
+  }
+  const uint32_t num_slots = num_bridges * knn_k;
   // The slot's row and column by shifts when the degree is a power of two (knn_k is a runtime
   // value, so s / knn_k was an emulated u32 divide, ~7% of the kernel's stall samples).
   const bool degree_pow2          = (knn_k & (knn_k - 1)) == 0;
@@ -438,6 +507,37 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   // [graph_degree] Neighbors of the parent that are filtered out (bridges). The host adds this
   // buffer to the shared memory only for PASSING_TWO_HOP (see smem_size in search_multi_cta.cuh).
   auto* __restrict__ bridges = reinterpret_cast<INDEX_T*>(result_position + 1);
+  // [graph_degree] Distances of the bridges, then the number of bridges that the second hop
+  // follows. The host adds them to the shared memory when the search may follow only the nearest
+  // bridges (kCagraFilterNearestBridges; see smem_size in search_multi_cta.cuh).
+  auto* __restrict__ bridge_dist  = reinterpret_cast<DISTANCE_T*>(bridges + buffer_graph_degree);
+  auto* __restrict__ bridge_count = reinterpret_cast<uint32_t*>(bridge_dist + buffer_graph_degree);
+  // kCagraFilterBridgeCountFromBitset with a bitset for this query (a query whose query_bitsets
+  // pointer is null is not filtered and has no bridges): every thread block of the query counts the
+  // set bits in the same kTwoHopSampleWords words of the bitset, at evenly spaced positions (every
+  // word of a shorter bitset, the last one masked to the rows), so that all of them follow the same
+  // number of bridges.
+  auto count_from_bitset = [&]() {
+    return (filter_payload.flags & kCagraFilterBridgeCountFromBitset) != 0 &&
+           filter_words != nullptr;
+  };
+  uint32_t sampled_passing = 0;
+  if (passing_two_hop && count_from_bitset()) {
+    const uint64_t num_rows    = graph_size > 0 ? graph_size : smem_desc->size;
+    const uint32_t num_words   = static_cast<uint32_t>((num_rows + 31) / 32);
+    const uint32_t num_samples = num_words < kTwoHopSampleWords ? num_words : kTwoHopSampleWords;
+    for (uint32_t i = threadIdx.x; i < num_samples; i += blockDim.x) {
+      const uint32_t w =
+        num_words <= kTwoHopSampleWords
+          ? i
+          : static_cast<uint32_t>((static_cast<uint64_t>(i) * num_words) / kTwoHopSampleWords);
+      uint32_t word = filter_words[w];
+      if (w + 1 == num_words && (num_rows & 31) != 0) {
+        word &= (1u << static_cast<uint32_t>(num_rows & 31)) - 1u;
+      }
+      sampled_passing += __popc(word);
+    }
+  }
 
   INDEX_T* const local_traversed_hashmap_ptr =
     traversed_hashmap_ptr + (hashmap::get_size(traversed_hash_bitlen) * row);
@@ -450,7 +550,15 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     result_distances_buffer[i] = utils::get_max_value<DISTANCE_T>();
   }
   hashmap::init<INDEX_T>(local_visited_hashmap_ptr, visited_hash_bitlen);
+  if (passing_two_hop && (filter_payload.flags & kCagraFilterNearestBridges) != 0 &&
+      threadIdx.x == 0) {
+    *bridge_count =
+      (filter_payload.flags & kCagraFilterBridgeCountFromBitset) != 0
+        ? (count_from_bitset() ? 0u : graph_degree)
+        : (filter_payload.flags & kCagraFilterBridgeCountMask) >> kCagraFilterBridgeCountShift;
+  }
   __syncthreads();
+  if (sampled_passing != 0) { atomicAdd(bridge_count, sampled_passing); }
   _CLK_REC(clk_init);
 
   // compute distance to randomly selecting nodes using JIT version
@@ -494,6 +602,14 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
                                                                    graph_size);
   }
   __syncthreads();
+  if (passing_two_hop && count_from_bitset() && threadIdx.x == 0) {
+    // The share of rows that pass the query's filter, from the bits counted above.
+    const uint64_t num_rows = graph_size > 0 ? graph_size : smem_desc->size;
+    const uint64_t num_bits =
+      (num_rows + 31) / 32 <= kTwoHopSampleWords ? num_rows : uint64_t{kTwoHopSampleWords} * 32;
+    *bridge_count = two_hop_bridge_count(
+      static_cast<float>(*bridge_count) / static_cast<float>(num_bits), graph_degree);
+  }
   _CLK_REC(clk_compute_1st_distance);
 
   uint32_t iter = 0;
@@ -593,7 +709,9 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
         static_cast<int>(itopk_size),
         static_cast<int>(result_buffer_size_32),
         node_filter_words,
-        passes);
+        passes,
+        (filter_payload.flags & kCagraFilterNearestBridges) != 0 ? *bridge_count : 0u,
+        bridge_dist);
     } else {
       compute_distance_to_child_nodes_jit<IndexT, DistanceT, DataT, 0>(result_indices_buffer,
                                                                        result_distances_buffer,
