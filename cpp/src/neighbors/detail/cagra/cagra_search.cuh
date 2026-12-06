@@ -83,16 +83,6 @@ void search_main_core(
     topk,
     query_logical_dim);
 
-  using CagraSampleFilterT_s = typename CagraSampleFilterT_Selector<CagraSampleFilterT>::type;
-  std::unique_ptr<
-    search_plan_impl<DataT, IndexT, DistanceT, CagraSampleFilterT_s, SourceIdxT, OutputIdxT>>
-    plan = factory<DataT, IndexT, DistanceT, CagraSampleFilterT_s, SourceIdxT, OutputIdxT>::create(
-      res, params, dataset_desc, query_logical_dim, graph.extent(0), graph.extent(1), topk);
-
-  plan->check(topk);
-
-  RAFT_LOG_DEBUG("Cagra search");
-  const uint32_t max_queries = plan->max_queries;
   // Same 16B row-pitch rule as make_device_padded_dataset. Tight [n, dim] rows can be misaligned
   // between rows (e.g. float, dim=1) and trigger misaligned access in CAGRA search. Callers may
   // also pass an already-padded [n, stride] matrix; `query_logical_dim` is the feature width used
@@ -114,11 +104,29 @@ void search_main_core(
   }
   const bool can_batch_n_queries = (query_row_stride == query_logical_dim);
 
+  using CagraSampleFilterT_s = typename CagraSampleFilterT_Selector<CagraSampleFilterT>::type;
+  std::unique_ptr<
+    search_plan_impl<DataT, IndexT, DistanceT, CagraSampleFilterT_s, SourceIdxT, OutputIdxT>>
+    plan = factory<DataT, IndexT, DistanceT, CagraSampleFilterT_s, SourceIdxT, OutputIdxT>::create(
+      res,
+      params,
+      dataset_desc,
+      query_logical_dim,
+      graph.extent(0),
+      graph.extent(1),
+      topk,
+      can_batch_n_queries ? std::min<uint64_t>(params.max_queries, queries.extent(0)) : 1);
+
+  plan->check(topk);
+
+  RAFT_LOG_DEBUG("Cagra search");
+  const uint32_t max_queries = plan->max_queries;
+
   for (unsigned qid = 0; qid < queries.extent(0); qid += max_queries) {
     const uint32_t n_queries = std::min<std::size_t>(max_queries, queries.extent(0) - qid);
     if (can_batch_n_queries) {
-      auto _topk_indices_ptr   = neighbors.data_handle() + (topk * qid);
-      auto _topk_distances_ptr = distances.data_handle() + (topk * qid);
+      auto _topk_indices_ptr   = neighbors.data_handle() + (static_cast<size_t>(topk) * qid);
+      auto _topk_distances_ptr = distances.data_handle() + (static_cast<size_t>(topk) * qid);
       const auto* _query_ptr =
         queries_buf + (static_cast<size_t>(query_row_stride) * static_cast<size_t>(qid));
       const auto* _seed_ptr =
@@ -401,6 +409,8 @@ void search_multi_partition(
   // The codes are those of one dataset, and every partition has its own.
   RAFT_EXPECTS(params.traversal == traversal_codes::DATASET,
                "search_params::traversal is not supported for multi-partition search");
+  RAFT_EXPECTS(params.select_topk,
+               "search_params::select_topk = false is not supported for multi-partition search");
   params.filter_expansion = filter_expansion_mode::SCORE_ALL;
 
   // The index type in this signature pins the dataset view to the default, so every partition is
@@ -770,7 +780,14 @@ void search_multi_partition(
   } else /* MULTI_CTA */ {
     multi_cta_search::
       search<T, graph_idx_type, DistanceT, CagraSampleFilterT_s, graph_idx_type, graph_idx_type>
-        plan(res, params, plan_desc, dim, max_dataset_size, graph_degree, topk);
+        plan(res,
+             params,
+             plan_desc,
+             dim,
+             max_dataset_size,
+             graph_degree,
+             topk,
+             static_cast<uint64_t>(std::min(max_queries, n_queries)) * num_partitions);
 
     // MULTI_CTA splits the global itopk pool across num_cta_per_query CTAs of 32 candidates
     // each. The kernel emits all num_cta_per_query * itopk_size candidates per (query,

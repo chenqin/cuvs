@@ -66,15 +66,18 @@ class mg_cagra_padded_host_test : public ::testing::Test {
     std::vector<float> distances(n_queries * k);
 
     mg_search_params<cagra::search_params> search_params;
-    cagra::search(
-      clique_,
-      index,
-      search_params,
-      raft::make_host_matrix_view<const float, int64_t, raft::row_major>(
-        queries.data(), n_queries, index_dim),
-      raft::make_host_matrix_view<int64_t, int64_t, raft::row_major>(
-        neighbors.data(), n_queries, k),
-      raft::make_host_matrix_view<float, int64_t, raft::row_major>(distances.data(), n_queries, k));
+    auto search = [&] {
+      cagra::search(clique_,
+                    index,
+                    search_params,
+                    raft::make_host_matrix_view<const float, int64_t, raft::row_major>(
+                      queries.data(), n_queries, index_dim),
+                    raft::make_host_matrix_view<int64_t, int64_t, raft::row_major>(
+                      neighbors.data(), n_queries, k),
+                    raft::make_host_matrix_view<float, int64_t, raft::row_major>(
+                      distances.data(), n_queries, k));
+    };
+    search();
     raft::resource::sync_stream(clique_);
 
     int64_t found = 0;
@@ -82,6 +85,10 @@ class mg_cagra_padded_host_test : public ::testing::Test {
       found += neighbors[i] == i ? 1 : 0;
     }
     ASSERT_GE(found, n_queries * 9 / 10) << "dim " << dim << ", index dim " << index_dim;
+
+    // The results of the GPUs are merged by distance: a search without a top-k is rejected.
+    search_params.select_topk = false;
+    ASSERT_THROW(search(), raft::logic_error);
   }
 
   raft::device_resources_snmg clique_;

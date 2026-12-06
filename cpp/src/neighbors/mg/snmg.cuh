@@ -619,6 +619,7 @@ void search(const raft::resources& clique,
   int64_t n_cols      = queries.extent(1);
   int64_t n_neighbors = neighbors.extent(1);
 
+  // Checked here because an exception must not leave the OpenMP regions below.
   if constexpr (std::is_same<AnnIndexType, cagra::device_padded_index<T, IdxT>>::value ||
                 std::is_same<AnnIndexType, cagra::device_standard_index<T, IdxT>>::value) {
     // Every rank searches with the same parameters, and the codes are on one device.
@@ -626,6 +627,9 @@ void search(const raft::resources& clique,
       static_cast<const cuvs::neighbors::mg_search_params<cagra::search_params>*>(search_params);
     RAFT_EXPECTS(cagra_search_params->traversal == cagra::traversal_codes::DATASET,
                  "search_params::traversal is not supported for multi-GPU search");
+    RAFT_EXPECTS(cagra_search_params->select_topk,
+                 "Multi-GPU search does not support search_params::select_topk = false; use "
+                 "single-GPU cagra::search instead.");
   }
 
   int64_t n_rows_per_batch = -1;

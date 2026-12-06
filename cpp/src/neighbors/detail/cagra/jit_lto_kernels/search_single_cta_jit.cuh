@@ -147,7 +147,9 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   if (small_hash_bitlen) {
     local_visited_hashmap_ptr = visited_hash_buffer;
   } else {
-    local_visited_hashmap_ptr = visited_hashmap_ptr + (hashmap::get_size(hash_bitlen) * blockIdx.y);
+    // The hash tables of all queries of a launch can have more than 2^32 entries.
+    local_visited_hashmap_ptr =
+      visited_hashmap_ptr + (static_cast<size_t>(hashmap::get_size(hash_bitlen)) * blockIdx.y);
   }
   hashmap::init(local_visited_hashmap_ptr, hash_bitlen, 0);
   __syncthreads();
@@ -420,7 +422,11 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
 
     auto internal_index =
       result_indices_buffer[ii] & ~index_msb_1_mask;  // clear most significant bit
-    auto source_index = to_source_index(internal_index);
+    // A slot that the search could not fill has no source index.
+    const bool no_source =
+      source_indices_ptr != nullptr && internal_index == (invalid_index & ~index_msb_1_mask);
+    auto source_index =
+      no_source ? static_cast<SourceIndexT>(invalid_index) : to_source_index(internal_index);
     write_indices(result_indices_ptr, j, source_index);
   }
   if (threadIdx.x == 0 && num_executed_iterations != nullptr) {
