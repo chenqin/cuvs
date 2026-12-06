@@ -20,8 +20,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <limits>
+#include <numeric>
 #include <optional>
 #include <random>
+#include <set>
 #include <sstream>
 #include <type_traits>
 #include <utility>
@@ -436,6 +439,74 @@ TEST(IvfBinary, SearchHonorsSampleFilter)
   std::sort(distances.begin(), distances.end());
   for (int64_t j = 0; j < k; ++j) {
     ASSERT_EQ(distances[j], expected[j]);
+  }
+}
+
+// When the filter passes fewer than k rows, the other slots are empty. The scan kernel selects the
+// top k up to 256, above that `select_k` does.
+TEST(IvfBinary, EmptySlotsHaveNoRow)
+{
+  raft::resources handle;
+  constexpr int64_t n_rows    = 1536;
+  constexpr int64_t n_bytes   = 8;
+  constexpr int64_t n_queries = 20;
+  constexpr int64_t kEmpty    = std::numeric_limits<int64_t>::max();
+  std::mt19937 rng(5);
+  std::vector<uint8_t> data(n_rows * n_bytes);
+  std::vector<uint8_t> queries(n_queries * n_bytes);
+  for (auto& x : data) {
+    x = static_cast<uint8_t>(rng());
+  }
+  for (auto& x : queries) {
+    x = static_cast<uint8_t>(rng());
+  }
+  auto codes       = to_device(handle, data, n_rows, n_bytes);
+  auto query_codes = to_device(handle, queries, n_queries, n_bytes);
+  auto params      = small_params(16);
+  auto idx         = build(handle, params, zero_threshold_dataset(codes));
+  search_params search_params;
+  search_params.n_probes = params.n_lists;
+
+  for (int64_t k : {10, 300}) {
+    for (int64_t n_passing : {int64_t{0}, k / 2, k}) {
+      SCOPED_TRACE(::testing::Message() << "k " << k << ", passing rows " << n_passing);
+      std::vector<int64_t> rows(n_rows);
+      std::iota(rows.begin(), rows.end(), int64_t{0});
+      std::shuffle(rows.begin(), rows.end(), rng);
+      const std::set<int64_t> passing(rows.begin(), rows.begin() + n_passing);
+      auto removed = raft::make_device_vector<int64_t, int64_t>(handle, n_rows - n_passing);
+      raft::update_device(removed.data_handle(),
+                          rows.data() + n_passing,
+                          n_rows - n_passing,
+                          raft::resource::get_cuda_stream(handle));
+      cuvs::core::bitset<uint32_t, int64_t> bitset(
+        handle, raft::make_const_mdspan(removed.view()), n_rows);
+
+      auto ids_dev       = raft::make_device_matrix<int64_t, int64_t>(handle, n_queries, k);
+      auto distances_dev = raft::make_device_matrix<float, int64_t>(handle, n_queries, k);
+      search(handle,
+             search_params,
+             idx,
+             raft::make_const_mdspan(query_codes.view()),
+             ids_dev.view(),
+             distances_dev.view(),
+             cuvs::neighbors::filtering::bitset_filter(bitset.view()));
+      auto ids       = to_host(handle, ids_dev.data_handle(), ids_dev.size());
+      auto distances = to_host(handle, distances_dev.data_handle(), distances_dev.size());
+      for (int64_t q = 0; q < n_queries; q++) {
+        std::set<int64_t> found;
+        for (int64_t i = q * k; i < (q + 1) * k; i++) {
+          if (ids[i] == kEmpty) {
+            ASSERT_EQ(distances[i], std::numeric_limits<float>::infinity());
+          } else {
+            ASSERT_EQ(distances[i],
+                      hamming(&data[ids[i] * n_bytes], &queries[q * n_bytes], n_bytes));
+            found.insert(ids[i]);
+          }
+        }
+        ASSERT_EQ(found, passing) << "query " << q;
+      }
+    }
   }
 }
 

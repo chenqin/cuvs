@@ -1431,6 +1431,10 @@ void extend(raft::resources const& handle,
  *   ...
  * @endcode
  *
+ * If fewer than k rows of the probed lists pass the filter, the remaining slots are empty: their
+ * index is `std::numeric_limits<int64_t>::max()` and their distance is infinity (minus infinity for
+ * inner product). `refine` skips such candidates.
+ *
  * @param[in] handle
  * @param[in] params configure the search
  * @param[in] index ivf-flat constructed index
@@ -1475,6 +1479,10 @@ void search(raft::resources const& handle,
  *   ...
  * @endcode
  *
+ * If fewer than k rows of the probed lists pass the filter, the remaining slots are empty: their
+ * index is `std::numeric_limits<int64_t>::max()` and their distance is infinity (minus infinity for
+ * inner product). `refine` skips such candidates.
+ *
  * @param[in] handle
  * @param[in] params configure the search
  * @param[in] index ivf-flat constructed index
@@ -1517,6 +1525,10 @@ void search(raft::resources const& handle,
  *   ivf_flat::search(handle, search_params, index, queries3, out_inds3, out_dists3);
  *   ...
  * @endcode
+ *
+ * If fewer than k rows of the probed lists pass the filter, the remaining slots are empty: their
+ * index is `std::numeric_limits<int64_t>::max()` and their distance is infinity (minus infinity for
+ * inner product). `refine` skips such candidates.
  *
  * @param[in] handle
  * @param[in] params configure the search
@@ -1561,6 +1573,10 @@ void search(raft::resources const& handle,
  *   ivf_flat::search(handle, search_params, index, queries3, out_inds3, out_dists3);
  *   ...
  * @endcode
+ *
+ * If fewer than k rows of the probed lists pass the filter, the remaining slots are empty: their
+ * index is `std::numeric_limits<int64_t>::max()` and their distance is infinity (minus infinity for
+ * inner product). `refine` skips such candidates.
  *
  * @param[in] handle
  * @param[in] params configure the search

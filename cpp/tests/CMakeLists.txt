@@ -185,6 +185,13 @@ ConfigureTest(
 )
 
 ConfigureTest(
+  NAME NEIGHBORS_ANN_IVF_FILTER_TEST
+  PATH neighbors/ann_ivf_filter.cu
+  GPUS 1
+  PERCENT 100
+)
+
+ConfigureTest(
   NAME NEIGHBORS_ANN_IVF_BINARY_TEST
   PATH neighbors/ann_ivf_binary.cu
   GPUS 1

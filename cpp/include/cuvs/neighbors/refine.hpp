@@ -31,6 +31,10 @@ namespace neighbors {
  * n_candidates neighbor candidate, and select the k nearest ones.
  *
  * The k nearest neighbors and distances are returned.
+ * Candidates whose index is -1 or the maximum of the index type (the empty slots of a search) are
+ * skipped. If fewer than k candidates are left, the index of the remaining slots is the maximum of
+ * the index type, or on the host possibly -1 if the candidates contain it. Their distance is
+ * infinity on the device and the largest finite value on the host, negated for inner product.
  *
  * Example usage
  * @code{.cpp}
@@ -76,6 +80,10 @@ void refine(raft::resources const& handle,
  * n_candidates neighbor candidate, and select the k nearest ones.
  *
  * The k nearest neighbors and distances are returned.
+ * Candidates whose index is -1 or the maximum of the index type (the empty slots of a search) are
+ * skipped. If fewer than k candidates are left, the index of the remaining slots is the maximum of
+ * the index type, or on the host possibly -1 if the candidates contain it. Their distance is
+ * infinity on the device and the largest finite value on the host, negated for inner product.
  *
  * Example usage
  * @code{.cpp}
@@ -121,6 +129,10 @@ void refine(raft::resources const& handle,
  * n_candidates neighbor candidate, and select the k nearest ones.
  *
  * The k nearest neighbors and distances are returned.
+ * Candidates whose index is -1 or the maximum of the index type (the empty slots of a search) are
+ * skipped. If fewer than k candidates are left, the index of the remaining slots is the maximum of
+ * the index type, or on the host possibly -1 if the candidates contain it. Their distance is
+ * infinity on the device and the largest finite value on the host, negated for inner product.
  *
  * Example usage
  * @code{.cpp}
@@ -166,6 +178,10 @@ void refine(raft::resources const& handle,
  * n_candidates neighbor candidate, and select the k nearest ones.
  *
  * The k nearest neighbors and distances are returned.
+ * Candidates whose index is -1 or the maximum of the index type (the empty slots of a search) are
+ * skipped. If fewer than k candidates are left, the index of the remaining slots is the maximum of
+ * the index type, or on the host possibly -1 if the candidates contain it. Their distance is
+ * infinity on the device and the largest finite value on the host, negated for inner product.
  *
  * Example usage
  * @code{.cpp}
@@ -211,6 +227,10 @@ void refine(raft::resources const& handle,
  * n_candidates neighbor candidate, and select the k nearest ones.
  *
  * The k nearest neighbors and distances are returned.
+ * Candidates whose index is -1 or the maximum of the index type (the empty slots of a search) are
+ * skipped. If fewer than k candidates are left, the index of the remaining slots is the maximum of
+ * the index type, or on the host possibly -1 if the candidates contain it. Their distance is
+ * infinity on the device and the largest finite value on the host, negated for inner product.
  *
  * Example usage
  * @code{.cpp}
@@ -256,6 +276,10 @@ void refine(raft::resources const& handle,
  * n_candidates neighbor candidate, and select the k nearest ones.
  *
  * The k nearest neighbors and distances are returned.
+ * Candidates whose index is -1 or the maximum of the index type (the empty slots of a search) are
+ * skipped. If fewer than k candidates are left, the index of the remaining slots is the maximum of
+ * the index type, or on the host possibly -1 if the candidates contain it. Their distance is
+ * infinity on the device and the largest finite value on the host, negated for inner product.
  *
  * Example usage
  * @code{.cpp}
@@ -301,6 +325,10 @@ void refine(raft::resources const& handle,
  * n_candidates neighbor candidate, and select the k nearest ones.
  *
  * The k nearest neighbors and distances are returned.
+ * Candidates whose index is -1 or the maximum of the index type (the empty slots of a search) are
+ * skipped. If fewer than k candidates are left, the index of the remaining slots is the maximum of
+ * the index type, or on the host possibly -1 if the candidates contain it. Their distance is
+ * infinity on the device and the largest finite value on the host, negated for inner product.
  *
  * Example usage
  * @code{.cpp}
@@ -346,6 +374,10 @@ void refine(raft::resources const& handle,
  * n_candidates neighbor candidate, and select the k nearest ones.
  *
  * The k nearest neighbors and distances are returned.
+ * Candidates whose index is -1 or the maximum of the index type (the empty slots of a search) are
+ * skipped. If fewer than k candidates are left, the index of the remaining slots is the maximum of
+ * the index type, or on the host possibly -1 if the candidates contain it. Their distance is
+ * infinity on the device and the largest finite value on the host, negated for inner product.
  *
  * Example usage
  * @code{.cpp}
@@ -391,6 +423,10 @@ void refine(raft::resources const& handle,
  * n_candidates neighbor candidate, and select the k nearest ones.
  *
  * The k nearest neighbors and distances are returned.
+ * Candidates whose index is -1 or the maximum of the index type (the empty slots of a search) are
+ * skipped. If fewer than k candidates are left, the index of the remaining slots is the maximum of
+ * the index type, or on the host possibly -1 if the candidates contain it. Their distance is
+ * infinity on the device and the largest finite value on the host, negated for inner product.
  *
  * Example usage
  * @code{.cpp}
@@ -436,6 +472,10 @@ void refine(raft::resources const& handle,
  * n_candidates neighbor candidate, and select the k nearest ones.
  *
  * The k nearest neighbors and distances are returned.
+ * Candidates whose index is -1 or the maximum of the index type (the empty slots of a search) are
+ * skipped. If fewer than k candidates are left, the index of the remaining slots is the maximum of
+ * the index type, or on the host possibly -1 if the candidates contain it. Their distance is
+ * infinity on the device and the largest finite value on the host, negated for inner product.
  *
  * Example usage
  * @code{.cpp}
