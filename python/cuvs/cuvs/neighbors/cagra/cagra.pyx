@@ -814,7 +814,11 @@ cdef class SearchParams:
         and is never returned. A step adds at most one stone, and only while
         the mean number of neighbors that pass the filter per parent node of
         its thread block, this step's parent node included, is below this
-        value.
+        value. A search that follows every bridge adds no stones: at graph
+        degree 32 the automatic two_hop_bridges follows every bridge for a
+        filter that passes less than about 1.1% of the rows, so a gate above 0
+        adds no stones there. To use stepping stones with such filters, set
+        two_hop_bridges below the graph degree.
 
         - 0 (default): automatic. The search currently adds no stepping
           stones for it.
@@ -833,10 +837,11 @@ cdef class SearchParams:
         value above 0 runs a kernel with the code of the stepping stones,
         which is slower than the kernel without it. Measured at graph degree
         32 and recall 0.95, a gate of 4 searched about 2.1, 1.4 and 1.2 times
-        as many queries per second as 0 under filters that pass 2%, 4% and 8%
-        of the rows at random, and about 3% to 5% fewer under clustered and
-        partly clustered filters that pass about 4% of the rows; hence no
-        stepping stones by default.
+        as many queries per second as without stepping stones, each at its
+        best setting, under filters that pass 2%, 4% and 8% of the rows at
+        random, and about 3% to 6% fewer under clustered and partly clustered
+        filters that pass about 4% of the rows; hence no stepping stones by
+        default.
 
     """
 

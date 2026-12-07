@@ -295,9 +295,10 @@ struct search_params : cuvs::neighbors::search_params {
    * stepping stone. A stone is filtered out, but it is sorted with the other nodes and can be
    * selected as a parent node, whose passing neighbors and nearest bridges are followed as for any
    * parent node. A stone is removed from the itopk list after its expansion, and the search never
-   * returned (a search that follows every bridge adds no stones; at graph degree 32 the
+   * returns one. A search that follows every bridge adds no stones; at graph degree 32 the
    * automatic number follows every bridge for a filter that passes less than about 0.6% of the
-   * rows with stepping stones, or ~1.1% without them).
+   * rows with stepping stones (or ~1.1% without them), so a gate above 0 adds no stones there. To
+   * use stepping stones with such filters, set `two_hop_bridges` below the graph degree.
    *
    * A step adds at most one stone, and only while the mean number of neighbors that pass the filter
    * per parent node of its thread block, this step's parent node included, is below this value.
@@ -318,12 +319,13 @@ struct search_params : cuvs::neighbors::search_params {
    * clustered: such a search adds few stones, or stones that add little recall, and a gate above 0
    * runs a kernel with the code of the stepping stones, which is slower than the kernel without it.
    * Measured at graph degree 32 and recall 0.95, a gate of 4 searched about 2.1, 1.4 and 1.2 times
-   * as many queries per second as 0 under filters that pass 2%, 4% and 8% of the rows at random,
-   * and about 3% to 5% fewer under clustered and partly clustered filters that pass about 4% of the
-   * rows; hence no stepping stones by default. `filter_expansion_mode::AUTO` is not changed by this
-   * value: it uses `SCORE_ALL` for filters whose passing rows are spread uniformly, and a gate
-   * above 0 applies only to the clustered filters for which it uses `PASSING_TWO_HOP`. To use
-   * stepping stones, set `PASSING_TWO_HOP`.
+   * as many queries per second as without stepping stones, each at its best setting, under filters
+   * that pass 2%, 4% and 8% of the rows at random, and about 3% to 6% fewer under clustered and
+   * partly clustered filters that pass about 4% of the rows; hence no stepping stones by default.
+   * The mode `filter_expansion_mode::AUTO` is not changed by this value: it uses `SCORE_ALL` for
+   * filters whose passing rows are spread uniformly, and a gate above 0 applies only to the
+   * clustered filters for which it uses `PASSING_TWO_HOP`. To use stepping stones, set the mode
+   * to `PASSING_TWO_HOP`.
    *
    * The value is used in steps of 1/16, and with a value above the graph degree the gate is always
    * open. Stepping stones take 8 bytes of shared memory per thread block. The other filter
