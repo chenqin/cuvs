@@ -1,6 +1,6 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: LicenseRef-Proprietary
  */
 
 // Builds, saves, loads and searches a CAGRA index for heavily filtered searches: a graph index of

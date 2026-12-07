@@ -1,6 +1,8 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+ * Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
  */
 
 //! CAGRA: a graph-based approximate nearest neighbors algorithm with

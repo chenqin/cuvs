@@ -1,7 +1,7 @@
 #!/bin/bash
 
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
 
 # Build the index of the filtered-search example (src/cagra_filtered_indexes_example.cu) for every
 # .fbin file of a directory, one index a file, as many at once as there are GPUs, then search each
