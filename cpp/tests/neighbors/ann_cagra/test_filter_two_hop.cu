@@ -9,6 +9,7 @@
 
 #include "../../../src/neighbors/detail/cagra/filter_expansion_choice.cuh"
 #include "../../../src/neighbors/detail/cagra/jit_lto_kernels/cagra_filter_payload.cuh"
+#include "../../../src/neighbors/detail/cagra/jit_lto_kernels/search_multi_cta_planner.hpp"
 #include "../../../src/neighbors/detail/cagra/search_multi_cta_waves.hpp"
 
 #include <cuvs/core/bitset.hpp>
@@ -24,11 +25,16 @@
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
 #include <raft/core/resource/device_properties.hpp>
+#include <raft/util/cuda_rt_essentials.hpp>
+
+#include <nvJitLink.h>
+#include <rtcx/nvrtc_lto_fragment_compiler.hpp>
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -1883,6 +1889,79 @@ TEST_F(CagraFilterTwoHopTest, BridgeCountAtDegreeAboveAutomaticBlockSize)
   EXPECT_EQ(search_batch(0, 64), every_bridge_with_source);
 }
 
+// Each traversal runs its own kernel. With a filter that passes one row in fifty, one thread block
+// per query (itopk_size 32) and one iteration, PASSING_TWO_HOP, which starts from rows that pass
+// the filter, fills every result slot; SCORE_ALL, which starts from random rows and removes those
+// that fail the filter at the end, leaves most slots empty. Searched with the small entry points
+// (thread blocks of 64, 128 and 256 threads), with those for up to 1024 threads (512 and 1024), and
+// with a grid of 28 thread blocks of 64 threads per multiprocessor, more than one wave of the small
+// entry point's default variant where a multiprocessor holds 24 of them, for which the launcher
+// selects the resident variant (see LargeGridFindsFilteredNeighbors).
+TEST_F(CagraFilterTwoHopTest, EachTraversalRunsItsOwnKernel)
+{
+  std::vector<uint32_t> words((n_rows + 31) / 32, 0u);
+  for (int64_t i = 0; i < n_rows; i += 50) {
+    words[i / 32] |= 1u << (i % 32);
+  }
+  const int f = add_filter(std::move(words));
+  auto stream = raft::resource::get_cuda_stream(res);
+  // The share of the result slots of `rows` queries (the fixture's queries, repeated) that hold a
+  // row. Every row returned must pass the filter.
+  auto filled_share = [&](cagra::filter_expansion_mode mode, uint32_t block, int64_t rows) {
+    cagra::search_params params;
+    params.algo                 = cagra::search_algo::MULTI_CTA;
+    params.itopk_size           = 32;
+    params.search_width         = 1;
+    params.max_iterations       = 1;
+    params.num_random_samplings = 1;
+    params.thread_block_size    = block;
+    params.max_queries          = rows;
+    params.filter_expansion     = mode;
+    // SCORE_ALL would otherwise widen itopk_size by the filtering rate of the bitset.
+    params.filtering_rate = 0.0f;
+    auto many_queries     = raft::make_device_matrix<float, int64_t>(res, rows, n_dim);
+    for (int64_t r = 0; r < rows; r += n_queries) {
+      raft::copy(many_queries.data_handle() + r * n_dim,
+                 queries->data_handle(),
+                 std::min(n_queries, rows - r) * n_dim,
+                 stream);
+    }
+    auto neighbors = raft::make_device_matrix<uint32_t, int64_t>(res, rows, k);
+    auto distances = raft::make_device_matrix<float, int64_t>(res, rows, k);
+    cagra::search(res,
+                  params,
+                  *index,
+                  raft::make_const_mdspan(many_queries.view()),
+                  neighbors.view(),
+                  distances.view(),
+                  filter(f));
+    std::vector<uint32_t> found(rows * k);
+    raft::copy(found.data(), neighbors.data_handle(), found.size(), stream);
+    raft::resource::sync_stream(res);
+    int64_t filled = 0;
+    for (auto row : found) {
+      if (row == invalid_row) { continue; }
+      EXPECT_TRUE(passes(f, row)) << "returned row " << row;
+      filled++;
+    }
+    return static_cast<double>(filled) / static_cast<double>(found.size());
+  };
+  const int64_t grid_rows =
+    28 * static_cast<int64_t>(raft::resource::get_device_properties(res).multiProcessorCount);
+  const std::pair<uint32_t, int64_t> searches[] = {{64, n_queries},
+                                                   {128, n_queries},
+                                                   {256, n_queries},
+                                                   {512, n_queries},
+                                                   {1024, n_queries},
+                                                   {64, grid_rows}};
+  for (auto [block, rows] : searches) {
+    EXPECT_EQ(filled_share(cagra::filter_expansion_mode::PASSING_TWO_HOP, block, rows), 1.0)
+      << "PASSING_TWO_HOP, thread_block_size " << block << ", " << rows << " queries";
+    EXPECT_LT(filled_share(cagra::filter_expansion_mode::SCORE_ALL, block, rows), 0.5)
+      << "SCORE_ALL, thread_block_size " << block << ", " << rows << " queries";
+  }
+}
+
 // With algo = AUTO, PASSING_TWO_HOP and query_bitsets each select MULTI_CTA. max_queries is set
 // so that AUTO would otherwise select SINGLE_CTA (itopk_size <= 512 and max_queries >= twice the
 // number of SMs). SINGLE_CTA rejects query_bitsets, so the second search succeeding shows that
@@ -1945,6 +2024,156 @@ TEST(CagraMultiCtaResidentVariant, PrefersFewerWaves)
   EXPECT_FALSE(prefer_resident_variant(4096, 148, 0, 32));
   // An empty grid.
   EXPECT_FALSE(prefer_resident_variant(0, 148, 24, 32));
+}
+
+// The kernel entry point that each multi-CTA launcher runs
+// (search_multi_cta_kernel_launcher_jit.cuh) by thread block size (small: at most
+// kSmallBlockMaxThreads threads), variant and traversal, and the register cap of its link.
+struct multi_cta_launcher_case {
+  bool small;
+  bool resident;
+  bool two_hop;
+  const char* entry_point;
+  const char* max_registers;
+};
+
+constexpr multi_cta_launcher_case multi_cta_launcher_cases[] = {
+  {false, false, false, "search_multi_cta_score_all", "64"},
+  {false, false, true, "search_multi_cta_two_hop", "64"},
+  {true, false, false, "search_multi_cta_small_score_all", "40"},
+  {true, false, true, "search_multi_cta_small_two_hop", "40"},
+  {true, true, false, "search_multi_cta_small_score_all", "32"},
+  {true, true, true, "search_multi_cta_small_two_hop", "32"},
+};
+
+std::string describe(multi_cta_launcher_case const& c)
+{
+  return std::string(c.small ? "small" : "up to 1024 threads") + (c.resident ? ", resident" : "") +
+         (c.two_hop ? ", PASSING_TWO_HOP" : ", SCORE_ALL");
+}
+
+// The multi-CTA planner of a launcher, with its link options (protected in the planner).
+struct multi_cta_planner_of : detail::multi_cta_search::CagraMultiCtaSearchPlanner<
+                                cuvs::neighbors::detail::tag_f,
+                                cuvs::neighbors::detail::tag_index_u32,
+                                detail::tag_dist_f,
+                                cuvs::neighbors::detail::tag_index_u32,
+                                cuvs::neighbors::detail::tag_f,
+                                detail::tag_codebook_none,
+                                detail::tag_cagra_jit_sample_filter_link_absent> {
+  explicit multi_cta_planner_of(multi_cta_launcher_case const& c)
+    : CagraMultiCtaSearchPlanner(cuvs::distance::DistanceType::L2Expanded,
+                                 /*team_size=*/8,
+                                 /*dataset_block_dim=*/128,
+                                 /*is_vpq=*/false,
+                                 /*pq_bits=*/0,
+                                 /*pq_len=*/0,
+                                 c.small,
+                                 c.resident,
+                                 c.two_hop)
+  {
+  }
+
+  std::vector<std::string> const& link_options() const { return this->linktime_extra_options; }
+};
+
+// Each launcher runs its own entry point, links it alone (-kernels-used names it, and only it) and
+// sets the register cap of its size and variant.
+TEST(CagraMultiCtaEntryPoints, EachLauncherNamesItsKernel)
+{
+  for (auto const& c : multi_cta_launcher_cases) {
+    SCOPED_TRACE(describe(c));
+    multi_cta_planner_of planner(c);
+    EXPECT_EQ(planner.entrypoint, c.entry_point);
+    std::vector<std::string> kernels_used;
+    std::string cap;
+    for (auto const& option : planner.link_options()) {
+      if (option.rfind("-kernels-used=", 0) == 0) { kernels_used.push_back(option.substr(14)); }
+      if (option.rfind("-maxrregcount=", 0) == 0) { cap = option.substr(14); }
+    }
+    EXPECT_EQ(kernels_used, std::vector<std::string>{c.entry_point});
+    EXPECT_EQ(cap, c.max_registers);
+  }
+}
+
+// The kernels of a linked cubin, an ELF64 image: the names of its sections .text.<kernel>.
+std::vector<std::string> cubin_kernels(std::vector<char> const& image)
+{
+  auto read = [&image](std::size_t offset, auto value) {
+    std::memcpy(&value, image.data() + offset, sizeof(value));
+    return value;
+  };
+  // ELF64 header: e_shoff at 0x28, e_shentsize, e_shnum and e_shstrndx at 0x3a, 0x3c and 0x3e.
+  // Section header: sh_name at 0 and sh_offset at 0x18.
+  const auto shoff     = read(0x28, uint64_t{});
+  const auto shentsize = read(0x3a, uint16_t{});
+  const auto shnum     = read(0x3c, uint16_t{});
+  const auto shstrndx  = read(0x3e, uint16_t{});
+  const auto strings   = read(shoff + std::size_t{shstrndx} * shentsize + 0x18, uint64_t{});
+  std::vector<std::string> kernels;
+  for (uint16_t i = 0; i < shnum; i++) {
+    const std::string name(image.data() + strings +
+                           read(shoff + std::size_t{i} * shentsize, uint32_t{}));
+    if (name.rfind(".text.", 0) == 0) { kernels.push_back(name.substr(6)); }
+  }
+  std::sort(kernels.begin(), kernels.end());
+  return kernels;
+}
+
+// The link of each launcher keeps the kernel that the launcher runs and no other. The fragment
+// holds a kernel named like each multi-CTA entry point and is linked the way
+// rtcx::algorithm_planner links a launcher: -lto, -arch of the device, then the planner's options.
+// -kernels-used keeps every kernel whose name contains the given name, so the cubin would also hold
+// the entry points whose names contain the launcher's.
+TEST(CagraMultiCtaEntryPoints, EachLinkKeepsOnlyTheKernelItRuns)
+{
+  const std::vector<std::string> names{"search_multi_cta_score_all",
+                                       "search_multi_cta_small_score_all",
+                                       "search_multi_cta_two_hop",
+                                       "search_multi_cta_small_two_hop"};
+  std::string code;
+  for (auto const& name : names) {
+    code += "extern \"C\" __global__ void " + name + "(int* out) { out[threadIdx.x] = 1; }\n";
+  }
+  auto fragment = rtcx::nvrtc_compiler().compile("cagra_multi_cta_entry_point_names", code);
+
+  int device = 0;
+  int major  = 0;
+  int minor  = 0;
+  RAFT_CUDA_TRY(cudaGetDevice(&device));
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+  const std::string arch = "-arch=sm_" + std::to_string(major * 10 + minor);
+
+  for (auto const& c : multi_cta_launcher_cases) {
+    SCOPED_TRACE(describe(c));
+    multi_cta_planner_of planner(c);
+    std::vector<const char*> options{"-lto", arch.c_str()};
+    for (auto const& option : planner.link_options()) {
+      options.push_back(option.c_str());
+    }
+    nvJitLinkHandle handle{};
+    ASSERT_EQ(nvJitLinkCreate(&handle, static_cast<uint32_t>(options.size()), options.data()),
+              NVJITLINK_SUCCESS);
+    fragment->add_to(handle);
+    ASSERT_EQ(nvJitLinkComplete(handle), NVJITLINK_SUCCESS);
+    size_t size = 0;
+    ASSERT_EQ(nvJitLinkGetLinkedCubinSize(handle, &size), NVJITLINK_SUCCESS);
+    std::vector<char> cubin(size);
+    ASSERT_EQ(nvJitLinkGetLinkedCubin(handle, cubin.data()), NVJITLINK_SUCCESS);
+    ASSERT_EQ(nvJitLinkDestroy(&handle), NVJITLINK_SUCCESS);
+    ASSERT_GE(cubin.size(), 64u);
+    ASSERT_EQ(std::string(cubin.data(), 4), "\177ELF");
+    EXPECT_EQ(cubin_kernels(cubin), std::vector<std::string>{c.entry_point});
+
+    // The launcher looks its kernel up by the name of its entry point.
+    cudaLibrary_t library{};
+    ASSERT_EQ(cudaLibraryLoadData(&library, cubin.data(), nullptr, nullptr, 0, nullptr, nullptr, 0),
+              cudaSuccess);
+    cudaKernel_t kernel{};
+    EXPECT_EQ(cudaLibraryGetKernel(&kernel, library, planner.entrypoint.c_str()), cudaSuccess);
+    RAFT_CUDA_TRY(cudaLibraryUnload(library));
+  }
 }
 
 }  // namespace
