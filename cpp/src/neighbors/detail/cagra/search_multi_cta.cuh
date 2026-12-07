@@ -8,6 +8,7 @@
 #include "bitonic.hpp"
 #include "device_memory_ops.hpp"
 #include "hashmap.hpp"
+#include "jit_lto_kernels/cagra_filter_payload.cuh"
 #include "search_multi_cta_kernel.cuh"
 #include "search_plan.cuh"
 #include "topk_for_cagra/topk.h"  // TODO replace with raft topk if possible
@@ -38,11 +39,29 @@
 #include <cassert>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <vector>
 
 namespace cuvs::neighbors::cagra::detail {
 namespace multi_cta_search {
+
+/**
+ * Logs that a `thread_block_size` below the graph degree makes a PASSING_TWO_HOP search that could
+ * follow fewer bridges than the graph degree follow every bridge (see search::set_params). A plan
+ * is built for every search call, so the warning is logged once per process, not for every call.
+ */
+inline void warn_two_hop_thread_block_below_degree(uint32_t block_size, uint32_t graph_degree)
+{
+  static std::once_flag once;
+  std::call_once(once, [&] {
+    RAFT_LOG_WARN(
+      "thread_block_size %u is smaller than the graph degree %u: PASSING_TWO_HOP follows every "
+      "bridge (see search_params::two_hop_bridges). This warning is logged once.",
+      block_size,
+      graph_degree);
+  });
+}
 
 template <typename DataT,
           typename IndexT,
@@ -141,6 +160,15 @@ struct search
     // constexpr unsigned max_result_buffer_size = 256;
     RAFT_EXPECTS(result_buffer_size_32 <= 256, "Result buffer size cannot exceed 256");
 
+    // A PASSING_TWO_HOP search that may follow only the bridges nearest to the query
+    // (two_hop_bridges below the graph degree; see set_two_hop_bridge_flags) ranks them with one
+    // thread per graph entry and keeps their distances and their number in shared memory.
+    // cagra::search has set two_hop_bridges to kTwoHopEveryBridge where no such number can apply
+    // (see planned_two_hop_bridges).
+    const uint32_t two_hop_min_block =
+      two_hop_min_block_size(filter_expansion == filter_expansion_mode::PASSING_TWO_HOP,
+                             two_hop_bridges,
+                             static_cast<uint32_t>(graph_degree));
     smem_size =
       dataset_desc.smem_ws_size_in_bytes +
       (sizeof(INDEX_T) + sizeof(DISTANCE_T)) * (result_buffer_size_32) +
@@ -149,9 +177,8 @@ struct search
       sizeof(int);                                              // result_position
     if (filter_expansion == filter_expansion_mode::PASSING_TWO_HOP) {
       smem_size += sizeof(INDEX_T) * graph_degree;  // bridges
-      // When the search may follow only the bridges nearest to the query (two_hop_bridges below
-      // the graph degree; see set_two_hop_bridge_flags): their distances and their number.
-      if (static_cast<int64_t>(two_hop_bridges) < graph_degree) {
+      if (two_hop_min_block > 0) {
+        // The distances of the bridges and their number.
         smem_size += sizeof(DISTANCE_T) * graph_degree + sizeof(uint32_t);
       }
     }
@@ -183,6 +210,17 @@ struct search
              (num_cta_per_query * max_queries <=
               (1024 / (block_size * 2)) * deviceProp.multiProcessorCount)) {
         block_size *= 2;
+      }
+    }
+    // Ranking the bridges (two_hop_min_block above): an automatic block size is raised to the
+    // graph degree, and with a smaller thread_block_size the search follows every bridge.
+    if (block_size < two_hop_min_block) {
+      if (thread_block_size == 0) {
+        while (block_size < two_hop_min_block && block_size < max_block_size) {
+          block_size *= 2;
+        }
+      } else {
+        warn_two_hop_thread_block_below_degree(block_size, two_hop_min_block);
       }
     }
     RAFT_LOG_DEBUG("# thread_block_size: %u", block_size);

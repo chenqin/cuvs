@@ -119,11 +119,20 @@ public class CagraSearchParams {
      * The distance is computed only for nodes that pass the filter, and only
      * these nodes enter the itopk list and are selected as parent nodes. The
      * child nodes of a parent node are its neighbors that pass the filter and,
-     * for each neighbor that is filtered out (a bridge), the neighbors of the
+     * for neighbors that are filtered out (bridges), the neighbors of the
      * bridge that pass the filter, up to the child capacity of the result
-     * buffer (about the graph degree). The initial random seed nodes are random
-     * nodes that pass the filter, each the nearest of up to as many such nodes
-     * as the number of random samplings (see
+     * buffer (about the graph degree). The search follows the bridges nearest
+     * to the query, as many as the share of rows that pass the filter calls
+     * for when that share is known: from the bitset of each query (the
+     * prefilter, or the entry of the query in the query bitsets), or, on an
+     * index with source indices, from the filtering rate when it is greater
+     * than 0. Otherwise, and with a thread block size below the graph degree,
+     * it follows every bridge (see {@code two_hop_bridges} of
+     * {@code cuvsCagraSearchParams}). These parameters do not expose
+     * two_hop_bridges yet, so the search always uses its default, 0, the
+     * automatic number. The initial random seed nodes are random nodes that
+     * pass the filter, each the nearest of up to as many such nodes as the
+     * number of random samplings (see
      * {@link Builder#withNumRandomSamplings(int)}). The itopk size is not
      * increased according to the filtering rate, and the filtering rate of the
      * prefilter is not computed.
@@ -570,9 +579,13 @@ public class CagraSearchParams {
      * (default), the filtering rate is automatically calculated: each
      * {@link CagraIndex} search with a prefilter then counts the bits of the
      * prefilter and waits for the result, unless the filter expansion is
-     * {@link FilterExpansion#PASSING_TWO_HOP}, which does not use the rate.
-     * {@link MultiPartitionCagraSearch} then counts the bits of the partition
-     * filters in every call.
+     * {@link FilterExpansion#PASSING_TWO_HOP}, which does not compute the
+     * rate. {@link MultiPartitionCagraSearch} then counts the bits of the
+     * partition filters in every call.
+     *
+     * <p>{@link FilterExpansion#PASSING_TWO_HOP} uses a rate set here only on
+     * an index with source indices, where the search takes the number of
+     * bridges it follows from it (see {@link FilterExpansion#PASSING_TWO_HOP}).
      *
      * @param filteringRate the rate of nodes to be filtered-out
      * @return an instance of this Builder
@@ -619,7 +632,8 @@ public class CagraSearchParams {
      * selects MULTI_CTA; the search fails with any other algorithm. With
      * {@link FilterExpansion#SCORE_ALL}, the filtering rate must be greater
      * than 0, because it is not calculated from per-query bitsets.
-     * {@link FilterExpansion#PASSING_TWO_HOP} does not use it.
+     * {@link FilterExpansion#PASSING_TWO_HOP} does not need it, except on an
+     * index with source indices (see {@link FilterExpansion#PASSING_TWO_HOP}).
      * {@link MultiPartitionCagraSearch} and {@link TieredIndex} do not support
      * per-query bitsets and fail when this value is not 0.
      *

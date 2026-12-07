@@ -88,20 +88,23 @@ void set_multi_cta_filter_flags(cagra_sample_filter<SourceIndexT>& payload,
 // then added the distances of the bridges and their number to the shared memory (see smem_size in
 // search_multi_cta.cuh). The number of bridges the search follows:
 //   - two_hop_bridges in [1, graph_degree): that number.
-//   - 0 with bitset words (kCagraFilterBitsetWords or kCagraFilterQueryBitsets):
-//     kCagraFilterBridgeCountFromBitset, the kernel computes it for each query from its bitset.
+//   - 0 with bitset words (kCagraFilterBitsetWords or kCagraFilterQueryBitsets) and no source
+//     indices: kCagraFilterBridgeCountFromBitset, the kernel computes it for each query from its
+//     bitset. With source indices the bitset is indexed by source index: its words do not give the
+//     share of the graph's nodes that pass, and it can have fewer bits than the graph has nodes.
 //   - 0 otherwise: two_hop_bridge_count() of 1 - ps.filtering_rate for a rate above 0.
 // Otherwise, or when the number reaches the graph degree, no flag is set and the search follows
 // every bridge.
 template <typename SourceIndexT>
 void set_two_hop_bridge_flags(cagra_sample_filter<SourceIndexT>& payload,
                               const search_params& ps,
-                              uint32_t graph_degree)
+                              uint32_t graph_degree,
+                              bool has_source_indices)
 {
   if ((payload.flags & kCagraFilterPassingTwoHop) == 0 || ps.two_hop_bridges >= graph_degree) {
     return;
   }
-  if (ps.two_hop_bridges == 0 &&
+  if (ps.two_hop_bridges == 0 && !has_source_indices &&
       (payload.flags & (kCagraFilterBitsetWords | kCagraFilterQueryBitsets)) != 0) {
     payload.flags |= kCagraFilterBridgeCountFromBitset;
     return;
@@ -165,7 +168,8 @@ void select_and_run(const dataset_descriptor_host<DataT, IndexT, DistanceT>& dat
 {
   auto filter_payload = extract_cagra_sample_filter<SourceIndexT>(sample_filter, stream);
   set_multi_cta_filter_flags(filter_payload, sample_filter, ps);
-  set_two_hop_bridge_flags(filter_payload, ps, static_cast<uint32_t>(graph.extent(1)));
+  set_two_hop_bridge_flags(
+    filter_payload, ps, static_cast<uint32_t>(graph.extent(1)), source_indices_ptr != nullptr);
   const uint32_t query_id_offset = filter_payload.query_id_offset;
 
   const bool small   = use_small_block_entry_point(block_size);

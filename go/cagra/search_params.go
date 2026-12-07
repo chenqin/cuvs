@@ -55,11 +55,17 @@ const (
 	FilterExpansionScoreAll FilterExpansion = iota
 	// The distance is computed only for nodes that pass the filter, and only these nodes enter the
 	// itopk list and are selected as parent nodes. The child nodes of a parent node are its
-	// neighbors that pass the filter and, for each neighbor that is filtered out (a bridge), the
+	// neighbors that pass the filter and, for neighbors that are filtered out (bridges), the
 	// neighbors of the bridge that pass the filter, up to the child capacity of the result buffer
-	// (about graph_degree nodes). The initial random seed nodes are random nodes that pass the
-	// filter, each the nearest of up to num_random_samplings such nodes. itopk_size is not increased
-	// according to filtering_rate, and the filtering rate of the filter is not computed.
+	// (about graph_degree nodes). The search follows the bridges nearest to the query, as many as
+	// the share of rows that pass the filter calls for, when that share is known: from each query's
+	// bitset, or, on an index with source indices, from the filtering rate when it is greater than
+	// 0. Otherwise, and with a thread block size below the graph degree, it follows every bridge
+	// (see two_hop_bridges of cuvsCagraSearchParams). SearchParams does not expose two_hop_bridges
+	// yet, so the search always uses its default, 0 (automatic). The initial random seed nodes are
+	// random nodes that pass the filter, each the nearest of up to num_random_samplings such nodes.
+	// itopk_size is not increased according to filtering_rate, and the filtering rate of the filter
+	// is not computed.
 	FilterExpansionPassingTwoHop
 )
 
@@ -190,7 +196,9 @@ func (p *SearchParams) SetRandXorMask(rand_xor_mask uint64) (*SearchParams, erro
 // The value must be greater than 0.0 and less than 1.0. When set to 0 (default), the filtering
 // rate is automatically calculated: each filtered search call then counts the bits of the
 // filter's bitset and waits for the result, unless the filter expansion is
-// FilterExpansionPassingTwoHop, which does not use the rate.
+// FilterExpansionPassingTwoHop, which does not compute the rate. FilterExpansionPassingTwoHop uses
+// a rate set here only on an index with source indices, where the search takes the number of
+// bridges it follows from it (see FilterExpansionPassingTwoHop).
 func (p *SearchParams) SetFilteringRate(filtering_rate float32) (*SearchParams, error) {
 	p.params.filtering_rate = C.float(filtering_rate)
 	return p, nil
@@ -233,7 +241,8 @@ func (p *SearchParams) SetFilterExpansion(filter_expansion FilterExpansion) (*Se
 // SearchAlgoAuto (CreateSearchParams leaves it at SearchAlgoSingleCta); SearchAlgoAuto selects
 // SearchAlgoMultiCta, and the search fails with any other algorithm. With
 // FilterExpansionScoreAll, the filtering rate must be greater than 0, because it is not
-// calculated from per-query bitsets. FilterExpansionPassingTwoHop does not use it.
+// calculated from per-query bitsets. FilterExpansionPassingTwoHop does not need it, except on an
+// index with source indices (see FilterExpansionPassingTwoHop).
 //
 // The address is stored as given and used by every search with these params. SearchParams does
 // not own the array or the bitsets: they must reside on the device that the search runs on and

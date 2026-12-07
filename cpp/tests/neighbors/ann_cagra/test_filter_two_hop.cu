@@ -26,6 +26,7 @@
 #include <raft/core/resource/device_properties.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -162,10 +163,11 @@ class CagraFilterTwoHopTest : public ::testing::Test {
     return top;
   }
 
-  cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t> filter(int f)
+  // A bitset filter over the words of filter f, for `rows` rows.
+  cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t> filter(int f, int64_t rows = n_rows)
   {
     return cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t>(
-      cuvs::core::bitset_view<uint32_t, int64_t>(bits[f].data_handle(), n_rows));
+      cuvs::core::bitset_view<uint32_t, int64_t>(bits[f].data_handle(), rows));
   }
 
   // Returns a device array with one pointer per query to the words of its filter, or a null
@@ -190,11 +192,18 @@ class CagraFilterTwoHopTest : public ::testing::Test {
   std::vector<uint32_t> search(cagra::search_params const& params,
                                cuvs::neighbors::filtering::base_filter const& sample_filter)
   {
+    return search(*index, params, sample_filter);
+  }
+
+  std::vector<uint32_t> search(cagra::index<float, uint32_t> const& idx,
+                               cagra::search_params const& params,
+                               cuvs::neighbors::filtering::base_filter const& sample_filter)
+  {
     auto neighbors = raft::make_device_matrix<uint32_t, int64_t>(res, n_queries, k);
     auto distances = raft::make_device_matrix<float, int64_t>(res, n_queries, k);
     cagra::search(res,
                   params,
-                  *index,
+                  idx,
                   raft::make_const_mdspan(queries->view()),
                   neighbors.view(),
                   distances.view(),
@@ -347,6 +356,13 @@ class CagraFilterTwoHopTest : public ::testing::Test {
 class CagraFilterTwoHopOddWidthTest : public CagraFilterTwoHopTest {
  protected:
   CagraFilterTwoHopOddWidthTest() : CagraFilterTwoHopTest(17) {}
+};
+
+// Clusters so wide that they overlap: the graph is connected, and which rows a walk reaches depends
+// on how many bridges it follows.
+class CagraFilterTwoHopSpreadTest : public CagraFilterTwoHopTest {
+ protected:
+  CagraFilterTwoHopSpreadTest() : CagraFilterTwoHopTest(16, 1.0f) {}
 };
 
 TEST_F(CagraFilterTwoHopTest, FindsFilteredNeighbors)
@@ -1248,15 +1264,33 @@ std::vector<uint32_t> cluster_filter_words(int64_t every, std::vector<int64_t> c
   return words;
 }
 
-// The words of a filter that passes each row independently with probability `percent` / 100.
-std::vector<uint32_t> uniform_filter_words(uint32_t percent, uint32_t seed)
+// The words of a filter over `rows` rows that passes each row independently with probability
+// `per_mille` / 1000.
+std::vector<uint32_t> uniform_filter_words(uint32_t per_mille, uint32_t seed, int64_t rows = n_rows)
 {
   std::mt19937 gen(seed);
-  std::vector<uint32_t> words((n_rows + 31) / 32, 0u);
-  for (int64_t i = 0; i < n_rows; i++) {
-    if (gen() % 100 < percent) { words[i / 32] |= 1u << (i % 32); }
+  std::vector<uint32_t> words((rows + 31) / 32, 0u);
+  for (int64_t i = 0; i < rows; i++) {
+    if (gen() % 1000 < per_mille) { words[i / 32] |= 1u << (i % 32); }
   }
   return words;
+}
+
+// The number of bridges that the automatic count (two_hop_bridges = 0) gives a query whose bitset
+// is `words`, of `rows` rows, at graph degree `degree`: two_hop_bridge_count() of the share of set
+// row bits in the words that the search reads.
+uint32_t automatic_bridges(std::vector<uint32_t> const& words, int64_t rows, uint32_t degree)
+{
+  namespace two_hop     = cuvs::neighbors::cagra::detail;
+  const auto num_words  = static_cast<uint32_t>((rows + 31) / 32);
+  uint64_t set_row_bits = 0;
+  for (uint32_t i = 0; i < two_hop::two_hop_sample_count(num_words); i++) {
+    const uint32_t w = two_hop::two_hop_sample_position(i, num_words);
+    set_row_bits += std::popcount(two_hop::two_hop_sample_masked(words[w], w, num_words, rows));
+  }
+  return two_hop::two_hop_bridge_count(
+    static_cast<float>(set_row_bits) / static_cast<float>(two_hop::two_hop_sample_rows(rows)),
+    degree);
 }
 
 // The automatic number of bridges of PASSING_TWO_HOP (search_params::two_hop_bridges = 0): the
@@ -1281,11 +1315,236 @@ TEST(CagraFilterTwoHopBridges, AutomaticCountRule)
   EXPECT_EQ(two_hop_bridge_count(0.02f, 6), 6u);     // at most the degree
 }
 
+// The words that the automatic number of bridges reads from a bitset of `rows` rows: every word of
+// a bitset of at most 512 words, the last one without its bits past the last row, otherwise 512
+// distinct words at evenly spaced positions, none of them past the last row. With every bit set,
+// also past the last row, the words read hold as many set bits as rows they cover.
+TEST(CagraFilterTwoHopBridges, SampledWordsOfBitset)
+{
+  namespace two_hop = cuvs::neighbors::cagra::detail;
+  struct expected {
+    int64_t rows;
+    uint32_t words_read;
+    uint32_t last_word_read;
+    uint32_t last_word_mask;
+    uint64_t rows_covered;
+  };
+  for (auto e : {expected{4, 1, 0, 0xfu, 4},
+                 expected{1000, 32, 31, 0xffu, 1000},
+                 expected{16383, 512, 511, 0x7fffffffu, 16383},
+                 expected{16384, 512, 511, 0xffffffffu, 16384},
+                 expected{16385, 512, 511, 0xffffffffu, 16384},
+                 expected{20001, 512, 624, 0xffffffffu, 16384}}) {
+    const auto num_words = static_cast<uint32_t>((e.rows + 31) / 32);
+    EXPECT_EQ(two_hop::two_hop_sample_count(num_words), e.words_read) << e.rows << " rows";
+    EXPECT_EQ(two_hop::two_hop_sample_rows(e.rows), e.rows_covered) << e.rows << " rows";
+    std::set<uint32_t> read;
+    uint64_t set_bits = 0;
+    for (uint32_t i = 0; i < two_hop::two_hop_sample_count(num_words); i++) {
+      const uint32_t w = two_hop::two_hop_sample_position(i, num_words);
+      EXPECT_LT(w, num_words) << e.rows << " rows";
+      read.insert(w);
+      set_bits += std::popcount(two_hop::two_hop_sample_masked(~0u, w, num_words, e.rows));
+    }
+    EXPECT_EQ(read.size(), e.words_read) << e.rows << " rows";
+    EXPECT_EQ(*read.rbegin(), e.last_word_read) << e.rows << " rows";
+    EXPECT_EQ(two_hop::two_hop_sample_masked(~0u, e.last_word_read, num_words, e.rows),
+              e.last_word_mask)
+      << e.rows << " rows";
+    EXPECT_EQ(set_bits, e.rows_covered) << e.rows << " rows";
+  }
+}
+
+// A search that follows only the nearest bridges ranks the bridges of a parent node with one thread
+// per graph entry, so its thread block has at least graph_degree threads. Other searches, including
+// those that follow every bridge, have no such minimum.
+TEST(CagraFilterTwoHopBridges, ThreadBlockForRankingBridges)
+{
+  using cuvs::neighbors::cagra::detail::two_hop_min_block_size;
+  EXPECT_EQ(two_hop_min_block_size(true, 0, 128), 128u);    // automatic number
+  EXPECT_EQ(two_hop_min_block_size(true, 127, 128), 128u);  // the 127 nearest
+  EXPECT_EQ(two_hop_min_block_size(true, 128, 128), 0u);    // every bridge
+  EXPECT_EQ(two_hop_min_block_size(true, kTwoHopEveryBridge, 128), 0u);
+  EXPECT_EQ(two_hop_min_block_size(false, 0, 128), 0u);  // SCORE_ALL
+}
+
+// cagra::search plans the automatic number of bridges (0) as kTwoHopEveryBridge when no number
+// below the graph degree can apply: on an index with source indices, or with a filter without
+// bitset words, when the filtering rate is not in (0, 1) or gives the graph degree. The plan of
+// such a search, as that of kTwoHopEveryBridge, has no minimum thread block and reserves no shared
+// memory for the distances of the bridges: the plan takes both from two_hop_min_block_size.
+// Explicit numbers and SCORE_ALL are not changed.
+TEST(CagraFilterTwoHopBridges, PlannedCountWhenNoCountCanApply)
+{
+  using cuvs::neighbors::cagra::detail::planned_two_hop_bridges;
+  using cuvs::neighbors::cagra::detail::two_hop_min_block_size;
+  constexpr uint32_t degree = 128;
+  cagra::search_params params;
+  params.filter_expansion = cagra::filter_expansion_mode::PASSING_TWO_HOP;
+  // Bitset words on an index without source indices: each query takes its number from its bitset.
+  // Without a rate, cagra::search passes a filtering rate of 0.
+  params.filtering_rate = 0.0f;
+  EXPECT_EQ(planned_two_hop_bridges(params, degree, true, false), 0u);
+  EXPECT_EQ(two_hop_min_block_size(true, 0u, degree), degree);
+  for (float rate : {0.0f, -1.0f, 1.0f, std::numeric_limits<float>::quiet_NaN()}) {
+    params.filtering_rate = rate;
+    for (bool source_indices : {true, false}) {
+      for (bool bitset_words : {true, false}) {
+        if (bitset_words && !source_indices) { continue; }
+        const uint32_t planned =
+          planned_two_hop_bridges(params, degree, bitset_words, source_indices);
+        EXPECT_EQ(planned, kTwoHopEveryBridge)
+          << "filtering_rate " << rate << ", source indices " << source_indices << ", bitset words "
+          << bitset_words;
+        EXPECT_EQ(two_hop_min_block_size(true, planned, degree), 0u);
+      }
+    }
+  }
+  // A rate that gives a number below the degree: the search takes it from the rate (16 at degree
+  // 32 and a rate of 0.98, 8 at degree 128).
+  params.filtering_rate = 0.98f;
+  EXPECT_EQ(planned_two_hop_bridges(params, 32, false, true), 0u);
+  EXPECT_EQ(planned_two_hop_bridges(params, degree, true, true), 0u);
+  EXPECT_EQ(planned_two_hop_bridges(params, degree, false, false), 0u);
+  // A rate that gives the degree (1% of the rows pass, degree 32): every bridge.
+  params.filtering_rate = 0.99f;
+  EXPECT_EQ(planned_two_hop_bridges(params, 32, false, true), kTwoHopEveryBridge);
+  params.filtering_rate = 0.0f;
+  for (uint32_t bridges : {1u, 127u, 128u, kTwoHopEveryBridge}) {
+    params.two_hop_bridges = bridges;
+    EXPECT_EQ(planned_two_hop_bridges(params, degree, false, true), bridges);
+  }
+  params.two_hop_bridges  = 0;
+  params.filter_expansion = cagra::filter_expansion_mode::SCORE_ALL;
+  EXPECT_EQ(planned_two_hop_bridges(params, degree, false, true), 0u);
+}
+
+// A hand-made graph that shows which bridges the second hop follows. Its rows lie on the first
+// axis (their other coordinates are 0):
+//   - the target, at 0.25, which passes the filter;
+//   - 32 bridges, at 1, 2, ..., 32, which fail it;
+//   - 100,000 other rows that pass it, at 100 and beyond, where a search starts. The graph row of
+//     each holds the 32 bridges, the bridge at 1 last;
+//   - 32 dead ends, at -1000 and below, which fail it.
+// The graph row of the bridge at 1 holds the target. The rows of the other bridges, of the target
+// and of the dead ends hold dead ends only, so the target is reached only through the bridge at 1.
+// Queries 0-7 lie at 0, where the bridge at 1 is the nearest. Queries 8-15 lie at 6, where the
+// bridges at 6, 5, 7, 4, 8, 3, 9, 2 and 10 are nearer and the one at 11 is as near and earlier in
+// the graph rows, so the bridge at 1 is the 11th nearest.
+TEST(CagraFilterTwoHopBridges, NearestBridgesAreFollowedFirst)
+{
+  raft::resources res;
+  auto stream                      = raft::resource::get_cuda_stream(res);
+  constexpr int64_t dim            = 16;
+  constexpr int64_t degree         = 32;
+  constexpr int64_t passing        = 100001;
+  constexpr int64_t target         = 3205;  // 31 other rows that pass share its bitset word
+  constexpr int64_t first_bridge   = passing;
+  constexpr int64_t first_dead_end = first_bridge + degree;
+  constexpr int64_t rows           = first_dead_end + degree;
+  constexpr int64_t n_q            = 16;
+  constexpr int64_t top            = 10;
+
+  std::vector<float> host_rows(rows * dim, 0.0f);
+  std::vector<uint32_t> graph(rows * degree);
+  std::vector<uint32_t> words((rows + 31) / 32, 0u);
+  auto to_dead_ends = [&](int64_t row) {
+    for (int64_t j = 0; j < degree; j++) {
+      graph[row * degree + j] = static_cast<uint32_t>(first_dead_end + j);
+    }
+  };
+  for (int64_t row = 0; row < passing; row++) {
+    words[row / 32] |= 1u << (row % 32);
+    if (row == target) {
+      host_rows[row * dim] = 0.25f;
+      to_dead_ends(row);
+      continue;
+    }
+    host_rows[row * dim] = 100.0f + 0.001f * static_cast<float>(row);
+    for (int64_t j = 0; j < degree; j++) {  // the bridges at 2, 3, ..., 32, then the one at 1
+      graph[row * degree + j] = static_cast<uint32_t>(first_bridge + (j + 1) % degree);
+    }
+  }
+  for (int64_t j = 0; j < degree; j++) {
+    host_rows[(first_bridge + j) * dim]   = static_cast<float>(j + 1);
+    host_rows[(first_dead_end + j) * dim] = -1000.0f - static_cast<float>(j);
+    to_dead_ends(first_bridge + j);
+    to_dead_ends(first_dead_end + j);
+  }
+  graph[first_bridge * degree] = static_cast<uint32_t>(target);
+  std::vector<float> host_queries(n_q * dim, 0.0f);
+  for (int64_t q = n_q / 2; q < n_q; q++) {
+    host_queries[q * dim] = 6.0f;
+  }
+
+  auto dataset = raft::make_device_matrix<float, int64_t>(res, rows, dim);
+  auto queries = raft::make_device_matrix<float, int64_t>(res, n_q, dim);
+  auto bitset  = raft::make_device_vector<uint32_t, int64_t>(res, words.size());
+  raft::copy(dataset.data_handle(), host_rows.data(), host_rows.size(), stream);
+  raft::copy(queries.data_handle(), host_queries.data(), host_queries.size(), stream);
+  raft::copy(bitset.data_handle(), words.data(), words.size(), stream);
+  cuvs::neighbors::test::padded_device_matrix_for_cagra<float> padded(
+    res, raft::make_const_mdspan(dataset.view()));
+  cagra::index<float, uint32_t> graph_index(
+    res,
+    cuvs::distance::DistanceType::L2Expanded,
+    padded.view,
+    raft::make_host_matrix_view<const uint32_t, int64_t>(graph.data(), rows, degree));
+  cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t> filter(
+    cuvs::core::bitset_view<uint32_t, int64_t>(bitset.data_handle(), rows));
+
+  // Whether each query finds the target.
+  auto finds_target = [&](uint32_t bridges, uint32_t max_iterations) {
+    cagra::search_params params;
+    params.algo                 = cagra::search_algo::MULTI_CTA;
+    params.itopk_size           = 32;
+    params.max_iterations       = max_iterations;
+    params.num_random_samplings = 1;
+    params.filter_expansion     = cagra::filter_expansion_mode::PASSING_TWO_HOP;
+    params.two_hop_bridges      = bridges;
+    auto neighbors              = raft::make_device_matrix<uint32_t, int64_t>(res, n_q, top);
+    auto distances              = raft::make_device_matrix<float, int64_t>(res, n_q, top);
+    cagra::search(res,
+                  params,
+                  graph_index,
+                  raft::make_const_mdspan(queries.view()),
+                  neighbors.view(),
+                  distances.view(),
+                  filter);
+    std::vector<uint32_t> found(n_q * top);
+    raft::copy(found.data(), neighbors.data_handle(), found.size(), stream);
+    raft::resource::sync_stream(res);
+    std::vector<bool> out(n_q);
+    for (int64_t q = 0; q < n_q; q++) {
+      const auto first = found.begin() + q * top;
+      out[q] = std::find(first, first + top, static_cast<uint32_t>(target)) != first + top;
+    }
+    return out;
+  };
+
+  // A search of one iteration returns its random seed nodes: no query starts from the target.
+  const auto seeds = finds_target(0, 1);
+  for (int64_t q = 0; q < n_q; q++) {
+    ASSERT_FALSE(seeds[q]) << "query " << q << " drew the target as a seed node";
+  }
+  // Nearly every row passes, so the automatic number of bridges is the smallest, 8.
+  ASSERT_EQ(automatic_bridges(words, rows, degree), 8u);
+  for (uint32_t bridges : {1u, 4u, 8u, 10u, 11u, 16u, 31u, 32u, 33u, kTwoHopEveryBridge, 0u}) {
+    const auto found     = finds_target(bridges, 3);
+    const uint32_t count = bridges == 0 ? 8u : bridges;
+    for (int64_t q = 0; q < n_q; q++) {
+      const bool target_found = found[q];
+      EXPECT_EQ(target_found, q < n_q / 2 || count >= 11)
+        << "two_hop_bridges " << bridges << ", query " << q;
+    }
+  }
+}
+
 // two_hop_bridges = b below graph_degree (32) follows the b bridges nearest to the query, and b of
 // graph_degree or more every bridge, on a clustered filter and on a uniform one.
 TEST_F(CagraFilterTwoHopTest, BridgeCountsFindFilteredNeighbors)
 {
-  const int uniform = add_filter(uniform_filter_words(2, 11));
+  const int uniform = add_filter(uniform_filter_words(20, 11));
   for (int f : {0, uniform}) {
     for (uint32_t bridges : {1u, 4u, 8u, 16u, 31u, 32u, 1000u}) {
       auto params            = two_hop_params();
@@ -1302,7 +1561,7 @@ TEST_F(CagraFilterTwoHopTest, BridgeCountsFindFilteredNeighbors)
 // the search is repeatable, so every such number returns the same rows.
 TEST_F(CagraFilterTwoHopTest, BridgeCountOfDegreeOrMoreFollowsEveryBridge)
 {
-  const int f             = add_filter(uniform_filter_words(1, 12));
+  const int f             = add_filter(uniform_filter_words(10, 12));
   auto params             = two_hop_params();
   params.itopk_size       = 32;
   params.two_hop_bridges  = 32;
@@ -1324,8 +1583,8 @@ TEST_F(CagraFilterTwoHopTest, AutomaticBridgeCountFindsFilteredNeighbors)
   const std::vector<int> filters = {add_filter(cluster_filter_words(50, {1})),
                                     0,
                                     add_filter(cluster_filter_words(10, {1, 4, 7})),
-                                    add_filter(uniform_filter_words(5, 13)),
-                                    add_filter(uniform_filter_words(30, 14))};
+                                    add_filter(uniform_filter_words(50, 13)),
+                                    add_filter(uniform_filter_words(300, 14))};
   for (int f : filters) {
     EXPECT_GE(filtered_recall(search(two_hop_params(), f), [f](int64_t) { return f; }),
               min_recall_two_hop)
@@ -1339,7 +1598,7 @@ TEST_F(CagraFilterTwoHopTest, AutomaticBridgeCountFindsFilteredNeighbors)
 TEST_F(CagraFilterTwoHopTest, AutomaticBridgeCountWithQueryBitsets)
 {
   const int sparse             = add_filter(cluster_filter_words(50, {1}));
-  const int dense              = add_filter(uniform_filter_words(30, 15));
+  const int dense              = add_filter(uniform_filter_words(300, 15));
   constexpr int64_t unfiltered = 7;
   auto filter_of               = [=](int64_t q) {
     return q == unfiltered ? -1 : q % 3 == 0 ? sparse : q % 3 == 1 ? 0 : dense;
@@ -1369,6 +1628,259 @@ TEST_F(CagraFilterTwoHopTest, AutomaticBridgeCountFromFilteringRate)
               min_recall_two_hop)
       << "filtering_rate " << rate;
   }
+}
+
+// The automatic number of bridges is the count that automatic_bridges() computes from the words
+// that the search reads from the bitset. With one thread block per query and a uniform filter the
+// search is repeatable, so the default returns the rows of that explicit count, and another count
+// other rows. The filters pass 2% and 4% of the rows (16 and 8 bridges), and 0.5%, for which the
+// count is the graph degree: the default then returns the rows of every bridge.
+TEST_F(CagraFilterTwoHopSpreadTest, AutomaticCountIsTheSampledCount)
+{
+  struct expected {
+    uint32_t per_mille;
+    uint32_t count;
+    uint32_t other;
+  };
+  auto params       = two_hop_params();
+  params.itopk_size = 32;
+  for (auto e : {expected{20, 16, 8}, expected{40, 8, 16}, expected{5, 32, 16}}) {
+    const int f = add_filter(uniform_filter_words(e.per_mille, 20 + e.per_mille));
+    ASSERT_EQ(automatic_bridges(host_bits[f], n_rows, 32), e.count) << e.per_mille << " per mille";
+    params.two_hop_bridges = 0;
+    const auto automatic   = search(params, f);
+    filtered_recall(automatic, [f](int64_t) { return f; });  // every row passes, once
+    params.two_hop_bridges = e.count;
+    EXPECT_EQ(automatic, search(params, f)) << e.per_mille << " per mille";
+    params.two_hop_bridges = e.other;
+    EXPECT_NE(automatic, search(params, f)) << e.per_mille << " per mille";
+  }
+}
+
+// The automatic number of bridges with one bitset per query: each query follows the count of its
+// own bitset (uniform filters that pass 0.5%, 2% and 4% of the rows: 32, 16 and 8 bridges), and the
+// query with a null pointer is not filtered. Batches of five queries read their pointers at an
+// offset.
+TEST_F(CagraFilterTwoHopSpreadTest, AutomaticCountPerQueryBitset)
+{
+  const std::vector<int> filters     = {add_filter(uniform_filter_words(5, 61)),
+                                        add_filter(uniform_filter_words(20, 62)),
+                                        add_filter(uniform_filter_words(40, 63))};
+  const std::vector<uint32_t> counts = {32, 16, 8};
+  for (size_t i = 0; i < filters.size(); i++) {
+    ASSERT_EQ(automatic_bridges(host_bits[filters[i]], n_rows, 32), counts[i]) << "filter " << i;
+  }
+  constexpr int64_t unfiltered = 7;
+  auto filter_of       = [&filters](int64_t q) { return q == unfiltered ? -1 : filters[q % 3]; };
+  auto pointers        = query_pointers(filter_of);
+  auto params          = two_hop_params();
+  params.itopk_size    = 32;
+  params.max_queries   = 5;
+  params.query_bitsets = as_query_bitsets(pointers);
+  const auto automatic = search(params, 0);
+  filtered_recall(automatic, filter_of);  // every row passes the filter of its query, once
+  for (uint32_t count : counts) {
+    params.two_hop_bridges = count;
+    const auto found       = search(params, 0);
+    int64_t differ         = 0;  // queries of the other counts whose rows differ
+    for (int64_t q = 0; q < n_queries; q++) {
+      const bool same =
+        std::equal(found.begin() + q * k, found.begin() + (q + 1) * k, automatic.begin() + q * k);
+      if (q == unfiltered || counts[q % 3] == count) {
+        EXPECT_TRUE(same) << "query " << q << ", two_hop_bridges " << count;
+      } else {
+        differ += same ? 0 : 1;
+      }
+    }
+    EXPECT_GT(differ, 0) << "two_hop_bridges " << count;
+  }
+}
+
+// The bits of the last word of a bitset past its last row are not counted. The index holds the
+// first 16,010 rows (501 words, the last with 10 rows), 243 of which pass: 1.52%, 24 bridges. The
+// 22 bits past the last row are set; counted, they would give 1.66% and 16 bridges.
+TEST_F(CagraFilterTwoHopSpreadTest, AutomaticCountIgnoresBitsPastTheLastRow)
+{
+  constexpr int64_t rows = 16010;
+  cuvs::neighbors::test::padded_device_matrix_for_cagra<float> small_padded(
+    res, raft::make_device_matrix_view<const float, int64_t>(dataset->data_handle(), rows, n_dim));
+  cagra::index_params index_params;
+  index_params.metric                    = cuvs::distance::DistanceType::L2Expanded;
+  index_params.graph_degree              = 32;
+  index_params.intermediate_graph_degree = 64;
+  index_params.graph_build_params =
+    cagra::graph_build_params::nn_descent_params(index_params.intermediate_graph_degree);
+  const auto small_index = cagra::build(res, index_params, small_padded.view);
+
+  std::vector<uint32_t> words((rows + 31) / 32, 0u);
+  std::mt19937 gen(71);
+  for (int64_t passing = 0; passing < 243;) {
+    const auto row = static_cast<int64_t>(gen() % rows);
+    if (((words[row / 32] >> (row % 32)) & 1u) == 0) {
+      words[row / 32] |= 1u << (row % 32);
+      passing++;
+    }
+  }
+  words.back() |= ~((1u << (rows % 32)) - 1u);
+  ASSERT_EQ(automatic_bridges(words, rows, 32), 24u);
+  ASSERT_EQ(cuvs::neighbors::cagra::detail::two_hop_bridge_count(265.0f / rows, 32), 16u);
+  const int f = add_filter(words);
+
+  auto params          = two_hop_params();
+  params.itopk_size    = 32;
+  const auto automatic = search(small_index, params, filter(f, rows));
+  for (uint32_t row : automatic) {
+    EXPECT_TRUE(row == invalid_row || (row < rows && ((words[row / 32] >> (row % 32)) & 1u)))
+      << "returned row " << row;
+  }
+  params.two_hop_bridges = 24;
+  EXPECT_EQ(automatic, search(small_index, params, filter(f, rows)));
+  params.two_hop_bridges = 16;
+  EXPECT_NE(automatic, search(small_index, params, filter(f, rows)));
+}
+
+// With source indices the bitset is indexed by source index, so its words do not give the share of
+// the graph's nodes that pass: the automatic number of bridges comes from filtering_rate, and is
+// every bridge without one. Node i is row 2 i of a table of 2 n_rows rows. The nodes pass at 1% and
+// the odd rows, which no node maps to, at 50%; read as node bits, the bitset would give 8 bridges.
+TEST_F(CagraFilterTwoHopSpreadTest, AutomaticCountWithSourceIndices)
+{
+  constexpr int64_t table_rows = 2 * n_rows;
+  std::vector<uint32_t> source(n_rows);
+  for (int64_t i = 0; i < n_rows; i++) {
+    source[i] = static_cast<uint32_t>(2 * i);
+  }
+  index->update_source_indices(
+    res, raft::make_host_vector_view<const uint32_t, int64_t>(source.data(), n_rows));
+  std::mt19937 gen(81);
+  std::vector<uint32_t> words((table_rows + 31) / 32, 0u);
+  for (int64_t row = 0; row < table_rows; row++) {
+    if (gen() % 1000 < (row % 2 == 0 ? 10u : 500u)) { words[row / 32] |= 1u << (row % 32); }
+  }
+  ASSERT_EQ(automatic_bridges(words, n_rows, 32), 8u);
+  const int f = add_filter(words);
+
+  auto params          = two_hop_params();
+  params.itopk_size    = 32;
+  const auto automatic = search(params, filter(f, table_rows));
+  for (uint32_t row : automatic) {
+    EXPECT_TRUE(row == invalid_row ||
+                (row % 2 == 0 && row < table_rows && ((words[row / 32] >> (row % 32)) & 1u)))
+      << "returned row " << row;
+  }
+  params.two_hop_bridges = 32;
+  EXPECT_EQ(automatic, search(params, filter(f, table_rows)));
+  params.two_hop_bridges = 8;
+  EXPECT_NE(automatic, search(params, filter(f, table_rows)));
+  // A filtering rate of 0.98 gives 16 bridges.
+  params.filtering_rate  = 0.98f;
+  params.two_hop_bridges = 0;
+  const auto from_rate   = search(params, filter(f, table_rows));
+  params.two_hop_bridges = 16;
+  EXPECT_EQ(from_rate, search(params, filter(f, table_rows)));
+  EXPECT_NE(from_rate, automatic);
+}
+
+// Two nodes share each source row (node i is row i / 2), so the bitset has fewer bits than the
+// graph has nodes. The automatic number of bridges does not read it: without a filtering rate the
+// search follows every bridge. The first bitset has a buffer of its own size; the buffer of the
+// second continues past its rows with set words, so that reading the first n_rows bits of it as
+// node bits would give 8 bridges.
+TEST_F(CagraFilterTwoHopSpreadTest, AutomaticCountWithSharedSourceRows)
+{
+  constexpr int64_t table_rows = n_rows / 2;
+  std::vector<uint32_t> source(n_rows);
+  for (int64_t i = 0; i < n_rows; i++) {
+    source[i] = static_cast<uint32_t>(i / 2);
+  }
+  index->update_source_indices(
+    res, raft::make_host_vector_view<const uint32_t, int64_t>(source.data(), n_rows));
+  auto words           = uniform_filter_words(10, 91, table_rows);
+  const int exact_size = add_filter(words);
+  words.resize(2 * words.size(), ~0u);
+  ASSERT_EQ(automatic_bridges(words, n_rows, 32), 8u);
+  const int longer_buffer = add_filter(words);
+  for (int f : {exact_size, longer_buffer}) {
+    auto params          = two_hop_params();
+    params.itopk_size    = 32;
+    const auto automatic = search(params, filter(f, table_rows));
+    for (uint32_t row : automatic) {
+      EXPECT_TRUE(row == invalid_row ||
+                  (row < table_rows && ((host_bits[f][row / 32] >> (row % 32)) & 1u)))
+        << "returned row " << row;
+    }
+    params.two_hop_bridges = 32;
+    EXPECT_EQ(automatic, search(params, filter(f, table_rows))) << "filter " << f;
+    params.two_hop_bridges = 8;
+    EXPECT_NE(automatic, search(params, filter(f, table_rows))) << "filter " << f;
+  }
+}
+
+// At graph degree 128 the automatic thread block of a large batch would have 64 threads, fewer than
+// the graph entries of a parent node; the search uses 128 so that it can rank the bridges. With one
+// bridge it returns the same rows with an automatic block size as with 256 threads, and other rows
+// than with every bridge. With a thread_block_size of 64 it cannot rank them and returns the rows
+// of every bridge. On an index with source indices and without a filtering rate no automatic number
+// below the degree can apply: the default is planned as kTwoHopEveryBridge (see
+// PlannedCountWhenNoCountCanApply) and returns its rows, also with 64 threads. A batch of
+// 8 * (number of SMs) + 32 queries, one thread block each, keeps the automatic block size at 64;
+// the filter passes 0.3% of the rows.
+TEST_F(CagraFilterTwoHopTest, BridgeCountAtDegreeAboveAutomaticBlockSize)
+{
+  cagra::index_params index_params;
+  index_params.metric                    = cuvs::distance::DistanceType::L2Expanded;
+  index_params.graph_degree              = 128;
+  index_params.intermediate_graph_degree = 256;
+  index_params.graph_build_params =
+    cagra::graph_build_params::nn_descent_params(index_params.intermediate_graph_degree);
+  auto wide_index = cagra::build(res, index_params, padded->view);
+
+  const int64_t batch =
+    8 * static_cast<int64_t>(raft::resource::get_device_properties(res).multiProcessorCount) +
+    n_queries;
+  std::vector<float> batch_queries(batch * n_dim);
+  for (int64_t q = 0; q < batch; q++) {
+    std::copy_n(
+      host_queries.begin() + (q % n_queries) * n_dim, n_dim, batch_queries.begin() + q * n_dim);
+  }
+  auto stream       = raft::resource::get_cuda_stream(res);
+  auto wide_queries = raft::make_device_matrix<float, int64_t>(res, batch, n_dim);
+  raft::copy(wide_queries.data_handle(), batch_queries.data(), batch_queries.size(), stream);
+  const int f = add_filter(uniform_filter_words(3, 101));
+
+  auto search_batch = [&](uint32_t bridges, uint32_t block) {
+    auto params              = two_hop_params();
+    params.itopk_size        = 32;
+    params.two_hop_bridges   = bridges;
+    params.thread_block_size = block;
+    auto neighbors           = raft::make_device_matrix<uint32_t, int64_t>(res, batch, k);
+    auto distances           = raft::make_device_matrix<float, int64_t>(res, batch, k);
+    cagra::search(res,
+                  params,
+                  wide_index,
+                  raft::make_const_mdspan(wide_queries.view()),
+                  neighbors.view(),
+                  distances.view(),
+                  filter(f));
+    std::vector<uint32_t> out(batch * k);
+    raft::copy(out.data(), neighbors.data_handle(), out.size(), stream);
+    raft::resource::sync_stream(res);
+    return out;
+  };
+  const auto one_bridge   = search_batch(1, 0);
+  const auto every_bridge = search_batch(128, 0);
+  EXPECT_EQ(one_bridge, search_batch(1, 256));
+  EXPECT_NE(one_bridge, every_bridge);
+  EXPECT_EQ(search_batch(1, 64), every_bridge);
+
+  // Node i is row i, so the filter and the rows stay the same.
+  std::vector<uint32_t> source(n_rows);
+  std::iota(source.begin(), source.end(), 0u);
+  wide_index.update_source_indices(
+    res, raft::make_host_vector_view<const uint32_t, int64_t>(source.data(), n_rows));
+  const auto every_bridge_with_source = search_batch(kTwoHopEveryBridge, 0);
+  EXPECT_EQ(search_batch(0, 0), every_bridge_with_source);
+  EXPECT_EQ(search_batch(0, 64), every_bridge_with_source);
 }
 
 // With algo = AUTO, PASSING_TWO_HOP and query_bitsets each select MULTI_CTA. max_queries is set

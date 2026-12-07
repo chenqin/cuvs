@@ -5,6 +5,7 @@
 #pragma once
 
 #include "../../detail/neighbors_device_intrinsics.cuh"  // xorshift64
+#include "jit_lto_kernels/cagra_filter_payload.cuh"      // two_hop_bridge_count
 
 #include <cuvs/core/bitset.hpp>
 #include <cuvs/neighbors/cagra.hpp>
@@ -221,6 +222,37 @@ filter_expansion_choice choose_filter_expansion(
                  two_hop ? "PASSING_TWO_HOP" : "SCORE_ALL");
   if (two_hop) { choice.mode = filter_expansion_mode::PASSING_TWO_HOP; }
   return choice;
+}
+
+/**
+ * Host: the `search_params::two_hop_bridges` with which a search is planned and launched, once the
+ * filter type has fixed `filter_expansion` and `filtering_rate`.
+ *
+ * For PASSING_TWO_HOP with the automatic number of bridges (0), the kernel takes the number of each
+ * query from its bitset when `bitset_words` is true (a `bitset_filter` with standard 32-bit packing
+ * and a bitset, or `query_bitsets`) and the index has no source indices. Otherwise the number comes
+ * from `filtering_rate` when the rate is in (0, 1) (see set_two_hop_bridge_flags). When neither
+ * gives a number below the graph degree, the search follows every bridge, and this returns
+ * kTwoHopEveryBridge: the plan then neither reserves shared memory for the distances of the bridges
+ * nor raises the thread block to the graph degree (see two_hop_min_block_size), and an explicit
+ * `thread_block_size` below the degree logs no warning. Explicit numbers and the other filter
+ * expansion modes are returned unchanged.
+ */
+inline uint32_t planned_two_hop_bridges(const search_params& params,
+                                        uint32_t graph_degree,
+                                        bool bitset_words,
+                                        bool has_source_indices)
+{
+  if (params.filter_expansion != filter_expansion_mode::PASSING_TWO_HOP ||
+      params.two_hop_bridges != 0 || (bitset_words && !has_source_indices)) {
+    return params.two_hop_bridges;
+  }
+  const float rate = params.filtering_rate;
+  if (rate > 0.0f && rate < 1.0f &&
+      two_hop_bridge_count(1.0f - rate, graph_degree) < graph_degree) {
+    return 0;
+  }
+  return kTwoHopEveryBridge;
 }
 
 }  // namespace cuvs::neighbors::cagra::detail

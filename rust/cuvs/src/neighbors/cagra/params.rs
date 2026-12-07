@@ -420,7 +420,9 @@ impl SearchParams {
     /// [`SearchAlgo::MultiCta`] unless `persistent` is set, and the search
     /// fails with any other algorithm. With [`FilterExpansion::ScoreAll`],
     /// `filtering_rate` must be given, because it is not calculated from
-    /// per-query bitsets. [`FilterExpansion::PassingTwoHop`] does not use it.
+    /// per-query bitsets. [`FilterExpansion::PassingTwoHop`] does not need
+    /// it, except on an index with source indices (see
+    /// [`FilterExpansion::PassingTwoHop`]).
     ///
     /// # Safety
     ///

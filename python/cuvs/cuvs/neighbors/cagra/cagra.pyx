@@ -693,7 +693,10 @@ cdef class SearchParams:
         1.0. When not given, the filtering rate is automatically calculated
         when possible. For a bitset filter, each search call then counts
         the bits of the bitset and waits for the result, unless
-        filter_expansion is "passing_two_hop", which does not use the rate.
+        filter_expansion is "passing_two_hop", which does not compute the
+        rate. "passing_two_hop" uses a rate given here only on an index
+        with source indices, where its automatic two_hop_bridges takes the
+        number of bridges from it.
     filter_expansion: str, default = "score_all"
         String denoting how a filtered search traverses the graph.
         Valid values for filter_expansion: ["score_all",
@@ -709,12 +712,14 @@ cdef class SearchParams:
             - passing_two_hop computes the distance only for nodes that
               pass the filter, and only these nodes enter the itopk list
               and are selected as parent nodes. The child nodes of a parent
-              node are its neighbors that pass the filter and, for each
-              neighbor that is filtered out (a bridge), the neighbors of
+              node are its neighbors that pass the filter and, for
+              neighbors that are filtered out (bridges), the neighbors of
               the bridge that pass the filter, up to the child capacity of
-              the result buffer (about graph_degree nodes). The initial
-              random seed nodes are random nodes that pass the filter, each
-              the nearest of up to num_random_samplings such nodes.
+              the result buffer (about graph_degree nodes).
+              two_hop_bridges sets how many bridges of a parent node are
+              followed. The initial random seed nodes are random nodes that
+              pass the filter, each the nearest of up to
+              num_random_samplings such nodes.
               itopk_size is not increased according to filtering_rate, and
               the filtering rate of a bitset filter is not computed.
 
@@ -757,7 +762,10 @@ cdef class SearchParams:
               algorithm.
             - With "score_all", filtering_rate must be given, because it is
               not calculated from per-query bitsets. "passing_two_hop" does
-              not use it.
+              not need it: its automatic two_hop_bridges samples each
+              query's bitset, except on an index with source indices, where
+              it takes one number for all queries from filtering_rate and
+              follows every bridge without it.
             - Tiered index search does not support per-query bitsets and
               fails when they are given.
 
@@ -767,6 +775,27 @@ cdef class SearchParams:
         passed to it, until `resources.sync()` has been called. An array
         given here is kept alive by this object. The bitsets it points to,
         and an array given by its address, are not.
+
+    two_hop_bridges: int, default = 0
+        With filter_expansion "passing_two_hop": how many bridges of a
+        parent node (neighbors that are filtered out) the search follows,
+        nearest to the query first. With graph degree d and a share p of
+        the rows passing the filter, a step that follows b bridges reaches
+        about E(b) = d*p + b*d*p*(1-p) rows that pass.
+
+            - 0: automatic. Each query follows the multiple of 8 nearest to
+              (10.5 - d*p) / (d*p*(1-p)) bridges, at least 8 and at most d,
+              with p the share of set bits in up to 512 words of its bitset.
+              On an index with source indices, whose bitset is indexed by
+              source index, p is 1 - filtering_rate instead, one share for
+              all queries, and every bridge is followed when filtering_rate
+              is not given. 10.5 and 8 were fitted at graph degree 32.
+            - 1 to d - 1: that many bridges.
+            - d or more: every bridge, in graph order.
+
+        The bridges are ranked with one thread per graph entry: with a
+        thread_block_size below the graph degree, the search follows every
+        bridge and logs a warning, once per process.
 
     """
 
@@ -796,7 +825,8 @@ cdef class SearchParams:
                  persistent_device_usage=None,
                  filtering_rate=None,
                  filter_expansion="score_all",
-                 query_bitsets=None
+                 query_bitsets=None,
+                 two_hop_bridges=0
                  ):
         self.params.max_queries = max_queries
         self.params.itopk_size = itopk_size
@@ -844,6 +874,7 @@ cdef class SearchParams:
                 cuvsCagraFilterExpansion.CUVS_CAGRA_FILTER_PASSING_TWO_HOP
         else:
             raise ValueError("`filter_expansion` value not supported.")
+        self.params.two_hop_bridges = two_hop_bridges
 
         if query_bitsets is not None:
             if hasattr(query_bitsets, "__cuda_array_interface__"):
@@ -866,7 +897,7 @@ cdef class SearchParams:
                         "hashmap_min_bitlen", "hashmap_max_fill_rate",
                         "num_random_samplings", "rand_xor_mask",
                         "filtering_rate", "filter_expansion",
-                        "query_bitsets"]]
+                        "query_bitsets", "two_hop_bridges"]]
         return "SearchParams(type=CAGRA, " + (", ".join(attr_str)) + ")"
 
     def get_handle(self):
@@ -940,6 +971,10 @@ cdef class SearchParams:
     @property
     def query_bitsets(self):
         return self.params.query_bitsets
+
+    @property
+    def two_hop_bridges(self):
+        return self.params.two_hop_bridges
 
 
 @auto_sync_resources
