@@ -183,11 +183,16 @@ pub enum FilterExpansion {
     /// graph degree, it follows every bridge (see `two_hop_bridges` of
     /// `cuvsCagraSearchParams`). `SearchParams` does not expose
     /// `two_hop_bridges` yet, so the search always uses its default, 0
-    /// (automatic). The initial random seed nodes are random nodes that pass
-    /// the filter, each the nearest of up to `num_random_samplings` such
-    /// nodes.
-    /// `itopk_size` is not increased according to `filtering_rate`, and the
-    /// filtering rate of the filter is not computed.
+    /// (automatic). A step that follows the nearest bridges can also put the
+    /// nearest one into the itopk list as a stepping stone, which can be
+    /// selected as a parent node and is never returned (see
+    /// `two_hop_stone_gate` of `cuvsCagraSearchParams`). `SearchParams` does
+    /// not expose `two_hop_stone_gate` yet either, so the search always uses
+    /// the default of `cuvsCagraSearchParamsCreate`, 0 (automatic), which adds
+    /// no stepping stones yet. The initial random seed nodes are random nodes
+    /// that pass the filter, each the nearest of up to `num_random_samplings`
+    /// such nodes. `itopk_size` is not increased according to
+    /// `filtering_rate`, and the filtering rate of the filter is not computed.
     PassingTwoHop,
 }
 

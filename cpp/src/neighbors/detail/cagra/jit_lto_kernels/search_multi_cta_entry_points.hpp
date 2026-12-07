@@ -17,17 +17,21 @@
 namespace cuvs::neighbors::cagra::detail::multi_cta_search {
 
 /// The kernel entry points of the multi-CTA search (search_multi_cta_kernel.cu.in), one for each
-/// traversal and thread block size; see multi_cta_entry_point(). The planner links the entry point
-/// that the launcher runs with -kernels-used=<entry point>, and nvJitLink keeps every kernel whose
-/// name contains the given name, so no name may contain another.
-inline constexpr std::array<std::string_view, 4> kMultiCtaEntryPoints{
+/// traversal (SCORE_ALL, PASSING_TWO_HOP, and PASSING_TWO_HOP with stepping stones) and thread
+/// block size; see multi_cta_entry_point(). The planner links the entry point that the launcher
+/// runs with -kernels-used=<entry point>, and nvJitLink keeps every kernel whose name contains the
+/// given name, so no name may contain another.
+inline constexpr std::array<std::string_view, 6> kMultiCtaEntryPoints{
   "search_multi_cta_score_all",
   "search_multi_cta_small_score_all",
   "search_multi_cta_two_hop",
-  "search_multi_cta_small_two_hop"};
+  "search_multi_cta_small_two_hop",
+  "search_multi_cta_stones",
+  "search_multi_cta_small_stones"};
 
 /// Whether no name of `names` contains another.
-constexpr bool no_name_contains_another(const std::array<std::string_view, 4>& names)
+template <std::size_t N>
+constexpr bool no_name_contains_another(const std::array<std::string_view, N>& names)
 {
   for (std::size_t i = 0; i < names.size(); i++) {
     for (std::size_t j = 0; j < names.size(); j++) {
@@ -41,10 +45,11 @@ static_assert(
   "-kernels-used=<entry point> would also keep the entry points whose names contain it");
 
 /// The multi-CTA entry point for thread blocks of at most kSmallBlockMaxThreads threads (`small`)
-/// or of up to 1024, and for the PASSING_TWO_HOP traversal (`two_hop`) or SCORE_ALL.
-constexpr std::string_view multi_cta_entry_point(bool small, bool two_hop)
+/// or of up to 1024, and for the PASSING_TWO_HOP traversal (`two_hop`), with stepping stones
+/// (`stones` as well, search_params::two_hop_stone_gate) or without, or SCORE_ALL.
+constexpr std::string_view multi_cta_entry_point(bool small, bool two_hop, bool stones = false)
 {
-  return kMultiCtaEntryPoints[(two_hop ? 2 : 0) + (small ? 1 : 0)];
+  return kMultiCtaEntryPoints[(two_hop ? (stones ? 4 : 2) : 0) + (small ? 1 : 0)];
 }
 
 /// Maximum thread block size of the small multi-CTA entry points: the block size their default

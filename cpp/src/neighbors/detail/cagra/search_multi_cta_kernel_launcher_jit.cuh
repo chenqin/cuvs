@@ -121,12 +121,32 @@ void set_two_hop_bridge_flags(cagra_sample_filter<SourceIndexT>& payload,
   }
 }
 
-// Whether select_and_run() launches a small entry point (search_multi_cta_small_score_all or
-// search_multi_cta_small_two_hop). It does for thread blocks of at most kSmallBlockMaxThreads
-// threads, if the multiprocessors of the current device hold kSmallBlockMinBlocksPerSm such thread
-// blocks. Their default register cap is chosen for that many resident thread blocks; on GPUs whose
-// multiprocessors hold fewer threads (compute capability 7.5) at most 4 fit whatever the
-// registers, so the cap would only cost spills.
+// Host: set the kCagraFilterStoneGate bits of `payload` (see cagra_filter_payload.cuh) for a
+// PASSING_TWO_HOP search that follows only the nearest bridges (set_two_hop_bridge_flags), whose
+// thread block ranks them (at least `graph_degree` threads), and that has stepping stones
+// (`ps.two_hop_stone_gate` above 0; 0, automatic, adds none for now, and a negative gate none
+// ever). Returns the bytes of shared memory that the thread block needs for them, or 0.
+template <typename SourceIndexT>
+uint32_t set_two_hop_stone_flags(cagra_sample_filter<SourceIndexT>& payload,
+                                 const search_params& ps,
+                                 uint32_t graph_degree,
+                                 uint32_t block_size)
+{
+  if ((payload.flags & kCagraFilterPassingTwoHop) == 0 ||
+      (payload.flags & kCagraFilterNearestBridges) == 0 || block_size < graph_degree) {
+    return 0;
+  }
+  const uint32_t bits = two_hop_stone_gate_bits(ps.two_hop_stone_gate, graph_degree);
+  payload.flags |= bits;
+  return bits != 0 ? static_cast<uint32_t>(kTwoHopStoneStateWords * sizeof(int)) : 0u;
+}
+
+// Whether select_and_run() launches a small entry point (search_multi_cta_small_score_all,
+// search_multi_cta_small_two_hop or search_multi_cta_small_stones). It does for thread blocks of
+// at most kSmallBlockMaxThreads threads, if the multiprocessors of the current device hold
+// kSmallBlockMinBlocksPerSm such thread blocks. Their default register cap is chosen for that many
+// resident thread blocks; on GPUs whose multiprocessors hold fewer threads (compute capability
+// 7.5) at most 4 fit whatever the registers, so the cap would only cost spills.
 inline bool use_small_block_entry_point(uint32_t block_size)
 {
   if (block_size > kSmallBlockMaxThreads) { return false; }
@@ -171,6 +191,10 @@ void select_and_run(const dataset_descriptor_host<DataT, IndexT, DistanceT>& dat
   set_multi_cta_filter_flags(filter_payload, sample_filter, ps);
   set_two_hop_bridge_flags(
     filter_payload, ps, static_cast<uint32_t>(graph.extent(1)), source_indices_ptr != nullptr);
+  // Stepping stones: their shared memory is added after the search plan chose the thread block
+  // size from smem_size, so that they do not change the thread block size.
+  smem_size +=
+    set_two_hop_stone_flags(filter_payload, ps, static_cast<uint32_t>(graph.extent(1)), block_size);
   const uint32_t query_id_offset = filter_payload.query_id_offset;
 
   // PASSING_TWO_HOP has its own kernel entry points (search_core's kPassingTwoHop) and runs only
@@ -178,6 +202,9 @@ void select_and_run(const dataset_descriptor_host<DataT, IndexT, DistanceT>& dat
   // nodes uses the SCORE_ALL traversal, which removes the filtered-out nodes from the results.
   const bool two_hop =
     (filter_payload.flags & kCagraFilterPassingTwoHop) != 0 && dev_seed_ptr == nullptr;
+  // Stepping stones (set_two_hop_stone_flags) have PASSING_TWO_HOP entry points of their own
+  // (search_core's kStones), so that a search without them runs a kernel without their code.
+  const bool stones = two_hop && (filter_payload.flags & kCagraFilterStoneGateMask) != 0;
 
   const bool small   = use_small_block_entry_point(block_size);
   auto make_launcher = [&](bool resident) {
@@ -190,7 +217,8 @@ void select_and_run(const dataset_descriptor_host<DataT, IndexT, DistanceT>& dat
       make_cagra_sample_filter_udf_fragment<SourceIndexT>(sample_filter),
       small,
       resident,
-      two_hop);
+      two_hop,
+      stones);
   };
   std::shared_ptr<rtcx::algorithm_launcher> launcher = make_launcher(/*resident=*/false);
 
@@ -201,7 +229,7 @@ void select_and_run(const dataset_descriptor_host<DataT, IndexT, DistanceT>& dat
   // runs the grid in fewer waves: a grid that the default variant already runs at once, the usual
   // case for small batches and on GPUs with many multiprocessors, keeps the default variant and its
   // fewer spills.
-  if (small && resident_variant_enabled(two_hop)) {
+  if (small && resident_variant_enabled(two_hop, stones)) {
     auto resident_launcher = select_resident_launcher(
       launcher,
       [&] { return make_launcher(/*resident=*/true); },

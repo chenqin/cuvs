@@ -709,19 +709,22 @@ cdef class SearchParams:
               multi_cta algorithm increases itopk_size according to
               filtering_rate to compensate for the filtered-out nodes in
               the itopk list.
-            - passing_two_hop computes the distance only for nodes that
-              pass the filter, and only these nodes enter the itopk list
-              and are selected as parent nodes. The child nodes of a parent
-              node are its neighbors that pass the filter and, for
-              neighbors that are filtered out (bridges), the neighbors of
-              the bridge that pass the filter, up to the child capacity of
-              the result buffer (about graph_degree nodes).
-              two_hop_bridges sets how many bridges of a parent node are
-              followed. The initial random seed nodes are random nodes that
-              pass the filter, each the nearest of up to
-              num_random_samplings such nodes.
-              itopk_size is not increased according to filtering_rate, and
-              the filtering rate of a bitset filter is not computed.
+            - passing_two_hop computes the distance only for nodes that pass
+              the filter, and only these nodes enter the itopk list and are
+              selected as parent nodes, apart from stepping stones. The child
+              nodes of a parent node are its neighbors that pass the filter
+              and, for neighbors that are filtered out (bridges), the neighbors
+              of the bridge that pass the filter, up to the child capacity of
+              the result buffer (about graph_degree nodes). two_hop_bridges
+              sets how many bridges of a parent node are followed. A step that
+              follows the nearest bridges can also put the nearest one into the
+              itopk list as a stepping stone, which can be selected as a parent
+              node and is never returned (see two_hop_stone_gate; none with
+              the default gate). The initial random seed nodes are random
+              nodes that pass the filter, each the nearest of up to
+              num_random_samplings such nodes. itopk_size is not increased
+              according to filtering_rate, and the filtering rate of a bitset
+              filter is not computed.
 
         passing_two_hop is intended for filters that pass a small fraction
         of the dataset, where score_all computes most distances for nodes
@@ -797,6 +800,40 @@ cdef class SearchParams:
         thread_block_size below the graph degree, the search follows every
         bridge and logs a warning, once per process.
 
+    two_hop_stone_gate: float, default = 0.0
+        With filter_expansion "passing_two_hop": stepping stones, which carry
+        the search across rows that are filtered out. When the search follows
+        only the bridges nearest to the query (see two_hop_bridges), a step can
+        also put the nearest bridge of its parent node into the itopk list as a
+        stepping stone, which is sorted with the other nodes, can be selected
+        as a parent node, is removed from the itopk list after its expansion,
+        and is never returned. A step adds at most one stone, and only while
+        the mean number of neighbors that pass the filter per parent node of
+        its thread block, this step's parent node included, is below this
+        value.
+
+        - 0 (default): automatic. The search currently adds no stepping
+          stones for it.
+        - Above 0, for example 4: the gate described above; stepping stones.
+        - Below 0: never; no stepping stones, whatever an automatic choice
+          would be.
+
+        A value that is not a number is rejected by the search. The value is
+        used in steps of 1/16.
+
+        Stepping stones help filters whose passing rows are scattered over the
+        graph, such as filters that pass a few percent of the rows spread
+        uniformly, where the gate is open in nearly every step and the search
+        reaches a given recall in fewer iterations. They cost time on filters
+        whose passing rows are clustered: such a search adds few stones, and a
+        value above 0 runs a kernel with the code of the stepping stones,
+        which is slower than the kernel without it. Measured at graph degree
+        32 and recall 0.95, a gate of 4 searched about 2.1, 1.4 and 1.2 times
+        as many queries per second as 0 under filters that pass 2%, 4% and 8%
+        of the rows at random, and about 3% to 5% fewer under clustered and
+        partly clustered filters that pass about 4% of the rows; hence no
+        stepping stones by default.
+
     """
 
     def __cinit__(self):
@@ -826,7 +863,8 @@ cdef class SearchParams:
                  filtering_rate=None,
                  filter_expansion="score_all",
                  query_bitsets=None,
-                 two_hop_bridges=0
+                 two_hop_bridges=0,
+                 two_hop_stone_gate=0.0
                  ):
         self.params.max_queries = max_queries
         self.params.itopk_size = itopk_size
@@ -875,6 +913,7 @@ cdef class SearchParams:
         else:
             raise ValueError("`filter_expansion` value not supported.")
         self.params.two_hop_bridges = two_hop_bridges
+        self.params.two_hop_stone_gate = two_hop_stone_gate
 
         if query_bitsets is not None:
             if hasattr(query_bitsets, "__cuda_array_interface__"):
@@ -897,7 +936,8 @@ cdef class SearchParams:
                         "hashmap_min_bitlen", "hashmap_max_fill_rate",
                         "num_random_samplings", "rand_xor_mask",
                         "filtering_rate", "filter_expansion",
-                        "query_bitsets", "two_hop_bridges"]]
+                        "query_bitsets", "two_hop_bridges",
+                        "two_hop_stone_gate"]]
         return "SearchParams(type=CAGRA, " + (", ".join(attr_str)) + ")"
 
     def get_handle(self):
@@ -975,6 +1015,10 @@ cdef class SearchParams:
     @property
     def two_hop_bridges(self):
         return self.params.two_hop_bridges
+
+    @property
+    def two_hop_stone_gate(self):
+        return self.params.two_hop_stone_gate
 
 
 @auto_sync_resources

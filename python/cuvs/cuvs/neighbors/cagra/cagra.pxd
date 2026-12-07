@@ -127,6 +127,7 @@ cdef extern from "cuvs/neighbors/cagra.h" nogil:
         uint32_t traversal_flags
         uintptr_t traversal_dim_scales
         uint32_t two_hop_bridges
+        float two_hop_stone_gate
 
     ctypedef cuvsCagraSearchParams* cuvsCagraSearchParams_t
 

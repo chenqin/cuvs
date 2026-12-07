@@ -255,7 +255,9 @@ class CagraFilterTwoHopTest : public ::testing::Test {
     return static_cast<double>(n) / static_cast<double>(n_queries * k);
   }
 
-  static cagra::search_params two_hop_params()
+  // The PASSING_TWO_HOP search of these tests, with the stepping-stone gate `stone_gate` (0, no
+  // stepping stones, unless a test sets it).
+  cagra::search_params two_hop_params() const
   {
     cagra::search_params params;
     params.algo                 = cagra::search_algo::MULTI_CTA;
@@ -263,6 +265,7 @@ class CagraFilterTwoHopTest : public ::testing::Test {
     params.max_iterations       = 20;
     params.num_random_samplings = 4;
     params.filter_expansion     = cagra::filter_expansion_mode::PASSING_TWO_HOP;
+    params.two_hop_stone_gate   = stone_gate;
     return params;
   }
 
@@ -347,6 +350,7 @@ class CagraFilterTwoHopTest : public ::testing::Test {
   raft::resources res;
   const int64_t n_dim;
   const float cluster_sigma;
+  float stone_gate = 0.0f;
   std::vector<float> host_rows;
   std::vector<float> host_queries;
   std::vector<std::vector<uint32_t>> host_bits;
@@ -371,7 +375,18 @@ class CagraFilterTwoHopSpreadTest : public CagraFilterTwoHopTest {
   CagraFilterTwoHopSpreadTest() : CagraFilterTwoHopTest(16, 1.0f) {}
 };
 
-TEST_F(CagraFilterTwoHopTest, FindsFilteredNeighbors)
+// The core PASSING_TWO_HOP cases, run with stepping stones off (gate 0, the default) and on (gate
+// 4). The fixture's clustered filters give a parent node many passing neighbors, so gate 4 adds few
+// stones there; the uniform filters of the bridge-count cases pass rows spread over the dataset,
+// where it adds stones in nearly every step that ranks the bridges. A search that follows every
+// bridge adds none.
+class CagraFilterTwoHopStoneGateTest : public CagraFilterTwoHopTest,
+                                       public ::testing::WithParamInterface<float> {
+ protected:
+  CagraFilterTwoHopStoneGateTest() { stone_gate = GetParam(); }
+};
+
+TEST_P(CagraFilterTwoHopStoneGateTest, FindsFilteredNeighbors)
 {
   const auto found = search(two_hop_params(), 0);
   EXPECT_GE(filtered_recall(found, [](int64_t) { return 0; }), min_recall_two_hop);
@@ -383,7 +398,7 @@ TEST_F(CagraFilterTwoHopTest, FindsFilteredNeighbors)
 // variant, which the launcher then selects (see search_multi_cta_resident_variant.hpp). The search
 // must still find the filtered neighbors; GPUs whose limits bind at the default cap run the default
 // variant.
-TEST_F(CagraFilterTwoHopTest, LargeGridFindsFilteredNeighbors)
+TEST_P(CagraFilterTwoHopStoneGateTest, LargeGridFindsFilteredNeighbors)
 {
   auto params = two_hop_params();
   params.itopk_size =
@@ -475,7 +490,7 @@ TEST_F(CagraFilterTwoHopTest, AutoRejectsQueryBitsets)
 // In the second hop, the number of graph entries a thread reads per round depends on the thread
 // block size, and the distances to the child nodes are computed by teams of team_size threads.
 // The test sweeps both parameters.
-TEST_F(CagraFilterTwoHopTest, ThreadBlockAndTeamSizesFindFilteredNeighbors)
+TEST_P(CagraFilterTwoHopStoneGateTest, ThreadBlockAndTeamSizesFindFilteredNeighbors)
 {
   for (size_t thread_block_size : {64, 128, 256, 512, 1024}) {
     for (size_t team_size : {0, 8, 16, 32}) {
@@ -510,7 +525,10 @@ TEST_F(CagraFilterTwoHopTest, QueryBitsetsFilterEachQuery)
   }
 }
 
-TEST_F(CagraFilterTwoHopTest, QueryBitsetsFollowBatchOffset) { one_bitset_per_query_in_batches(); }
+TEST_P(CagraFilterTwoHopStoneGateTest, QueryBitsetsFollowBatchOffset)
+{
+  one_bitset_per_query_in_batches();
+}
 
 TEST_F(CagraFilterTwoHopOddWidthTest, QueryBitsetsFollowBatchOffset)
 {
@@ -593,7 +611,7 @@ class CagraFilterTwoHopAllSlotsTest : public CagraFilterTwoHopTest {
     return add_filter(std::move(words));
   }
 
-  static cagra::search_params all_slots_params(int64_t width)
+  cagra::search_params all_slots_params(int64_t width) const
   {
     auto params           = two_hop_params();
     params.itopk_size     = width;
@@ -1189,7 +1207,7 @@ TEST_F(CagraFilterTwoHopTest, FewerPassingRowsThanKReturnsAllOfThem)
   }
 }
 
-TEST_F(CagraFilterTwoHopTest, NoPassingRowReturnsNoNeighbors)
+TEST_P(CagraFilterTwoHopStoneGateTest, NoPassingRowReturnsNoNeighbors)
 {
   const int f      = add_filter(std::vector<uint32_t>((n_rows + 31) / 32, 0u));
   const auto found = search(two_hop_params(), f);
@@ -1237,7 +1255,7 @@ TEST_F(CagraFilterTwoHopTest, BloomFilterFindsFilteredNeighbors)
   EXPECT_GE(filtered_recall(found, [f](int64_t) { return f; }), min_recall_two_hop);
 }
 
-TEST_F(CagraFilterTwoHopTest, RoaringBitmapFilterFollowsBatchOffset)
+TEST_P(CagraFilterTwoHopStoneGateTest, RoaringBitmapFilterFollowsBatchOffset)
 {
   one_allowlist_per_query_in_batches();
 }
@@ -1546,9 +1564,259 @@ TEST(CagraFilterTwoHopBridges, NearestBridgesAreFollowedFirst)
   }
 }
 
+// The units of search_params::two_hop_stone_gate in the filter flags: steps of 1/16, at least one
+// step for a gate above 0, none for 0 (automatic, which adds no stepping stones yet), for a
+// negative gate (never) and for one that is not a number (which the search rejects), and at most
+// the graph degree plus one (such a gate is always open).
+TEST(CagraFilterTwoHopStones, GateUnits)
+{
+  namespace two_hop = cuvs::neighbors::cagra::detail;
+  auto units        = [](float gate, uint32_t degree) {
+    return two_hop::two_hop_stone_gate_bits(gate, degree) >> two_hop::kCagraFilterStoneGateShift;
+  };
+  EXPECT_EQ(cagra::search_params{}.two_hop_stone_gate, 0.0f);  // automatic
+  EXPECT_EQ(units(0.0f, 32), 0u);
+  EXPECT_EQ(units(-1.0f, 32), 0u);
+  EXPECT_EQ(units(-std::numeric_limits<float>::infinity(), 32), 0u);
+  EXPECT_EQ(units(std::numeric_limits<float>::quiet_NaN(), 32), 0u);
+  EXPECT_EQ(units(0.001f, 32), 1u);
+  EXPECT_EQ(units(2.5f, 32), 40u);
+  EXPECT_EQ(units(4.0f, 32), 64u);
+  EXPECT_EQ(units(1000.0f, 32), 33u * 16u);
+  EXPECT_EQ(units(std::numeric_limits<float>::infinity(), 64), 65u * 16u);
+}
+
+// Stepping stones carry the search across rows that are filtered out. No passing row of this graph
+// has a passing neighbor: every passing row links to the same bridges, which link only to rows
+// that are filtered out too (second bridges), whose rows lead to the target. Without stones the
+// search never leaves its seed nodes. With them, the nearest bridge enters the itopk list, is
+// expanded in the next step, and the second hop of that expansion reaches the target. No
+// filtered-out row is returned, with the k nearest rows and with every result slot, also after two
+// iterations, when the stone is the nearest node in the result buffer but was not expanded.
+TEST(CagraFilterTwoHopStones, StonesCrossRowsThatAreFilteredOut)
+{
+  raft::resources res;
+  auto stream                    = raft::resource::get_cuda_stream(res);
+  constexpr int64_t dim          = 16;
+  constexpr int64_t degree       = 32;
+  constexpr int64_t passing      = 100001;
+  constexpr int64_t target       = 3205;
+  constexpr int64_t first_bridge = passing;
+  constexpr int64_t first_second = first_bridge + degree;
+  constexpr int64_t rows         = first_second + degree;
+  constexpr int64_t n_q          = 16;
+  constexpr int64_t top          = 10;
+  constexpr int64_t slots        = 32;  // every result slot of itopk_size 32
+
+  std::vector<float> host_rows(rows * dim, 0.0f);
+  std::vector<uint32_t> graph(rows * degree);
+  std::vector<uint32_t> words((rows + 31) / 32, 0u);
+  auto link_to = [&](int64_t row, int64_t first) {
+    for (int64_t j = 0; j < degree; j++) {
+      graph[row * degree + j] = static_cast<uint32_t>(first + j);
+    }
+  };
+  for (int64_t row = 0; row < passing; row++) {
+    words[row / 32] |= 1u << (row % 32);
+    host_rows[row * dim] = row == target ? 0.25f : 100.0f + 0.001f * static_cast<float>(row);
+    link_to(row, first_bridge);
+  }
+  for (int64_t j = 0; j < degree; j++) {
+    host_rows[(first_bridge + j) * dim] = static_cast<float>(j + 1);
+    host_rows[(first_second + j) * dim] = -1000.0f - static_cast<float>(j);
+    link_to(first_bridge + j, first_second);
+    link_to(first_second + j, first_second);
+    graph[(first_second + j) * degree] = static_cast<uint32_t>(target);
+  }
+  std::vector<float> host_queries(n_q * dim, 0.0f);
+  for (int64_t q = 0; q < n_q; q++) {
+    host_queries[q * dim + 1] = 0.01f * static_cast<float>(q);
+  }
+
+  auto dataset = raft::make_device_matrix<float, int64_t>(res, rows, dim);
+  auto queries = raft::make_device_matrix<float, int64_t>(res, n_q, dim);
+  auto bitset  = raft::make_device_vector<uint32_t, int64_t>(res, words.size());
+  raft::copy(dataset.data_handle(), host_rows.data(), host_rows.size(), stream);
+  raft::copy(queries.data_handle(), host_queries.data(), host_queries.size(), stream);
+  raft::copy(bitset.data_handle(), words.data(), words.size(), stream);
+  cuvs::neighbors::test::padded_device_matrix_for_cagra<float> padded(
+    res, raft::make_const_mdspan(dataset.view()));
+  cagra::index<float, uint32_t> graph_index(
+    res,
+    cuvs::distance::DistanceType::L2Expanded,
+    padded.view,
+    raft::make_host_matrix_view<const uint32_t, int64_t>(graph.data(), rows, degree));
+  cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t> filter(
+    cuvs::core::bitset_view<uint32_t, int64_t>(bitset.data_handle(), rows));
+
+  // The rows returned for each query: the k nearest, or every result slot that holds a row.
+  auto search = [&](float gate, uint32_t max_iterations, bool select_topk) {
+    cagra::search_params params;
+    params.algo                 = cagra::search_algo::MULTI_CTA;
+    params.itopk_size           = slots;
+    params.max_iterations       = max_iterations;
+    params.num_random_samplings = 1;
+    params.filter_expansion     = cagra::filter_expansion_mode::PASSING_TWO_HOP;
+    params.two_hop_stone_gate   = gate;
+    params.select_topk          = select_topk;
+    const int64_t width         = select_topk ? top : slots;
+    auto neighbors              = raft::make_device_matrix<uint32_t, int64_t>(res, n_q, width);
+    auto distances              = raft::make_device_matrix<float, int64_t>(res, n_q, width);
+    cagra::search(res,
+                  params,
+                  graph_index,
+                  raft::make_const_mdspan(queries.view()),
+                  neighbors.view(),
+                  distances.view(),
+                  filter);
+    std::vector<uint32_t> found(n_q * width);
+    raft::copy(found.data(), neighbors.data_handle(), found.size(), stream);
+    raft::resource::sync_stream(res);
+    std::vector<std::vector<uint32_t>> out(n_q);
+    for (int64_t q = 0; q < n_q; q++) {
+      for (int64_t i = 0; i < width; i++) {
+        if (found[q * width + i] != invalid_row) { out[q].push_back(found[q * width + i]); }
+      }
+    }
+    return out;
+  };
+
+  // A search of one iteration returns its random seed nodes: no query starts from the target.
+  for (const auto& found : search(4.0f, 1, true)) {
+    ASSERT_EQ(std::count(found.begin(), found.end(), static_cast<uint32_t>(target)), 0);
+  }
+  for (bool select_topk : {true, false}) {
+    for (float gate : {0.0f, 4.0f}) {
+      for (uint32_t max_iterations : {2u, 3u}) {
+        const auto found = search(gate, max_iterations, select_topk);
+        for (int64_t q = 0; q < n_q; q++) {
+          for (uint32_t row : found[q]) {
+            EXPECT_LT(row, static_cast<uint32_t>(passing))
+              << "query " << q << " returned a filtered-out row, gate " << gate << ", iterations "
+              << max_iterations << ", select_topk " << select_topk;
+          }
+          const bool target_found =
+            std::count(found[q].begin(), found[q].end(), static_cast<uint32_t>(target)) > 0;
+          EXPECT_EQ(target_found, gate > 0.0f && max_iterations == 3)
+            << "query " << q << ", gate " << gate << ", iterations " << max_iterations
+            << ", select_topk " << select_topk;
+        }
+      }
+    }
+  }
+}
+
+// A stepping-stone gate that is not a number is rejected by every search: a PASSING_TWO_HOP search
+// that follows the nearest bridges, one that follows every bridge (which adds no stones), and a
+// SCORE_ALL search (which ignores the gate).
+TEST_F(CagraFilterTwoHopTest, NaNStoneGateIsRejected)
+{
+  auto params               = two_hop_params();
+  params.two_hop_stone_gate = std::numeric_limits<float>::quiet_NaN();
+  EXPECT_THROW(search(params, 0), raft::exception);
+  params.two_hop_bridges = kTwoHopEveryBridge;
+  EXPECT_THROW(search(params, 0), raft::exception);
+  params.filter_expansion = cagra::filter_expansion_mode::SCORE_ALL;
+  EXPECT_THROW(search(params, 0), raft::exception);
+}
+
+// A negative stepping-stone gate means no stepping stones: on a filter that passes 2% of the rows
+// uniformly, with the setting of StonesWithUniformFilterInEachEntryPoint, where a gate of 4 changes
+// the rows of a search that follows the nearest bridges, a negative gate returns the rows of gate 0
+// (automatic, which adds no stones yet), and so it does in a search that follows every bridge. A
+// SCORE_ALL search accepts a negative gate (its rows are not compared: with several thread blocks
+// per query they can differ from one call to the next).
+TEST_F(CagraFilterTwoHopTest, NegativeStoneGateAddsNoStones)
+{
+  const int f              = add_filter(uniform_filter_words(20, 7));
+  auto params              = two_hop_params();
+  params.itopk_size        = 32;
+  params.max_iterations    = 8;
+  params.thread_block_size = 64;
+  for (uint32_t bridges : {8u, kTwoHopEveryBridge}) {
+    params.two_hop_bridges    = bridges;
+    params.two_hop_stone_gate = 0.0f;
+    const auto without        = search(params, f);
+    for (float gate : {-1.0f, -std::numeric_limits<float>::infinity()}) {
+      params.two_hop_stone_gate = gate;
+      EXPECT_EQ(search(params, f), without) << "gate " << gate << ", bridges " << bridges;
+    }
+    if (bridges == 8u) {
+      params.two_hop_stone_gate = 4.0f;
+      EXPECT_NE(search(params, f), without);
+    }
+  }
+  params.filter_expansion   = cagra::filter_expansion_mode::SCORE_ALL;
+  params.two_hop_stone_gate = -1.0f;
+  EXPECT_NO_THROW(search(params, f));
+}
+
+// Stepping stones on a filter whose passing rows are scattered: one row in fifty passes, so a
+// parent node has about 0.6 passing neighbors and a gate of 4 is open in nearly every step. One
+// thread block per query (itopk_size 32) and few iterations, searched with a small entry point (64
+// threads), with those for up to 1024 threads (512 and 1024), and with the grid of
+// EachTraversalRunsItsOwnKernel, for which the launcher can select the resident variant of the
+// small entry point. With a gate of 4 each search returns other rows than without stones, so
+// stones were inserted, and every returned row passes the filter. (Recall is not compared: the
+// fixture's graph is made of disconnected clusters, where stones at this small number of
+// iterations take result slots that passing rows would fill.)
+TEST_F(CagraFilterTwoHopTest, StonesWithUniformFilterInEachEntryPoint)
+{
+  std::vector<uint32_t> words((n_rows + 31) / 32, 0u);
+  for (int64_t i = 0; i < n_rows; i += 50) {
+    words[i / 32] |= 1u << (i % 32);
+  }
+  const int f = add_filter(std::move(words));
+  auto stream = raft::resource::get_cuda_stream(res);
+  // The rows found for `rows` queries (the fixture's queries, repeated); every row returned must
+  // pass the filter.
+  auto search_rows = [&](float gate, uint32_t block, int64_t rows) {
+    auto params               = two_hop_params();
+    params.itopk_size         = 32;
+    params.max_iterations     = 8;
+    params.thread_block_size  = block;
+    params.max_queries        = rows;
+    params.two_hop_stone_gate = gate;
+    auto many_queries         = raft::make_device_matrix<float, int64_t>(res, rows, n_dim);
+    for (int64_t r = 0; r < rows; r += n_queries) {
+      raft::copy(many_queries.data_handle() + r * n_dim,
+                 queries->data_handle(),
+                 std::min(n_queries, rows - r) * n_dim,
+                 stream);
+    }
+    auto neighbors = raft::make_device_matrix<uint32_t, int64_t>(res, rows, k);
+    auto distances = raft::make_device_matrix<float, int64_t>(res, rows, k);
+    cagra::search(res,
+                  params,
+                  *index,
+                  raft::make_const_mdspan(many_queries.view()),
+                  neighbors.view(),
+                  distances.view(),
+                  filter(f));
+    std::vector<uint32_t> found(rows * k);
+    raft::copy(found.data(), neighbors.data_handle(), found.size(), stream);
+    raft::resource::sync_stream(res);
+    for (auto row : found) {
+      if (row != invalid_row) { EXPECT_TRUE(passes(f, row)) << "returned row " << row; }
+    }
+    return found;
+  };
+  const int64_t grid_rows =
+    28 * static_cast<int64_t>(raft::resource::get_device_properties(res).multiProcessorCount);
+  const std::pair<uint32_t, int64_t> searches[] = {
+    {64, n_queries}, {512, n_queries}, {1024, n_queries}, {64, grid_rows}};
+  for (auto [block, rows] : searches) {
+    SCOPED_TRACE("thread_block_size " + std::to_string(block) + ", " + std::to_string(rows) +
+                 " queries");
+    const auto without_stones = search_rows(0.0f, block, rows);
+    const auto with_stones    = search_rows(4.0f, block, rows);
+    EXPECT_NE(with_stones, without_stones);
+  }
+}
+
 // two_hop_bridges = b below graph_degree (32) follows the b bridges nearest to the query, and b of
 // graph_degree or more every bridge, on a clustered filter and on a uniform one.
-TEST_F(CagraFilterTwoHopTest, BridgeCountsFindFilteredNeighbors)
+TEST_P(CagraFilterTwoHopStoneGateTest, BridgeCountsFindFilteredNeighbors)
 {
   const int uniform = add_filter(uniform_filter_words(20, 11));
   for (int f : {0, uniform}) {
@@ -1584,7 +1852,7 @@ TEST_F(CagraFilterTwoHopTest, BridgeCountOfDegreeOrMoreFollowsEveryBridge)
 // The automatic number of bridges (the default) at several pass rates: clustered filters that pass
 // one cluster in 50, one in 10 and three in 10, and uniform filters that pass 5% and 30% of the
 // rows.
-TEST_F(CagraFilterTwoHopTest, AutomaticBridgeCountFindsFilteredNeighbors)
+TEST_P(CagraFilterTwoHopStoneGateTest, AutomaticBridgeCountFindsFilteredNeighbors)
 {
   const std::vector<int> filters = {add_filter(cluster_filter_words(50, {1})),
                                     0,
@@ -1597,6 +1865,13 @@ TEST_F(CagraFilterTwoHopTest, AutomaticBridgeCountFindsFilteredNeighbors)
       << "filter " << f;
   }
 }
+
+INSTANTIATE_TEST_SUITE_P(StoneGate,
+                         CagraFilterTwoHopStoneGateTest,
+                         ::testing::Values(0.0f, 4.0f),
+                         [](::testing::TestParamInfo<float> const& info) {
+                           return info.param == 0.0f ? std::string("Off") : std::string("Four");
+                         });
 
 // The automatic number of bridges with one bitset per query: the filters of the queries pass
 // different shares of the rows, so the queries follow different numbers of bridges, and the query
@@ -1854,13 +2129,15 @@ TEST_F(CagraFilterTwoHopTest, BridgeCountAtDegreeAboveAutomaticBlockSize)
   raft::copy(wide_queries.data_handle(), batch_queries.data(), batch_queries.size(), stream);
   const int f = add_filter(uniform_filter_words(3, 101));
 
-  auto search_batch = [&](uint32_t bridges, uint32_t block) {
-    auto params              = two_hop_params();
-    params.itopk_size        = 32;
-    params.two_hop_bridges   = bridges;
-    params.thread_block_size = block;
-    auto neighbors           = raft::make_device_matrix<uint32_t, int64_t>(res, batch, k);
-    auto distances           = raft::make_device_matrix<float, int64_t>(res, batch, k);
+  // Every row returned must pass the filter.
+  auto search_batch = [&](uint32_t bridges, uint32_t block, float gate = 0.0f) {
+    auto params               = two_hop_params();
+    params.itopk_size         = 32;
+    params.two_hop_bridges    = bridges;
+    params.thread_block_size  = block;
+    params.two_hop_stone_gate = gate;
+    auto neighbors            = raft::make_device_matrix<uint32_t, int64_t>(res, batch, k);
+    auto distances            = raft::make_device_matrix<float, int64_t>(res, batch, k);
     cagra::search(res,
                   params,
                   wide_index,
@@ -1871,6 +2148,9 @@ TEST_F(CagraFilterTwoHopTest, BridgeCountAtDegreeAboveAutomaticBlockSize)
     std::vector<uint32_t> out(batch * k);
     raft::copy(out.data(), neighbors.data_handle(), out.size(), stream);
     raft::resource::sync_stream(res);
+    for (auto row : out) {
+      if (row != invalid_row) { EXPECT_TRUE(passes(f, row)) << "returned row " << row; }
+    }
     return out;
   };
   const auto one_bridge   = search_batch(1, 0);
@@ -1878,6 +2158,11 @@ TEST_F(CagraFilterTwoHopTest, BridgeCountAtDegreeAboveAutomaticBlockSize)
   EXPECT_EQ(one_bridge, search_batch(1, 256));
   EXPECT_NE(one_bridge, every_bridge);
   EXPECT_EQ(search_batch(1, 64), every_bridge);
+  // Stepping stones (a gate of 4; this filter passes 0.3% of the rows) change the rows at the
+  // automatic thread block, which ranks the bridges; with 64 threads the search follows every
+  // bridge and adds none.
+  EXPECT_NE(search_batch(1, 0, 4.0f), one_bridge);
+  EXPECT_EQ(search_batch(1, 64, 4.0f), every_bridge);
 
   // Node i is row i, so the filter and the rows stay the same.
   std::vector<uint32_t> source(n_rows);
@@ -1887,6 +2172,9 @@ TEST_F(CagraFilterTwoHopTest, BridgeCountAtDegreeAboveAutomaticBlockSize)
   const auto every_bridge_with_source = search_batch(kTwoHopEveryBridge, 0);
   EXPECT_EQ(search_batch(0, 0), every_bridge_with_source);
   EXPECT_EQ(search_batch(0, 64), every_bridge_with_source);
+  // With source indices, one bridge and the automatic thread block: stepping stones change the
+  // rows, and every row returned passes the filter (search_batch checks it).
+  EXPECT_NE(search_batch(1, 0, 4.0f), search_batch(1, 0));
 }
 
 // Each traversal runs its own kernel. With a filter that passes one row in fifty, one thread block
@@ -2028,28 +2316,33 @@ TEST(CagraMultiCtaResidentVariant, PrefersFewerWaves)
 
 // The kernel entry point that each multi-CTA launcher runs
 // (search_multi_cta_kernel_launcher_jit.cuh) by thread block size (small: at most
-// kSmallBlockMaxThreads threads), variant and traversal, and the register cap of its link.
+// kSmallBlockMaxThreads threads), variant and traversal (PASSING_TWO_HOP with or without stepping
+// stones, or SCORE_ALL), and the register cap of its link.
 struct multi_cta_launcher_case {
   bool small;
   bool resident;
   bool two_hop;
+  bool stones;
   const char* entry_point;
   const char* max_registers;
 };
 
 constexpr multi_cta_launcher_case multi_cta_launcher_cases[] = {
-  {false, false, false, "search_multi_cta_score_all", "64"},
-  {false, false, true, "search_multi_cta_two_hop", "64"},
-  {true, false, false, "search_multi_cta_small_score_all", "40"},
-  {true, false, true, "search_multi_cta_small_two_hop", "40"},
-  {true, true, false, "search_multi_cta_small_score_all", "32"},
-  {true, true, true, "search_multi_cta_small_two_hop", "32"},
+  {false, false, false, false, "search_multi_cta_score_all", "64"},
+  {false, false, true, false, "search_multi_cta_two_hop", "64"},
+  {false, false, true, true, "search_multi_cta_stones", "64"},
+  {true, false, false, false, "search_multi_cta_small_score_all", "40"},
+  {true, false, true, false, "search_multi_cta_small_two_hop", "40"},
+  {true, false, true, true, "search_multi_cta_small_stones", "40"},
+  {true, true, false, false, "search_multi_cta_small_score_all", "32"},
+  {true, true, true, false, "search_multi_cta_small_two_hop", "32"},
+  {true, true, true, true, "search_multi_cta_small_stones", "32"},
 };
 
 std::string describe(multi_cta_launcher_case const& c)
 {
   return std::string(c.small ? "small" : "up to 1024 threads") + (c.resident ? ", resident" : "") +
-         (c.two_hop ? ", PASSING_TWO_HOP" : ", SCORE_ALL");
+         (c.two_hop ? ", PASSING_TWO_HOP" : ", SCORE_ALL") + (c.stones ? " with stones" : "");
 }
 
 // The multi-CTA planner of a launcher, with its link options (protected in the planner).
@@ -2070,7 +2363,8 @@ struct multi_cta_planner_of : detail::multi_cta_search::CagraMultiCtaSearchPlann
                                  /*pq_len=*/0,
                                  c.small,
                                  c.resident,
-                                 c.two_hop)
+                                 c.two_hop,
+                                 c.stones)
   {
   }
 
@@ -2130,7 +2424,9 @@ TEST(CagraMultiCtaEntryPoints, EachLinkKeepsOnlyTheKernelItRuns)
   const std::vector<std::string> names{"search_multi_cta_score_all",
                                        "search_multi_cta_small_score_all",
                                        "search_multi_cta_two_hop",
-                                       "search_multi_cta_small_two_hop"};
+                                       "search_multi_cta_small_two_hop",
+                                       "search_multi_cta_stones",
+                                       "search_multi_cta_small_stones"};
   std::string code;
   for (auto const& name : names) {
     code += "extern \"C\" __global__ void " + name + "(int* out) { out[threadIdx.x] = 1; }\n";

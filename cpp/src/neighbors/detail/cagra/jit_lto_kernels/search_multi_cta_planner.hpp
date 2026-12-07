@@ -32,14 +32,18 @@ struct CagraMultiCtaSearchPlanner
   static inline rtcx::launcher_jit_cache launcher_jit_cache_two_hop{};
   static inline rtcx::launcher_jit_cache launcher_jit_cache_small_two_hop{};
   static inline rtcx::launcher_jit_cache launcher_jit_cache_small_resident_two_hop{};
+  static inline rtcx::launcher_jit_cache launcher_jit_cache_stones{};
+  static inline rtcx::launcher_jit_cache launcher_jit_cache_small_stones{};
+  static inline rtcx::launcher_jit_cache launcher_jit_cache_small_resident_stones{};
 
   /// `small` selects a small entry point, which is used only for thread blocks of at most
   /// `kSmallBlockMaxThreads` threads; with `resident` as well, its resident variant, linked with
   /// the lower register cap kSmallResidentMaxRegisters (see search_multi_cta_resident_variant.hpp).
-  /// `two_hop` selects the PASSING_TWO_HOP entry point of that size, otherwise the SCORE_ALL one
-  /// (multi_cta_entry_point(), search_multi_cta_entry_points.hpp). Each entry point and variant has
-  /// its own launcher cache: they are linked from the same fragments, and a cache reuses the linked
-  /// kernel for a fragment key.
+  /// `two_hop` selects a PASSING_TWO_HOP entry point of that size, with `stones` as well the one
+  /// with stepping stones, otherwise the SCORE_ALL one (multi_cta_entry_point(),
+  /// search_multi_cta_entry_points.hpp). Each entry point and variant has its own launcher cache:
+  /// they are linked from the same fragments, and a cache reuses the linked kernel for a fragment
+  /// key.
   CagraMultiCtaSearchPlanner(cuvs::distance::DistanceType /*metric*/,
                              uint32_t /*team_size*/,
                              uint32_t /*dataset_block_dim*/,
@@ -48,17 +52,18 @@ struct CagraMultiCtaSearchPlanner
                              uint32_t /*pq_len*/,
                              bool small    = false,
                              bool resident = false,
-                             bool two_hop  = false)
+                             bool two_hop  = false,
+                             bool stones   = false)
     : CagraPlannerBase<DataTag, IndexTag, DistanceTag, QueryTag, CodebookTag, SampleFilterJitTag>(
-        std::string(multi_cta_entry_point(small, two_hop)),
-        launcher_cache(small, resident, two_hop))
+        std::string(multi_cta_entry_point(small, two_hop, stones)),
+        launcher_cache(small, resident, two_hop, stones))
   {
     auto& options = this->linktime_extra_options;
     // The base class added the options for every CAGRA entry point and this entry point's own
-    // (CUVS_CAGRA_JIT_LINK_OPTIONS_<entry point>). Those for all four multi-CTA entry points
-    // (CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta) and for the two small ones
+    // (CUVS_CAGRA_JIT_LINK_OPTIONS_<entry point>). Those for all six multi-CTA entry points
+    // (CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta) and for the three small ones
     // (CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta_small) apply as well, in this order: general,
-    // all four, own; for a small entry point all four, general, small ones, own.
+    // all six, own; for a small entry point all six, general, small ones, own.
     const auto own = this->link_options_from_env("CUVS_CAGRA_JIT_LINK_OPTIONS_" + this->entrypoint);
     const auto shared =
       this->link_options_from_env(small ? "CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta_small"
@@ -69,7 +74,7 @@ struct CagraMultiCtaSearchPlanner
       const auto all = this->link_options_from_env("CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta");
       options.insert(options.begin(), all.begin(), all.end());
     }
-    // The fragment holds the four entry points (search_multi_cta_kernel.cu.in) and the launcher
+    // The fragment holds the six entry points (search_multi_cta_kernel.cu.in) and the launcher
     // runs one, so the link compiles that one only: no other entry point name contains its name
     // (kMultiCtaEntryPoints), and -kernels-used keeps the kernels whose names contain it.
     options.push_back("-kernels-used=" + this->entrypoint);
@@ -92,8 +97,15 @@ struct CagraMultiCtaSearchPlanner
   }
 
   /// The launcher cache of an entry point and variant.
-  static rtcx::launcher_jit_cache& launcher_cache(bool small, bool resident, bool two_hop)
+  static rtcx::launcher_jit_cache& launcher_cache(bool small,
+                                                  bool resident,
+                                                  bool two_hop,
+                                                  bool stones)
   {
+    if (two_hop && stones) {
+      if (!small) { return launcher_jit_cache_stones; }
+      return resident ? launcher_jit_cache_small_resident_stones : launcher_jit_cache_small_stones;
+    }
     if (!small) { return two_hop ? launcher_jit_cache_two_hop : launcher_jit_cache; }
     if (resident) {
       return two_hop ? launcher_jit_cache_small_resident_two_hop

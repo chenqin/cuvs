@@ -1510,6 +1510,7 @@ void convert_c_search_params(cuvsCagraSearchParams params,
   out->traversal_flags      = params.traversal_flags;
   out->traversal_dim_scales = reinterpret_cast<const float*>(params.traversal_dim_scales);
   out->two_hop_bridges      = params.two_hop_bridges;
+  out->two_hop_stone_gate   = params.two_hop_stone_gate;
 }
 
 void* cagra_c_api_index_ptr(cuvsCagraIndex const* idx)
@@ -2443,6 +2444,7 @@ extern "C" cuvsError_t cuvsCagraSearchParamsCreate(cuvsCagraSearchParams_t* para
       .traversal_flags         = 0,
       .traversal_dim_scales    = 0,
       .two_hop_bridges         = 0,
+      .two_hop_stone_gate      = 0.0f,
     };
   });
 }
