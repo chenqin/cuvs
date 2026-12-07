@@ -376,11 +376,16 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_passing_child_nodes_jit(
 //                          single-partition passes real values; mp passes nullptr / 0
 //   - the filter payload carries this partition's own bitset (multi_partition_desc_t::bitset_ptr),
 //     tested at partition-local indices
+//
+// kPassingTwoHop selects the traversal at compile time: PASSING_TWO_HOP (true) or SCORE_ALL (false,
+// the default). Each has its own kernel entry points (search_multi_cta_kernel.cu.in), so neither
+// kernel holds the code of the other traversal; select_and_run() chooses the entry point.
 template <typename DataT,
           typename IndexT,
           typename DistanceT,
           typename SourceIndexT,
-          typename BitsetT = cagra_bitset<SourceIndexT>>
+          bool kPassingTwoHop = false,
+          typename BitsetT    = cagra_bitset<SourceIndexT>>
 RAFT_DEVICE_INLINE_FUNCTION void search_core(
   IndexT* const result_indices_ptr,       // [num_queries, num_cta_per_query, itopk_size]
   DistanceT* const result_distances_ptr,  // [num_queries, num_cta_per_query, itopk_size]
@@ -424,12 +429,12 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   // Generalized row index: single-partition launches gridDim.z == 1 so row == query_id.
   const auto row = partition_id * num_queries + query_id;
 
-  // PASSING_TWO_HOP is used only without seed nodes (seed_ptr == nullptr). Seed nodes supplied by
-  // the caller are not filtered, so a search with seed nodes uses the SCORE_ALL traversal, which
-  // removes the filtered-out nodes from the result buffer. The host does not pass seed nodes to
-  // this kernel at present.
-  const bool passing_two_hop =
-    (filter_payload.flags & kCagraFilterPassingTwoHop) != 0 && seed_ptr == nullptr;
+  // PASSING_TWO_HOP is used only without seed nodes (seed_ptr == nullptr): select_and_run()
+  // launches the PASSING_TWO_HOP entry points for kCagraFilterPassingTwoHop without seed nodes.
+  // Seed nodes supplied by the caller are not filtered, so a search with seed nodes uses the
+  // SCORE_ALL traversal, which removes the filtered-out nodes from the result buffer. The host does
+  // not pass seed nodes to this kernel at present.
+  constexpr bool passing_two_hop = kPassingTwoHop;
 
   // Filter setup (see the kCagraFilter* flags in cagra_filter_payload.cuh):
   //   - kCagraFilterQueryBitsets: filter_words is the bitset of this query. A null pointer means
@@ -555,7 +560,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   uint32_t block_id                   = cta_id + (num_cta_per_query * row);
   uint32_t num_blocks                 = num_cta_per_query * num_queries * gridDim.z;
 
-  if (passing_two_hop) {
+  if constexpr (passing_two_hop) {
     compute_distance_to_random_passing_nodes_jit<IndexT, DistanceT, DataT>(
       result_indices_buffer,
       result_distances_buffer,
@@ -675,7 +680,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     __syncthreads();
 
     // Compute the norms between child nodes and query node using JIT version
-    if (passing_two_hop) {
+    if constexpr (passing_two_hop) {
       const INDEX_T parent_slot = parent_indices_buffer[0];
       const INDEX_T parent_id   = (parent_slot != invalid_index)
                                     ? (result_indices_buffer[parent_slot] & ~index_msb_1_mask)
@@ -733,7 +738,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
 
     // Filtering - remove the parent from the result buffer if it is filtered out. Not needed for
     // PASSING_TWO_HOP, whose result buffer only holds nodes that pass the filter.
-    if (!passing_two_hop) {
+    if constexpr (!passing_two_hop) {
       for (unsigned p = threadIdx.x; p < 1; p += blockDim.x) {
         if (parent_indices_buffer[p] != invalid_index) {
           const auto parent_id =
@@ -753,7 +758,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
 
   // Filtering - remove the filtered-out nodes from the result buffer. Not needed for
   // PASSING_TWO_HOP (see above).
-  if (!passing_two_hop) {
+  if constexpr (!passing_two_hop) {
     for (uint32_t i = threadIdx.x; i < result_buffer_size_32; i += blockDim.x) {
       INDEX_T index = result_indices_buffer[i];
       if (index == invalid_index) { continue; }
@@ -843,7 +848,12 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
 
 // Single-partition MULTI_CTA kernel. Thin wrapper over search_core: passes the single dataset
 // descriptor/graph directly, real seeds and stats, and the standard cagra_bitset filter.
-template <typename DataT, typename IndexT, typename DistanceT, typename SourceIndexT>
+// kPassingTwoHop: the traversal (see search_core).
+template <typename DataT,
+          typename IndexT,
+          typename DistanceT,
+          typename SourceIndexT,
+          bool kPassingTwoHop = false>
 __device__ void search_kernel_jit(
   IndexT* const result_indices_ptr,       // [num_queries, num_cta_per_query, itopk_size]
   DistanceT* const result_distances_ptr,  // [num_queries, num_cta_per_query, itopk_size]
@@ -868,29 +878,30 @@ __device__ void search_kernel_jit(
   const uint32_t query_id_offset,  // Offset to add to query_id when calling filter
   cagra_sample_filter<SourceIndexT> filter_payload)
 {
-  search_core<DataT, IndexT, DistanceT, SourceIndexT>(result_indices_ptr,
-                                                      result_distances_ptr,
-                                                      dataset_desc,
-                                                      queries_ptr,
-                                                      knn_graph,
-                                                      max_elements,
-                                                      graph_degree,
-                                                      /*buffer_graph_degree=*/graph_degree,
-                                                      source_indices_ptr,
-                                                      num_distilation,
-                                                      rand_xor_mask,
-                                                      seed_ptr,
-                                                      num_seeds,
-                                                      visited_hash_bitlen,
-                                                      traversed_hashmap_ptr,
-                                                      traversed_hash_bitlen,
-                                                      itopk_size,
-                                                      min_iteration,
-                                                      max_iteration,
-                                                      num_executed_iterations,
-                                                      graph_size,
-                                                      query_id_offset,
-                                                      filter_payload);
+  search_core<DataT, IndexT, DistanceT, SourceIndexT, kPassingTwoHop>(
+    result_indices_ptr,
+    result_distances_ptr,
+    dataset_desc,
+    queries_ptr,
+    knn_graph,
+    max_elements,
+    graph_degree,
+    /*buffer_graph_degree=*/graph_degree,
+    source_indices_ptr,
+    num_distilation,
+    rand_xor_mask,
+    seed_ptr,
+    num_seeds,
+    visited_hash_bitlen,
+    traversed_hashmap_ptr,
+    traversed_hash_bitlen,
+    itopk_size,
+    min_iteration,
+    max_iteration,
+    num_executed_iterations,
+    graph_size,
+    query_id_offset,
+    filter_payload);
 }
 
 // Multi-partition variant of search_kernel_jit. Grid is (num_cta_per_query, num_queries,
@@ -899,7 +910,8 @@ __device__ void search_kernel_jit(
 // by row = partition_id * num_queries + query_id (computed inside search_core). Outputs land in
 // [num_partitions, num_queries, num_cta_per_query, itopk_size] partition-major. Result buffers are
 // sized by max_graph_degree so the smem layout is uniform across partitions. There are no per-query
-// seeds, source-index remapping, or iteration stats in multi-partition search.
+// seeds, source-index remapping, or iteration stats in multi-partition search. The traversal is
+// search_core's default, SCORE_ALL: multi-partition search does not implement PASSING_TWO_HOP.
 template <typename DataT, typename IndexT, typename DistanceT, typename SourceIndexT>
 __device__ void search_multi_cta_mp_jit(
   const multi_partition_desc_t<DataT, IndexT, DistanceT>* partition_descs,

@@ -42,7 +42,7 @@ struct CagraPlannerBase : rtcx::algorithm_planner {
   {
     // Profiling and tuning: extra nvJitLink options for the CAGRA search kernels, space-separated,
     // for every CAGRA entry point (CUVS_CAGRA_JIT_LINK_OPTIONS) and for one
-    // (CUVS_CAGRA_JIT_LINK_OPTIONS_<entrypoint>, e.g. _search_multi_cta), for example
+    // (CUVS_CAGRA_JIT_LINK_OPTIONS_<entrypoint>, e.g. _search_single_cta), for example
     // "-lineinfo" (with a -lineinfo build) or "-maxrregcount=40". Read once per process, since
     // the launchers are cached by their fragments.
     for (const std::string& name :

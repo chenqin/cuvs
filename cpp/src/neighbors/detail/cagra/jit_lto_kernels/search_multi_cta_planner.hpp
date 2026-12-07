@@ -6,11 +6,12 @@
 #pragma once
 
 #include "cagra_planner_base.hpp"
-#include "kernel_def.hpp"
+#include "search_multi_cta_entry_points.hpp"
 #include <cuvs/detail/jit_lto/cagra/cagra_fragments.hpp>
 #include <cuvs/distance/distance.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -28,13 +29,17 @@ struct CagraMultiCtaSearchPlanner
   static inline rtcx::launcher_jit_cache launcher_jit_cache{};
   static inline rtcx::launcher_jit_cache launcher_jit_cache_small{};
   static inline rtcx::launcher_jit_cache launcher_jit_cache_small_resident{};
+  static inline rtcx::launcher_jit_cache launcher_jit_cache_two_hop{};
+  static inline rtcx::launcher_jit_cache launcher_jit_cache_small_two_hop{};
+  static inline rtcx::launcher_jit_cache launcher_jit_cache_small_resident_two_hop{};
 
-  /// `small` selects the `search_multi_cta_small` entry point, which is used only for thread blocks
-  /// of at most `kSmallBlockMaxThreads` threads; with `resident` as well, its resident variant,
-  /// linked with the lower register cap kSmallResidentMaxRegisters (see
-  /// search_multi_cta_resident_variant.hpp). Each entry point and variant has its own launcher
-  /// cache: they are linked from the same fragments, and a cache reuses the linked kernel for a
-  /// fragment key.
+  /// `small` selects a small entry point, which is used only for thread blocks of at most
+  /// `kSmallBlockMaxThreads` threads; with `resident` as well, its resident variant, linked with
+  /// the lower register cap kSmallResidentMaxRegisters (see search_multi_cta_resident_variant.hpp).
+  /// `two_hop` selects the PASSING_TWO_HOP entry point of that size, otherwise the SCORE_ALL one
+  /// (multi_cta_entry_point(), search_multi_cta_entry_points.hpp). Each entry point and variant has
+  /// its own launcher cache: they are linked from the same fragments, and a cache reuses the linked
+  /// kernel for a fragment key.
   CagraMultiCtaSearchPlanner(cuvs::distance::DistanceType /*metric*/,
                              uint32_t /*team_size*/,
                              uint32_t /*dataset_block_dim*/,
@@ -42,23 +47,36 @@ struct CagraMultiCtaSearchPlanner
                              uint32_t /*pq_bits*/,
                              uint32_t /*pq_len*/,
                              bool small    = false,
-                             bool resident = false)
+                             bool resident = false,
+                             bool two_hop  = false)
     : CagraPlannerBase<DataTag, IndexTag, DistanceTag, QueryTag, CodebookTag, SampleFilterJitTag>(
-        small ? "search_multi_cta_small" : "search_multi_cta",
-        small ? (resident ? launcher_jit_cache_small_resident : launcher_jit_cache_small)
-              : launcher_jit_cache)
+        std::string(multi_cta_entry_point(small, two_hop)),
+        launcher_cache(small, resident, two_hop))
   {
     auto& options = this->linktime_extra_options;
+    // The base class added the options for every CAGRA entry point and this entry point's own
+    // (CUVS_CAGRA_JIT_LINK_OPTIONS_<entry point>). Those for all four multi-CTA entry points
+    // (CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta) and for the two small ones
+    // (CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta_small) apply as well, in this order: general,
+    // all four, own; for a small entry point all four, general, small ones, own.
+    const auto own = this->link_options_from_env("CUVS_CAGRA_JIT_LINK_OPTIONS_" + this->entrypoint);
+    const auto shared =
+      this->link_options_from_env(small ? "CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta_small"
+                                        : "CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta");
+    options.insert(
+      options.end() - static_cast<std::ptrdiff_t>(own.size()), shared.begin(), shared.end());
     if (small) {
-      // search_multi_cta_small is search_multi_cta for smaller blocks: the options given for
-      // search_multi_cta apply to it as well, before the general ones and its own.
-      auto inherited = this->link_options_from_env("CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta");
-      options.insert(options.begin(), inherited.begin(), inherited.end());
+      const auto all = this->link_options_from_env("CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta");
+      options.insert(options.begin(), all.begin(), all.end());
     }
-    // Neither entry point has __launch_bounds__ (see search_multi_cta_kernel.cu.in), so the link
-    // sets the register cap. The last -maxrregcount given wins. Without one, the cap is what launch
+    // The fragment holds the four entry points (search_multi_cta_kernel.cu.in) and the launcher
+    // runs one, so the link compiles that one only: no other entry point name contains its name
+    // (kMultiCtaEntryPoints), and -kernels-used keeps the kernels whose names contain it.
+    options.push_back("-kernels-used=" + this->entrypoint);
+    // No entry point has __launch_bounds__ (see search_multi_cta_kernel.cu.in), so the link sets
+    // the register cap. The last -maxrregcount given wins. Without one, the cap is what launch
     // bounds would allow: 64 registers for blocks of up to 1,024 threads, and kSmallMaxRegisters
-    // for the small entry point (kSmallResidentMaxRegisters for its resident variant, which the
+    // for the small entry points (kSmallResidentMaxRegisters for their resident variants, which the
     // launcher does not select when the environment gives a cap).
     auto is_cap = [](const std::string& option) { return option.rfind("-maxrregcount", 0) == 0; };
     auto last   = std::find_if(options.rbegin(), options.rend(), is_cap);
@@ -73,7 +91,18 @@ struct CagraMultiCtaSearchPlanner
     }
   }
 
-  /// The register cap of search_multi_cta_small without a -maxrregcount option: the most registers
+  /// The launcher cache of an entry point and variant.
+  static rtcx::launcher_jit_cache& launcher_cache(bool small, bool resident, bool two_hop)
+  {
+    if (!small) { return two_hop ? launcher_jit_cache_two_hop : launcher_jit_cache; }
+    if (resident) {
+      return two_hop ? launcher_jit_cache_small_resident_two_hop
+                     : launcher_jit_cache_small_resident;
+    }
+    return two_hop ? launcher_jit_cache_small_two_hop : launcher_jit_cache_small;
+  }
+
+  /// The register cap of the small entry points without a -maxrregcount option: the most registers
   /// a thread can have when kSmallBlockMinBlocksPerSm blocks of kSmallBlockMaxThreads threads share
   /// a multiprocessor's 65,536 registers, rounded down to the 8-register allocation unit
   /// (65,536 / (6 x 256) = 42, so 40).

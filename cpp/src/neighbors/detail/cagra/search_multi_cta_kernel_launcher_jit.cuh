@@ -121,11 +121,12 @@ void set_two_hop_bridge_flags(cagra_sample_filter<SourceIndexT>& payload,
   }
 }
 
-// Whether select_and_run() launches the search_multi_cta_small entry point. It does for thread
-// blocks of at most kSmallBlockMaxThreads threads, if the multiprocessors of the current device
-// hold kSmallBlockMinBlocksPerSm such thread blocks. Its default register cap is chosen for that
-// many resident thread blocks; on GPUs whose multiprocessors hold fewer threads (compute capability
-// 7.5) at most 4 fit whatever the registers, so the cap would only cost spills.
+// Whether select_and_run() launches a small entry point (search_multi_cta_small_score_all or
+// search_multi_cta_small_two_hop). It does for thread blocks of at most kSmallBlockMaxThreads
+// threads, if the multiprocessors of the current device hold kSmallBlockMinBlocksPerSm such thread
+// blocks. Their default register cap is chosen for that many resident thread blocks; on GPUs whose
+// multiprocessors hold fewer threads (compute capability 7.5) at most 4 fit whatever the
+// registers, so the cap would only cost spills.
 inline bool use_small_block_entry_point(uint32_t block_size)
 {
   if (block_size > kSmallBlockMaxThreads) { return false; }
@@ -172,6 +173,12 @@ void select_and_run(const dataset_descriptor_host<DataT, IndexT, DistanceT>& dat
     filter_payload, ps, static_cast<uint32_t>(graph.extent(1)), source_indices_ptr != nullptr);
   const uint32_t query_id_offset = filter_payload.query_id_offset;
 
+  // PASSING_TWO_HOP has its own kernel entry points (search_core's kPassingTwoHop) and runs only
+  // without seed nodes: seed nodes given by the caller are not filtered, so a search with seed
+  // nodes uses the SCORE_ALL traversal, which removes the filtered-out nodes from the results.
+  const bool two_hop =
+    (filter_payload.flags & kCagraFilterPassingTwoHop) != 0 && dev_seed_ptr == nullptr;
+
   const bool small   = use_small_block_entry_point(block_size);
   auto make_launcher = [&](bool resident) {
     return make_cagra_multi_cta_jit_launcher<DataT,
@@ -182,7 +189,8 @@ void select_and_run(const dataset_descriptor_host<DataT, IndexT, DistanceT>& dat
       dataset_desc,
       make_cagra_sample_filter_udf_fragment<SourceIndexT>(sample_filter),
       small,
-      resident);
+      resident,
+      two_hop);
   };
   std::shared_ptr<rtcx::algorithm_launcher> launcher = make_launcher(/*resident=*/false);
 
@@ -193,7 +201,7 @@ void select_and_run(const dataset_descriptor_host<DataT, IndexT, DistanceT>& dat
   // runs the grid in fewer waves: a grid that the default variant already runs at once, the usual
   // case for small batches and on GPUs with many multiprocessors, keeps the default variant and its
   // fewer spills.
-  if (small && resident_variant_enabled()) {
+  if (small && resident_variant_enabled(two_hop)) {
     auto resident_launcher = select_resident_launcher(
       launcher,
       [&] { return make_launcher(/*resident=*/true); },

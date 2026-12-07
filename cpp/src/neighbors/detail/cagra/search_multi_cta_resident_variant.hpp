@@ -5,7 +5,7 @@
 
 #pragma once
 
-#include "jit_lto_kernels/kernel_def.hpp"  // kSmallResidentMaxRegisters
+#include "jit_lto_kernels/search_multi_cta_entry_points.hpp"  // kSmallResidentMaxRegisters
 #include "search_multi_cta_waves.hpp"
 
 #include <raft/core/logger.hpp>
@@ -22,13 +22,15 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <utility>
 
-// The `search_multi_cta_small` entry point has a resident variant, linked with a lower register
-// cap (kSmallResidentMaxRegisters, kernel_def.hpp) so that a multiprocessor holds more
-// of its thread blocks. select_and_run() launches it instead of the default variant only when it
-// runs the grid in fewer waves of thread blocks; otherwise the default variant's higher register
+// The small multi-CTA entry points (search_multi_cta_small_score_all and
+// search_multi_cta_small_two_hop) have a resident variant, linked with a lower register cap
+// (kSmallResidentMaxRegisters, search_multi_cta_entry_points.hpp) so that a multiprocessor holds
+// more of its thread blocks. select_and_run() launches it instead of the default variant only when
+// it runs the grid in fewer waves of thread blocks; otherwise the default variant's higher register
 // cap, which spills less, is faster. On GPUs whose thread or shared memory limits already bind at
 // the default cap (multiprocessors of 1,536 threads, compute capability 8.6, 8.9 and 12.0) the
 // resident variant cannot hold more blocks, and it is never linked.
@@ -47,26 +49,36 @@ namespace cuvs::neighbors::cagra::detail::multi_cta_search {
 inline constexpr std::uint32_t kResidentVariantMaxSmem = 48 * 1024;
 
 /**
- * Whether the launcher may select the resident variant: not when the environment sets a register
- * cap for the multi-CTA search kernels (-maxrregcount in CUVS_CAGRA_JIT_LINK_OPTIONS,
- * CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta or
- * CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta_small), which then applies to every launch, and not
- * when CUVS_CAGRA_MULTI_CTA_RESIDENT_VARIANT is set to 0. Read once per process.
+ * Whether the launcher may select the resident variant of the small entry point of a traversal
+ * (PASSING_TWO_HOP when `two_hop`, otherwise SCORE_ALL): not when the environment sets a register
+ * cap for that entry point (-maxrregcount in CUVS_CAGRA_JIT_LINK_OPTIONS,
+ * CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta, CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta_small
+ * or its own CUVS_CAGRA_JIT_LINK_OPTIONS_<entry point>), which then applies to every launch of it,
+ * and not when CUVS_CAGRA_MULTI_CTA_RESIDENT_VARIANT is set to 0. Read once per process.
  */
-inline bool resident_variant_enabled()
+inline bool resident_variant_enabled(bool two_hop)
 {
-  static const bool enabled = [] {
+  auto sets_cap = [](const std::string& name) {
+    const char* options = std::getenv(name.c_str());
+    return options != nullptr && std::strstr(options, "-maxrregcount") != nullptr;
+  };
+  static const bool enabled = [sets_cap] {
     const char* setting = std::getenv("CUVS_CAGRA_MULTI_CTA_RESIDENT_VARIANT");
     if (setting != nullptr && std::strcmp(setting, "0") == 0) { return false; }
     for (const char* name : {"CUVS_CAGRA_JIT_LINK_OPTIONS",
                              "CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta",
                              "CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta_small"}) {
-      const char* options = std::getenv(name);
-      if (options != nullptr && std::strstr(options, "-maxrregcount") != nullptr) { return false; }
+      if (sets_cap(name)) { return false; }
     }
     return true;
   }();
-  return enabled;
+  auto own_sets_cap = [sets_cap](bool traversal_two_hop) {
+    return sets_cap("CUVS_CAGRA_JIT_LINK_OPTIONS_" +
+                    std::string(multi_cta_entry_point(/*small=*/true, traversal_two_hop)));
+  };
+  static const bool enabled_score_all = enabled && !own_sets_cap(false);
+  static const bool enabled_two_hop   = enabled && !own_sets_cap(true);
+  return two_hop ? enabled_two_hop : enabled_score_all;
 }
 
 /** The limits of a device's multiprocessors that do not depend on a kernel's registers. */
@@ -207,8 +219,8 @@ inline std::uint32_t kernel_blocks_per_sm(cudaKernel_t kernel,
  * `make_resident` returns the resident variant's launcher, linking it the first time. It is called
  * on the first launch, on each thread, that needs more than one wave of the default variant and
  * whose grid would need fewer at the multiprocessor limits, so processes whose grids fit in one
- * wave never link it (the link adds tens of milliseconds to that launch). If it fails, the default
- * variant is used from then on.
+ * wave never link it (a link takes up to about a second when the compute cache does not hold the
+ * linked kernel). If it fails, the default variant is used from then on.
  */
 template <typename MakeResident>
 std::shared_ptr<rtcx::algorithm_launcher> select_resident_launcher(
