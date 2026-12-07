@@ -10,8 +10,8 @@
 namespace cuvs::neighbors::cagra::detail {
 
 // Flags stored in cagra_sample_filter::flags. Only the single-partition MULTI_CTA launcher sets
-// them (see set_multi_cta_filter_flags and set_two_hop_bridge_flags). For every other kernel
-// `flags` is 0 and the filter is evaluated by the linked sample_filter.
+// them (see set_multi_cta_filter_flags, set_two_hop_bridge_flags and set_two_hop_stone_flags). For
+// every other kernel `flags` is 0 and the filter is evaluated by the linked sample_filter.
 
 /// `search_params::filter_expansion` is PASSING_TWO_HOP.
 inline constexpr std::uint32_t kCagraFilterPassingTwoHop = 1u << 0;
@@ -38,6 +38,34 @@ inline constexpr std::uint32_t kCagraFilterBridgeCountMask  = 0xffu << kCagraFil
 /// followed.
 inline constexpr std::uint32_t kCagraFilterNearestBridges =
   kCagraFilterBridgeCountFromBitset | kCagraFilterBridgeCountMask;
+/// PASSING_TWO_HOP that follows only the nearest bridges, with stepping stones (see
+/// `search_params::two_hop_stone_gate`): these bits hold the gate in units of
+/// 1 / kTwoHopStoneGateScale. 0: no stepping stones. Set only together with one of the
+/// kCagraFilterNearestBridges flags.
+inline constexpr std::uint32_t kCagraFilterStoneGateShift = 16;
+inline constexpr std::uint32_t kCagraFilterStoneGateMask  = 0xffffu << kCagraFilterStoneGateShift;
+inline constexpr std::uint32_t kTwoHopStoneGateScale      = 16;
+/// Stepping stones: the ints of shared memory per thread block (the walk's balance and whether the
+/// walk has inserted a stone; see compute_distance_to_passing_child_nodes_jit).
+inline constexpr std::uint32_t kTwoHopStoneStateWords = 2;
+
+/// Host: the kCagraFilterStoneGate bits for the gate `gate` (search_params::two_hop_stone_gate) at
+/// graph degree `graph_degree`: the gate rounded to a multiple of 1 / kTwoHopStoneGateScale, at
+/// least that unit for a gate above 0, and at most graph_degree + 1 (a gate above the degree is
+/// always open). 0 for a gate of 0 or below, or one that is not a number.
+inline std::uint32_t two_hop_stone_gate_bits(float gate, std::uint32_t graph_degree)
+{
+  if (!(gate > 0.0f)) { return 0; }
+  const float max_gate = static_cast<float>(graph_degree) + 1.0f;
+  const float units    = std::floor(
+    (gate < max_gate ? gate : max_gate) * static_cast<float>(kTwoHopStoneGateScale) + 0.5f);
+  constexpr std::uint32_t kMaxUnits = kCagraFilterStoneGateMask >> kCagraFilterStoneGateShift;
+  const std::uint32_t count         = units < 1.0f ? 1u
+                                      : units >= static_cast<float>(kMaxUnits)
+                                        ? kMaxUnits
+                                        : static_cast<std::uint32_t>(units);
+  return count << kCagraFilterStoneGateShift;
+}
 
 /// PASSING_TWO_HOP with graph degree d and a share p of the rows passing the filter: a step that
 /// follows b bridges reaches about E(b) = d p + b d p (1 - p) passing rows, and E(b) reaches

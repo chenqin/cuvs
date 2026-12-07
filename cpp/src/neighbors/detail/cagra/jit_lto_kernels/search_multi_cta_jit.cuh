@@ -13,6 +13,7 @@
 
 #include <raft/util/integer_utils.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <cuda_fp16.h>
 #include <type_traits>
@@ -154,14 +155,17 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_random_passing_nodes_jit(
 // PASSING_TWO_HOP, following only the nearest bridges: computes the distance between the query and
 // each of the knn_k entries of `bridges` (an entry that is not a bridge, invalid_index, gets the
 // largest distance) and moves the `num_kept` nearest to the front of `bridges`, the nearest first
-// (equal distances: the lower position first). Requires knn_k <= blockDim.x.
-template <typename IndexT, typename DistanceT, typename DataT>
+// (equal distances: the lower position first). Requires knn_k <= blockDim.x. With `offer_nearest`
+// (stepping stones), the thread that holds the nearest bridge passes it to `offer_nearest` before
+// the barrier that ends the function.
+template <typename IndexT, typename DistanceT, typename DataT, typename OfferT = std::nullptr_t>
 RAFT_DEVICE_INLINE_FUNCTION void keep_nearest_bridges_jit(
   IndexT* __restrict__ bridges,         // [knn_k], shared memory
   DistanceT* __restrict__ bridge_dist,  // [knn_k], shared memory
   const dataset_descriptor_base_t<DataT, IndexT, DistanceT>* smem_desc,
   const uint32_t knn_k,
-  const uint32_t num_kept)
+  const uint32_t num_kept,
+  OfferT offer_nearest = nullptr)
 {
   constexpr IndexT invalid_index = ~static_cast<IndexT>(0);
   const auto team_size_bits      = smem_desc->team_size_bitshift_from_smem();
@@ -198,6 +202,9 @@ RAFT_DEVICE_INLINE_FUNCTION void keep_nearest_bridges_jit(
   }
   __syncthreads();
   if (rank < num_kept) { bridges[rank] = node_id; }
+  if constexpr (!std::is_same_v<OfferT, std::nullptr_t>) {
+    if (rank == 0 && node_id != invalid_index) { offer_nearest(node_id); }
+  }
   __syncthreads();
 }
 
@@ -208,14 +215,25 @@ RAFT_DEVICE_INLINE_FUNCTION void keep_nearest_bridges_jit(
 //     the `num_nearest_bridges` nearest to the query, the neighbors of the bridge that pass the
 //     filter.
 // Distances are computed for the child nodes only; a filtered-out node is never written to the
-// result buffer.
+// result buffer, except for a stepping stone.
+//
+// kStones (stepping stones, see search_params::two_hop_stone_gate): when the bridges are ranked
+// (keep_nearest_bridges_jit), the nearest one is offered to the result buffer before the second
+// hop, while the walk's balance stone_state[0] is negative, and is taken as a child node is
+// (visited hash table, traversed hash table, a child slot). The balance is the sum over the walk's
+// steps, this one included, of kTwoHopStoneGateScale times the number of neighbors of the parent
+// that pass the filter, minus `stone_gate`: it is negative while the mean number of passing
+// neighbors per step is below the gate. A walk that inserts a stone sets stone_state[1], and
+// search_core then removes the filtered-out nodes from its result buffer (a parent after its
+// expansion, all of them before the output). Only the kernel of the entry points with stepping
+// stones (search_core's kStones) runs this function with them.
 //
 // The child nodes are written to `result_indices_ptr` / `result_distances_ptr` from position
 // `max_result_position - 1` downwards, and never below `min_result_position`. The first hop is
 // completed before the second hop starts, and child nodes that do not fit are dropped.
 // `result_position[0]` must be `max_result_position` on entry. On return, it is the lowest
 // position that holds a child node (`max_result_position` if there is none).
-template <typename IndexT, typename DistanceT, typename DataT, typename PassT>
+template <typename IndexT, typename DistanceT, typename DataT, bool kStones, typename PassT>
 RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_passing_child_nodes_jit(
   IndexT* __restrict__ result_indices_ptr,
   DistanceT* __restrict__ result_distances_ptr,
@@ -234,7 +252,9 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_passing_child_nodes_jit(
   const uint32_t* __restrict__ filter_words,  // indexed by graph node id, or nullptr
   PassT passes,
   const uint32_t num_nearest_bridges,   // 0: every bridge, in graph order
-  DistanceT* __restrict__ bridge_dist)  // [knn_k], shared memory, if num_nearest_bridges != 0
+  DistanceT* __restrict__ bridge_dist,  // [knn_k], shared memory, if num_nearest_bridges != 0
+  int* __restrict__ stone_state,        // kStones: [kTwoHopStoneStateWords], shared memory
+  const int stone_gate)                 // kStones: the gate, in units of 1 / kTwoHopStoneGateScale
 {
   constexpr IndexT invalid_index = ~static_cast<IndexT>(0);
 
@@ -250,12 +270,14 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_passing_child_nodes_jit(
 
   // First hop: a neighbor of the parent that passes the filter becomes a child node. A neighbor
   // that is filtered out is stored in `bridges`; its neighbors are examined in the second hop.
+  [[maybe_unused]] bool passed = false;  // kStones: a neighbor of this thread passes the filter
   for (uint32_t i = threadIdx.x; i < knn_k; i += blockDim.x) {
     IndexT bridge = invalid_index;
     if (parent_id != invalid_index) {
       const IndexT child = knn_graph[i + (static_cast<int64_t>(knn_k) * parent_id)];
       if (child != invalid_index) {
         if (passes(child)) {
+          if constexpr (kStones) { passed = true; }
           take(child);
         } else {
           bridge = child;
@@ -264,7 +286,16 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_passing_child_nodes_jit(
     }
     bridges[i] = bridge;
   }
-  __syncthreads();
+  if constexpr (kStones) {
+    // The walk's balance (see above). The count is exact for knn_k <= blockDim.x (one neighbor per
+    // thread), which the ranking of the bridges, and so every stone, requires.
+    const int num_passed = __syncthreads_count(passed);
+    if (threadIdx.x == 0) {
+      stone_state[0] += num_passed * static_cast<int>(kTwoHopStoneGateScale) - stone_gate;
+    }
+  } else {
+    __syncthreads();
+  }
 
   // Second hop: examine the neighbors of the bridges until the child part of the result buffer is
   // full. With num_nearest_bridges in [1, knn_k), and knn_k at most the thread block size, only the
@@ -292,8 +323,26 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_passing_child_nodes_jit(
   uint32_t num_bridges = knn_k;
   if (num_nearest_bridges != 0 && num_nearest_bridges < knn_k && knn_k <= blockDim.x &&
       result_position[0] > min_result_position) {
-    keep_nearest_bridges_jit<IndexT, DistanceT, DataT>(
-      bridges, bridge_dist, smem_desc, knn_k, num_nearest_bridges);
+    if constexpr (kStones) {
+      // The stepping stone (see above): offered by the thread that holds the nearest bridge.
+      auto offer_stone = [&](const IndexT stone) {
+        if (stone_state[0] >= 0) { return; }
+        if (hashmap::insert(visited_hashmap_ptr, visited_hash_bitlen, stone) == 0) { return; }
+        if (hashmap::search<IndexT, 1>(traversed_hashmap_ptr, traversed_hash_bitlen, stone)) {
+          return;
+        }
+        const int j = atomicSub(result_position, 1) - 1;
+        if (j >= min_result_position) {
+          result_indices_ptr[j] = stone;
+          stone_state[1]        = 1;
+        }
+      };
+      keep_nearest_bridges_jit<IndexT, DistanceT, DataT>(
+        bridges, bridge_dist, smem_desc, knn_k, num_nearest_bridges, offer_stone);
+    } else {
+      keep_nearest_bridges_jit<IndexT, DistanceT, DataT>(
+        bridges, bridge_dist, smem_desc, knn_k, num_nearest_bridges);
+    }
     num_bridges = num_nearest_bridges;
   }
   const uint32_t num_slots = num_bridges * knn_k;
@@ -378,13 +427,17 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_passing_child_nodes_jit(
 //     tested at partition-local indices
 //
 // kPassingTwoHop selects the traversal at compile time: PASSING_TWO_HOP (true) or SCORE_ALL (false,
-// the default). Each has its own kernel entry points (search_multi_cta_kernel.cu.in), so neither
-// kernel holds the code of the other traversal; select_and_run() chooses the entry point.
+// the default), and kStones, with PASSING_TWO_HOP, the stepping stones (see
+// compute_distance_to_passing_child_nodes_jit). Each combination has its own kernel entry points
+// (search_multi_cta_kernel.cu.in), so that no kernel holds the code of another; select_and_run()
+// chooses the entry point. The kernel with stepping stones also holds the two filtering steps of
+// SCORE_ALL, which it runs only in a walk that has inserted a stone (may_hold_filtered_out below).
 template <typename DataT,
           typename IndexT,
           typename DistanceT,
           typename SourceIndexT,
           bool kPassingTwoHop = false,
+          bool kStones        = false,
           typename BitsetT    = cagra_bitset<SourceIndexT>>
 RAFT_DEVICE_INLINE_FUNCTION void search_core(
   IndexT* const result_indices_ptr,       // [num_queries, num_cta_per_query, itopk_size]
@@ -435,6 +488,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   // SCORE_ALL traversal, which removes the filtered-out nodes from the result buffer. The host does
   // not pass seed nodes to this kernel at present.
   constexpr bool passing_two_hop = kPassingTwoHop;
+  static_assert(passing_two_hop || !kStones, "stepping stones are part of PASSING_TWO_HOP");
 
   // Filter setup (see the kCagraFilter* flags in cagra_filter_payload.cuh):
   //   - kCagraFilterQueryBitsets: filter_words is the bitset of this query. A null pointer means
@@ -512,6 +566,22 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   // bridges (kCagraFilterNearestBridges; see smem_size in search_multi_cta.cuh).
   auto* __restrict__ bridge_dist  = reinterpret_cast<DISTANCE_T*>(bridges + buffer_graph_degree);
   auto* __restrict__ bridge_count = reinterpret_cast<uint32_t*>(bridge_dist + buffer_graph_degree);
+  // [kTwoHopStoneStateWords] Stepping stones (kCagraFilterStoneGateMask): the walk's balance and
+  // whether the walk has inserted a stone (see compute_distance_to_passing_child_nodes_jit). The
+  // host adds them to the shared memory only for a search with stepping stones (select_and_run).
+  auto* __restrict__ stone_state = reinterpret_cast<int*>(bridge_count + 1);
+  // Whether the result buffer can hold nodes that are filtered out, which the two filtering steps
+  // below remove: always for SCORE_ALL; for PASSING_TWO_HOP only with stepping stones, in a walk
+  // that has inserted one.
+  auto may_hold_filtered_out = [&]() -> bool {
+    if constexpr (!passing_two_hop) {
+      return true;
+    } else if constexpr (kStones) {
+      return (filter_payload.flags & kCagraFilterStoneGateMask) != 0 && stone_state[1] != 0;
+    } else {
+      return false;
+    }
+  };
   // kCagraFilterBridgeCountFromBitset with a bitset for this query (a query whose query_bitsets
   // pointer is null is not filtered and has no bridges): every thread block of the query counts the
   // set bits in the same words of the bitset (two_hop_sample_position), so that all of them follow
@@ -549,6 +619,12 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
       (filter_payload.flags & kCagraFilterBridgeCountFromBitset) != 0
         ? (count_from_bitset() ? 0u : graph_degree)
         : (filter_payload.flags & kCagraFilterBridgeCountMask) >> kCagraFilterBridgeCountShift;
+  }
+  if constexpr (kStones) {
+    if ((filter_payload.flags & kCagraFilterStoneGateMask) != 0 && threadIdx.x == 0) {
+      stone_state[0] = 0;
+      stone_state[1] = 0;
+    }
   }
   __syncthreads();
   if (sampled_passing != 0) { atomicAdd(bridge_count, sampled_passing); }
@@ -685,7 +761,7 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
       const INDEX_T parent_id   = (parent_slot != invalid_index)
                                     ? (result_indices_buffer[parent_slot] & ~index_msb_1_mask)
                                     : invalid_index;
-      compute_distance_to_passing_child_nodes_jit<IndexT, DistanceT, DataT>(
+      compute_distance_to_passing_child_nodes_jit<IndexT, DistanceT, DataT, kStones>(
         result_indices_buffer,
         result_distances_buffer,
         smem_desc,
@@ -703,7 +779,10 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
         node_filter_words,
         passes,
         (filter_payload.flags & kCagraFilterNearestBridges) != 0 ? *bridge_count : 0u,
-        bridge_dist);
+        bridge_dist,
+        stone_state,
+        static_cast<int>((filter_payload.flags & kCagraFilterStoneGateMask) >>
+                         kCagraFilterStoneGateShift));
     } else {
       compute_distance_to_child_nodes_jit<IndexT, DistanceT, DataT, 0>(result_indices_buffer,
                                                                        result_distances_buffer,
@@ -736,9 +815,10 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     __syncthreads();
     _CLK_REC(clk_compute_distance);
 
-    // Filtering - remove the parent from the result buffer if it is filtered out. Not needed for
-    // PASSING_TWO_HOP, whose result buffer only holds nodes that pass the filter.
-    if constexpr (!passing_two_hop) {
+    // Filtering - remove the parent from the result buffer if it is filtered out. PASSING_TWO_HOP
+    // needs it only in a walk that has inserted a stepping stone (may_hold_filtered_out): a stone
+    // leaves the result buffer after its expansion, and every other node in it passes the filter.
+    if (may_hold_filtered_out()) {
       for (unsigned p = threadIdx.x; p < 1; p += blockDim.x) {
         if (parent_indices_buffer[p] != invalid_index) {
           const auto parent_id =
@@ -756,9 +836,9 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     iter++;
   }
 
-  // Filtering - remove the filtered-out nodes from the result buffer. Not needed for
-  // PASSING_TWO_HOP (see above).
-  if constexpr (!passing_two_hop) {
+  // Filtering - remove the filtered-out nodes from the result buffer: for PASSING_TWO_HOP, the
+  // stepping stones that were not expanded (see above).
+  if (may_hold_filtered_out()) {
     for (uint32_t i = threadIdx.x; i < result_buffer_size_32; i += blockDim.x) {
       INDEX_T index = result_indices_buffer[i];
       if (index == invalid_index) { continue; }
@@ -848,12 +928,13 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
 
 // Single-partition MULTI_CTA kernel. Thin wrapper over search_core: passes the single dataset
 // descriptor/graph directly, real seeds and stats, and the standard cagra_bitset filter.
-// kPassingTwoHop: the traversal (see search_core).
+// kPassingTwoHop, kStones: the traversal (see search_core).
 template <typename DataT,
           typename IndexT,
           typename DistanceT,
           typename SourceIndexT,
-          bool kPassingTwoHop = false>
+          bool kPassingTwoHop = false,
+          bool kStones        = false>
 __device__ void search_kernel_jit(
   IndexT* const result_indices_ptr,       // [num_queries, num_cta_per_query, itopk_size]
   DistanceT* const result_distances_ptr,  // [num_queries, num_cta_per_query, itopk_size]
@@ -878,7 +959,7 @@ __device__ void search_kernel_jit(
   const uint32_t query_id_offset,  // Offset to add to query_id when calling filter
   cagra_sample_filter<SourceIndexT> filter_payload)
 {
-  search_core<DataT, IndexT, DistanceT, SourceIndexT, kPassingTwoHop>(
+  search_core<DataT, IndexT, DistanceT, SourceIndexT, kPassingTwoHop, kStones>(
     result_indices_ptr,
     result_distances_ptr,
     dataset_desc,

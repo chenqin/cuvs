@@ -41,10 +41,14 @@ FilterExpansionScoreAll FilterExpansion = iota
 // bitset, or, on an index with source indices, from the filtering rate when it is greater than
 // 0. Otherwise, and with a thread block size below the graph degree, it follows every bridge
 // (see two_hop_bridges of cuvsCagraSearchParams). SearchParams does not expose two_hop_bridges
-// yet, so the search always uses its default, 0 (automatic). The initial random seed nodes are
-// random nodes that pass the filter, each the nearest of up to num_random_samplings such nodes.
-// itopk_size is not increased according to filtering_rate, and the filtering rate of the filter
-// is not computed.
+// yet, so the search always uses its default, 0 (automatic). A step that follows the nearest
+// bridges can also put the nearest one into the itopk list as a stepping stone, which can be
+// selected as a parent node and is never returned (see two_hop_stone_gate of
+// cuvsCagraSearchParams). SearchParams does not expose two_hop_stone_gate yet either, so the
+// search always uses the default of cuvsCagraSearchParamsCreate, 0 (automatic), which adds no
+// stepping stones yet. The initial random seed nodes are random nodes that pass the filter, each
+// the nearest of up to num_random_samplings such nodes. itopk_size is not increased according
+// to filtering_rate, and the filtering rate of the filter is not computed.
 FilterExpansionPassingTwoHop
 )
 ```
@@ -275,7 +279,7 @@ func CreateSearchParams() (*SearchParams, error)
 
 Creates a new SearchParams
 
-_Source: `go/cagra/search_params.go:73`_
+_Source: `go/cagra/search_params.go:77`_
 
 ### ExtendIndex
 
@@ -471,7 +475,7 @@ func (p *SearchParams) Close() error
 
 Destroys SearchParams
 
-_Source: `go/cagra/search_params.go:257`_
+_Source: `go/cagra/search_params.go:261`_
 
 ### SearchParams.SetAlgo
 
@@ -481,7 +485,7 @@ func (p *SearchParams) SetAlgo(algo SearchAlgo) (*SearchParams, error)
 
 Which search implementation to use.
 
-_Source: `go/cagra/search_params.go:105`_
+_Source: `go/cagra/search_params.go:109`_
 
 ### SearchParams.SetFilterExpansion
 
@@ -498,7 +502,7 @@ warning. CreateSearchParams leaves the algo at SearchAlgoSingleCta, so the algo 
 SearchAlgoMultiCta (or SearchAlgoAuto) for FilterExpansionPassingTwoHop to take effect. The
 value has no effect on a search without a filter.
 
-_Source: `go/cagra/search_params.go:215`_
+_Source: `go/cagra/search_params.go:219`_
 
 ### SearchParams.SetFilteringRate
 
@@ -515,7 +519,7 @@ FilterExpansionPassingTwoHop, which does not compute the rate. FilterExpansionPa
 a rate set here only on an index with source indices, where the search takes the number of
 bridges it follows from it (see FilterExpansionPassingTwoHop).
 
-_Source: `go/cagra/search_params.go:202`_
+_Source: `go/cagra/search_params.go:206`_
 
 ### SearchParams.SetHashmapMaxFillRate
 
@@ -525,7 +529,7 @@ func (p *SearchParams) SetHashmapMaxFillRate(hashmap_max_fill_rate float32) (*Se
 
 Upper limit of hashmap fill rate. More than 0.1, less than 0.9.
 
-_Source: `go/cagra/search_params.go:177`_
+_Source: `go/cagra/search_params.go:181`_
 
 ### SearchParams.SetHashmapMinBitlen
 
@@ -535,7 +539,7 @@ func (p *SearchParams) SetHashmapMinBitlen(hashmap_min_bitlen uintptr) (*SearchP
 
 Lower limit of hashmap bit length. More than 8.
 
-_Source: `go/cagra/search_params.go:171`_
+_Source: `go/cagra/search_params.go:175`_
 
 ### SearchParams.SetHashmapMode
 
@@ -545,7 +549,7 @@ func (p *SearchParams) SetHashmapMode(hashmap_mode HashmapMode) (*SearchParams, 
 
 Hashmap type. Auto selection when AUTO.
 
-_Source: `go/cagra/search_params.go:151`_
+_Source: `go/cagra/search_params.go:155`_
 
 ### SearchParams.SetItopkSize
 
@@ -557,7 +561,7 @@ Number of intermediate search results retained during the search.
 This is the main knob to adjust trade off between accuracy and search speed.
 Higher values improve the search accuracy
 
-_Source: `go/cagra/search_params.go:93`_
+_Source: `go/cagra/search_params.go:97`_
 
 ### SearchParams.SetMaxIterations
 
@@ -567,7 +571,7 @@ func (p *SearchParams) SetMaxIterations(max_iterations uintptr) (*SearchParams, 
 
 Upper limit of search iterations. Auto select when 0.
 
-_Source: `go/cagra/search_params.go:99`_
+_Source: `go/cagra/search_params.go:103`_
 
 ### SearchParams.SetMaxQueries
 
@@ -577,7 +581,7 @@ func (p *SearchParams) SetMaxQueries(max_queries uintptr) (*SearchParams, error)
 
 Maximum number of queries to search at the same time (batch size). Auto select when 0
 
-_Source: `go/cagra/search_params.go:85`_
+_Source: `go/cagra/search_params.go:89`_
 
 ### SearchParams.SetMinIterations
 
@@ -587,7 +591,7 @@ func (p *SearchParams) SetMinIterations(min_iterations uintptr) (*SearchParams, 
 
 Lower limit of search iterations.
 
-_Source: `go/cagra/search_params.go:133`_
+_Source: `go/cagra/search_params.go:137`_
 
 ### SearchParams.SetNumRandomSamplings
 
@@ -597,7 +601,7 @@ func (p *SearchParams) SetNumRandomSamplings(num_random_samplings uint32) (*Sear
 
 Number of iterations of initial random seed node selection. 1 or more.
 
-_Source: `go/cagra/search_params.go:183`_
+_Source: `go/cagra/search_params.go:187`_
 
 ### SearchParams.SetQueryBitsets
 
@@ -625,7 +629,7 @@ not own the array or the bitsets: they must reside on the device that the search
 must remain valid until the work that the search submits to the CUDA stream has completed (see
 Resource.Sync).
 
-_Source: `go/cagra/search_params.go:251`_
+_Source: `go/cagra/search_params.go:255`_
 
 ### SearchParams.SetRandXorMask
 
@@ -635,7 +639,7 @@ func (p *SearchParams) SetRandXorMask(rand_xor_mask uint64) (*SearchParams, erro
 
 Bit mask used for initial random seed node selection.
 
-_Source: `go/cagra/search_params.go:189`_
+_Source: `go/cagra/search_params.go:193`_
 
 ### SearchParams.SetSearchWidth
 
@@ -645,7 +649,7 @@ func (p *SearchParams) SetSearchWidth(search_width uintptr) (*SearchParams, erro
 
 How many nodes to search at once. Auto select when 0.
 
-_Source: `go/cagra/search_params.go:139`_
+_Source: `go/cagra/search_params.go:143`_
 
 ### SearchParams.SetTeamSize
 
@@ -655,7 +659,7 @@ func (p *SearchParams) SetTeamSize(team_size uintptr) (*SearchParams, error)
 
 Number of threads used to calculate a single distance. 4, 8, 16, or 32.
 
-_Source: `go/cagra/search_params.go:127`_
+_Source: `go/cagra/search_params.go:131`_
 
 ### SearchParams.SetThreadBlockSize
 
@@ -665,7 +669,7 @@ func (p *SearchParams) SetThreadBlockSize(thread_block_size uintptr) (*SearchPar
 
 Thread block size. 0, 64, 128, 256, 512, 1024. Auto selection when 0.
 
-_Source: `go/cagra/search_params.go:145`_
+_Source: `go/cagra/search_params.go:149`_
 
 ### StandardDatasetView.Close
 

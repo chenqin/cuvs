@@ -130,7 +130,13 @@ public class CagraSearchParams {
      * it follows every bridge (see {@code two_hop_bridges} of
      * {@code cuvsCagraSearchParams}). These parameters do not expose
      * two_hop_bridges yet, so the search always uses its default, 0, the
-     * automatic number. The initial random seed nodes are random nodes that
+     * automatic number. A step that follows the nearest bridges can also put
+     * the nearest one into the itopk list as a stepping stone, which can be
+     * selected as a parent node and is never returned (see
+     * {@code two_hop_stone_gate} of {@code cuvsCagraSearchParams}). These
+     * parameters do not expose two_hop_stone_gate yet, and the search
+     * parameters they pass leave it at 0 (automatic), which adds no stepping
+     * stones yet. The initial random seed nodes are random nodes that
      * pass the filter, each the nearest of up to as many such nodes as the
      * number of random samplings (see
      * {@link Builder#withNumRandomSamplings(int)}). The itopk size is not

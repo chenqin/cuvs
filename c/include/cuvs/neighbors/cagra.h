@@ -460,16 +460,20 @@ enum cuvsCagraHashMode { HASH = 0, SMALL = 1, AUTO_HASH = 100 };
  * `itopk_size` according to `filtering_rate` to compensate for the filtered-out nodes in the itopk
  * list.
  * - `CUVS_CAGRA_FILTER_PASSING_TWO_HOP`: The distance is computed only for nodes that pass the
- * filter, and only these nodes enter the itopk list and are selected as parent nodes. The child
- * nodes of a parent node are its neighbors that pass the filter and, for neighbors that are
- * filtered out (bridges), the neighbors of the bridge that pass the filter, up to the child
- * capacity of the result buffer (about `graph_degree` nodes). `two_hop_bridges` sets how many
- * bridges of a parent node are followed. By default these are the ones nearest to the query, as
- * many as the share of rows that pass the filter calls for, when that share is known: from each
- * query's bitset, or, on an index with source indices, from `filtering_rate`. Otherwise, and with
- * a `thread_block_size` below the graph degree, every bridge is followed (see `two_hop_bridges`).
- * The initial random seed nodes are random nodes that pass the filter, each the nearest of up to
- * `num_random_samplings` such nodes.
+ * filter, and only these nodes enter the itopk list and are selected as parent nodes, apart from
+ * the stepping stones below. The child nodes of a parent node are its neighbors that pass the
+ * filter and, for neighbors that are filtered out (bridges), the neighbors of the bridge that pass
+ * the filter, up to the child capacity of the result buffer (about `graph_degree` nodes).
+ * `two_hop_bridges` sets how many bridges of a parent node are followed. By default these are the
+ * ones nearest to the query, as many as the share of rows that pass the filter calls for, when that
+ * share is known: from each query's bitset, or, on an index with source indices, from
+ * `filtering_rate`. Otherwise, and with a `thread_block_size` below the graph degree, every bridge
+ * is followed (see `two_hop_bridges`). A step that follows the nearest bridges can also put the
+ * nearest one into the itopk list as a stepping stone, which can be selected as a parent node and
+ * is never returned (see `two_hop_stone_gate`). With the default gate, 0 (automatic), the search
+ * adds no stepping stones; they help filters whose passing rows are scattered over the graph and
+ * cost time on filters whose passing rows are clustered. The initial random seed nodes are random
+ * nodes that pass the filter, each the nearest of up to `num_random_samplings` such nodes.
  * `itopk_size` is not increased according to `filtering_rate`, and the filtering rate of a BITSET
  * filter is not computed.
  *
@@ -684,6 +688,37 @@ struct cuvsCagraSearchParams {
    * See cuvs::neighbors::cagra::search_params::two_hop_bridges for the cost and the details.
    */
   uint32_t two_hop_bridges;
+
+  /**
+   * CUVS_CAGRA_FILTER_PASSING_TWO_HOP: stepping stones, which carry the search across rows that are
+   * filtered out. When the search follows only the bridges nearest to the query (see
+   * `two_hop_bridges`), a step can also put the nearest bridge of its parent node into the itopk
+   * list as a stepping stone, which is sorted with the other nodes, can be selected as a parent
+   * node, is removed from the itopk list after its expansion, and is never returned. A step adds at
+   * most one stone, and only while the mean number of neighbors that pass the filter per parent
+   * node of its thread block, this step's parent node included, is below this value.
+   *
+   * - 0 (default of cuvsCagraSearchParamsCreate): automatic. The search currently adds no
+   *   stepping stones for it.
+   * - Above 0, for example 4: the gate described above; stepping stones.
+   * - Below 0: never; no stepping stones, whatever an automatic choice would be.
+   *
+   * A value that is not a number is rejected.
+   *
+   * Stepping stones help filters whose passing rows are scattered over the graph, such as filters
+   * that pass a few percent of the rows spread uniformly, where the gate is open in nearly every
+   * step and the search reaches a given recall in fewer iterations. They cost time on filters whose
+   * passing rows are clustered: such a search adds few stones, and a gate above 0 runs a kernel
+   * with the code of the stepping stones, which is slower than the kernel without it. Measured at
+   * graph degree 32 and recall 0.95, a gate of 4 searched about 2.1, 1.4 and 1.2 times as many
+   * queries per second as 0 under filters that pass 2%, 4% and 8% of the rows at random, and about
+   * 3% to 5% fewer under clustered and partly clustered filters that pass about 4% of the rows;
+   * hence no stepping stones by default.
+   *
+   * The value is used in steps of 1/16. See
+   * cuvs::neighbors::cagra::search_params::two_hop_stone_gate for the details.
+   */
+  float two_hop_stone_gate;
 };
 
 typedef struct cuvsCagraSearchParams* cuvsCagraSearchParams_t;
@@ -693,6 +728,9 @@ typedef struct cuvsCagraSearchParams* cuvsCagraSearchParams_t;
 
 /** @brief Defined when cuvsCagraSearchParams has `two_hop_bridges`. */
 #define CUVS_CAGRA_HAS_TWO_HOP_BRIDGES 1
+
+/** @brief Defined when cuvsCagraSearchParams has `two_hop_stone_gate`. */
+#define CUVS_CAGRA_HAS_TWO_HOP_STONE_GATE 1
 
 /** `two_hop_bridges` value with which CUVS_CAGRA_FILTER_PASSING_TWO_HOP follows every bridge. */
 #define CUVS_CAGRA_TWO_HOP_EVERY_BRIDGE 0xFFFFFFFFu

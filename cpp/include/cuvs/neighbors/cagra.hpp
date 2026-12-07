@@ -80,19 +80,24 @@ inline constexpr uint32_t kTraversalInt8ConstantNorm = 1u;
  * passes the filter, and a filtered-out node can be selected as a parent node. Filtered-out nodes
  * are removed from the search results. The MULTI_CTA algorithm increases `itopk_size` according to
  * `filtering_rate` to compensate for the filtered-out nodes in the itopk list.
- * - `PASSING_TWO_HOP`: The distance is computed only for nodes that pass the filter, and only
- * these nodes enter the itopk list and are selected as parent nodes. The child nodes of a parent
- * node are its neighbors that pass the filter and, for neighbors that are filtered out (bridges),
- * the neighbors of the bridge that pass the filter, up to the child capacity of the result buffer
- * (about `graph_degree` nodes). `search_params::two_hop_bridges` sets how many bridges of a parent
- * node are followed. By default these are the ones nearest to the query, as many as the share of
- * rows that pass the filter calls for, when that share is known: from each query's bitset, or, on
- * an index with source indices and for other filters, from the filtering rate of the search.
- * Otherwise, and with a `thread_block_size` below the graph degree, every bridge is followed (see
- * the description of `two_hop_bridges`). The initial random seed nodes are random nodes that pass
- * the filter, each the nearest of up to `num_random_samplings` such nodes. `itopk_size` is not
- * increased according to `filtering_rate`, and the filtering rate of a `filtering::bitset_filter`
- * is not computed.
+ * - `PASSING_TWO_HOP`: The distance is computed only for nodes that pass the filter, and only these
+ * nodes enter the itopk list and are selected as parent nodes, apart from the stepping stones
+ * below. The child nodes of a parent node are its neighbors that pass the filter and, for neighbors
+ * that are filtered out (bridges), the neighbors of the bridge that pass the filter, up to the
+ * child capacity of the result buffer (about `graph_degree` nodes). How many bridges of a parent
+ * node are followed is set by `search_params::two_hop_bridges`. By default these are the ones
+ * nearest to the query, as many as the share of rows that pass the filter calls for, when that
+ * share is known: from each query's bitset, or, on an index with source indices and for other
+ * filters, from the filtering rate of the search. Otherwise, and with a `thread_block_size` below
+ * the graph degree, every bridge is followed (see the description of `two_hop_bridges`). A step
+ * that follows the nearest bridges can also put the nearest one into the itopk list as a stepping
+ * stone, which can be selected as a parent node and is never returned
+ * (see `search_params::two_hop_stone_gate`). With the default gate, 0 (automatic), the search adds
+ * no stepping stones; they help filters whose passing rows are scattered over the graph and cost
+ * time on filters whose passing rows are clustered. The initial random seed nodes are random nodes
+ * that pass the filter, each the nearest of up to `num_random_samplings` such nodes. The search
+ * does not increase `itopk_size` according to `filtering_rate`, and does not compute the filtering
+ * rate of a `filtering::bitset_filter`.
  *
  * `PASSING_TWO_HOP` is intended for filters that pass a small fraction of the dataset, where
  * `SCORE_ALL` computes most distances for nodes that are filtered out. The search only moves
@@ -111,7 +116,10 @@ inline constexpr uint32_t kTraversalInt8ConstantNorm = 1u;
  * spread uniformly over the dataset. The estimate costs one small kernel and one synchronization
  * of the stream per search call, as counting the bits of the bitset for `filtering_rate` does.
  * Other filter types, and bitsets without standard 32-bit packing, use `SCORE_ALL`. `AUTO` cannot
- * be combined with `search_params::query_bitsets`.
+ * be combined with `search_params::query_bitsets`. `AUTO` does not depend on the stepping-stone
+ * gate, `search_params::two_hop_stone_gate`: it uses `SCORE_ALL` for filters whose passing rows
+ * are spread uniformly, also those that stepping stones help, and applies a gate above 0 only to
+ * the clustered filters for which it uses `PASSING_TWO_HOP`.
  *
  * Only the MULTI_CTA search algorithm implements `PASSING_TWO_HOP`. Multi-partition search always
  * uses `SCORE_ALL`.
@@ -272,6 +280,51 @@ struct search_params : cuvs::neighbors::search_params {
    * per process. The other filter expansion modes and search algorithms ignore this value.
    */
   uint32_t two_hop_bridges = 0;
+
+  /**
+   * PASSING_TWO_HOP: stepping stones, which carry the search across rows that are filtered out.
+   *
+   * When the search follows only the bridges nearest to the query (a `two_hop_bridges` value below
+   * the graph degree d, or the automatic number when it is below d), a step can also put the
+   * nearest bridge of its parent node into the itopk list, as it puts a child node there: a
+   * stepping stone. A stone is filtered out, but it is sorted with the other nodes and can be
+   * selected as a parent node, whose passing neighbors and nearest bridges are followed as for any
+   * parent node. A stone is removed from the itopk list after its expansion, and the search never
+   * returns one. A search that follows every bridge adds no stones; at graph degree 32 the
+   * automatic number follows every bridge for a filter that passes less than about 1.1% of the
+   * rows.
+   *
+   * A step adds at most one stone, and only while the mean number of neighbors that pass the filter
+   * per parent node of its thread block, this step's parent node included, is below this value.
+   * With a share `p` of the rows passing the filter, spread uniformly, a parent node has about
+   * `d * p` passing neighbors; a filter whose passing rows are close to each other in the graph
+   * gives a parent node more of them, and its search then adds few stones or none.
+   *
+   *   - 0 (default): automatic. The search currently adds no stepping stones for it.
+   *   - Above 0, for example 4: the gate described above; stepping stones.
+   *   - Below 0: never; no stepping stones, whatever an automatic choice would be.
+   *
+   * A value that is not a number is rejected.
+   *
+   * Stepping stones help filters whose passing rows are scattered over the graph, such as filters
+   * that pass a few percent of the rows spread uniformly: a parent node has about one passing
+   * neighbor or fewer, the gate is open in nearly every step, and the search reaches a given recall
+   * in fewer iterations. They cost time on filters whose passing rows are clustered or partly
+   * clustered: such a search adds few stones, or stones that add little recall, and a gate above 0
+   * runs a kernel with the code of the stepping stones, which is slower than the kernel without it.
+   * Measured at graph degree 32 and recall 0.95, a gate of 4 searched about 2.1, 1.4 and 1.2 times
+   * as many queries per second as 0 under filters that pass 2%, 4% and 8% of the rows at random,
+   * and about 3% to 5% fewer under clustered and partly clustered filters that pass about 4% of the
+   * rows; hence no stepping stones by default. `filter_expansion_mode::AUTO` is not changed by this
+   * value: it uses `SCORE_ALL` for filters whose passing rows are spread uniformly, and a gate
+   * above 0 applies only to the clustered filters for which it uses `PASSING_TWO_HOP`. To use
+   * stepping stones, set `PASSING_TWO_HOP`.
+   *
+   * The value is used in steps of 1/16, and with a value above the graph degree the gate is always
+   * open. Stepping stones take 8 bytes of shared memory per thread block. The other filter
+   * expansion modes and search algorithms otherwise ignore this value.
+   */
+  float two_hop_stone_gate = 0.0f;
 
   /**
    * Per-query filter bitsets for MULTI_CTA search. Not used when null (default).

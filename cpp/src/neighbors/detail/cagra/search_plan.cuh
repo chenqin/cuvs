@@ -23,6 +23,7 @@
 #include <raft/util/pow2_utils.cuh>
 
 #include <algorithm>
+#include <cmath>
 #include <optional>
 #include <tuple>
 #include <variant>
@@ -466,6 +467,10 @@ struct search_plan_impl : public search_plan_impl_base {
         filter_expansion != filter_expansion_mode::PASSING_TWO_HOP) {
       error_message += "An invalid filter expansion mode has been given: " +
                        std::to_string(static_cast<int>(filter_expansion)) + "";
+    }
+    if (std::isnan(two_hop_stone_gate)) {
+      // 0: automatic, above 0: the gate, below 0: no stepping stones.
+      error_message += "`two_hop_stone_gate` must be a number, not NaN.";
     }
     if (query_bitsets != nullptr && algo != search_algo::MULTI_CTA) {
       // Only the MULTI_CTA kernel reads query_bitsets. The other kernels would apply the bitset

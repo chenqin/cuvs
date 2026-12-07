@@ -26,14 +26,15 @@
 #include <unordered_map>
 #include <utility>
 
-// The small multi-CTA entry points (search_multi_cta_small_score_all and
-// search_multi_cta_small_two_hop) have a resident variant, linked with a lower register cap
-// (kSmallResidentMaxRegisters, search_multi_cta_entry_points.hpp) so that a multiprocessor holds
-// more of its thread blocks. select_and_run() launches it instead of the default variant only when
-// it runs the grid in fewer waves of thread blocks; otherwise the default variant's higher register
-// cap, which spills less, is faster. On GPUs whose thread or shared memory limits already bind at
-// the default cap (multiprocessors of 1,536 threads, compute capability 8.6, 8.9 and 12.0) the
-// resident variant cannot hold more blocks, and it is never linked.
+// The small multi-CTA entry points (search_multi_cta_small_score_all,
+// search_multi_cta_small_two_hop and search_multi_cta_small_stones) have a resident variant, linked
+// with a lower register cap (kSmallResidentMaxRegisters, search_multi_cta_entry_points.hpp) so that
+// a multiprocessor holds more of its thread blocks. select_and_run() launches it instead of the
+// default variant only when it runs the grid in fewer waves of thread blocks; otherwise the default
+// variant's higher register cap, which spills less, is faster. On GPUs whose thread or shared
+// memory limits already bind at the default cap (multiprocessors of 1,536 threads, compute
+// capability 8.6, 8.9 and 12.0) the resident variant cannot hold more blocks, and it is never
+// linked.
 //
 // The caches below are per thread. They assume that a thread keeps the CUDA context it uses for a
 // device, so that the number of multiprocessors it sees (which a CUDA MPS client can limit) stays
@@ -50,13 +51,14 @@ inline constexpr std::uint32_t kResidentVariantMaxSmem = 48 * 1024;
 
 /**
  * Whether the launcher may select the resident variant of the small entry point of a traversal
- * (PASSING_TWO_HOP when `two_hop`, otherwise SCORE_ALL): not when the environment sets a register
+ * (PASSING_TWO_HOP when `two_hop`, with stepping stones when `stones` as well, otherwise
+ * SCORE_ALL): not when the environment sets a register
  * cap for that entry point (-maxrregcount in CUVS_CAGRA_JIT_LINK_OPTIONS,
  * CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta, CUVS_CAGRA_JIT_LINK_OPTIONS_search_multi_cta_small
  * or its own CUVS_CAGRA_JIT_LINK_OPTIONS_<entry point>), which then applies to every launch of it,
  * and not when CUVS_CAGRA_MULTI_CTA_RESIDENT_VARIANT is set to 0. Read once per process.
  */
-inline bool resident_variant_enabled(bool two_hop)
+inline bool resident_variant_enabled(bool two_hop, bool stones = false)
 {
   auto sets_cap = [](const std::string& name) {
     const char* options = std::getenv(name.c_str());
@@ -72,13 +74,16 @@ inline bool resident_variant_enabled(bool two_hop)
     }
     return true;
   }();
-  auto own_sets_cap = [sets_cap](bool traversal_two_hop) {
-    return sets_cap("CUVS_CAGRA_JIT_LINK_OPTIONS_" +
-                    std::string(multi_cta_entry_point(/*small=*/true, traversal_two_hop)));
+  auto own_sets_cap = [sets_cap](bool traversal_two_hop, bool traversal_stones) {
+    return sets_cap(
+      "CUVS_CAGRA_JIT_LINK_OPTIONS_" +
+      std::string(multi_cta_entry_point(/*small=*/true, traversal_two_hop, traversal_stones)));
   };
-  static const bool enabled_score_all = enabled && !own_sets_cap(false);
-  static const bool enabled_two_hop   = enabled && !own_sets_cap(true);
-  return two_hop ? enabled_two_hop : enabled_score_all;
+  static const bool enabled_score_all = enabled && !own_sets_cap(false, false);
+  static const bool enabled_two_hop   = enabled && !own_sets_cap(true, false);
+  static const bool enabled_stones    = enabled && !own_sets_cap(true, true);
+  if (!two_hop) { return enabled_score_all; }
+  return stones ? enabled_stones : enabled_two_hop;
 }
 
 /** The limits of a device's multiprocessors that do not depend on a kernel's registers. */
