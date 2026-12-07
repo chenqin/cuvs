@@ -43,8 +43,9 @@ inline constexpr std::uint32_t kCagraFilterNearestBridges =
 /// follows b bridges reaches about E(b) = d p + b d p (1 - p) passing rows, and E(b) reaches
 /// kTwoHopTargetReach at b = (kTwoHopTargetReach - d p) / (d p (1 - p)). The automatic number of
 /// bridges is the multiple of kTwoHopBridgeStep nearest to that b, at least kTwoHopBridgeStep and
-/// at most d (every bridge). The step keeps queries whose pass rates are close at the same number:
-/// a batch whose walks follow different numbers of bridges runs at the pace of its slowest walks.
+/// at most d (every bridge). The step keeps queries whose pass rates are close at the same number,
+/// so that the thread blocks of a launch do similar work. Both constants were fitted at graph
+/// degree 32.
 inline constexpr float kTwoHopTargetReach        = 10.5f;
 inline constexpr std::uint32_t kTwoHopBridgeStep = 8;
 
@@ -69,6 +70,62 @@ __host__ __device__ inline std::uint32_t two_hop_bridge_count(float pass_rate,
     }
   }
   return count < graph_degree ? count : graph_degree;
+}
+
+/// kCagraFilterBridgeCountFromBitset: every thread block of a query estimates the share of rows
+/// that pass the query's filter from the set bits of up to kTwoHopSampleWords 32-bit words of the
+/// query's bitset: every word of a bitset of at most kTwoHopSampleWords words, otherwise words at
+/// evenly spaced positions. All thread blocks of a query read the same words, so they follow the
+/// same number of bridges. The functions below give those words; the tests use them too.
+inline constexpr std::uint32_t kTwoHopSampleWords = 512;
+
+/// The number of words read from a bitset of `num_words` words.
+__host__ __device__ __forceinline__ std::uint32_t two_hop_sample_count(std::uint32_t num_words)
+{
+  return num_words < kTwoHopSampleWords ? num_words : kTwoHopSampleWords;
+}
+
+/// The position of the `i`-th word read from a bitset of `num_words` words.
+__host__ __device__ __forceinline__ std::uint32_t two_hop_sample_position(std::uint32_t i,
+                                                                          std::uint32_t num_words)
+{
+  return num_words <= kTwoHopSampleWords
+           ? i
+           : static_cast<std::uint32_t>((static_cast<std::uint64_t>(i) * num_words) /
+                                        kTwoHopSampleWords);
+}
+
+/// `word`, read at position `w` of the bitset of `num_rows` rows (`num_words` words), without its
+/// bits past the last row. Only the last word of a bitset whose number of rows is not a multiple of
+/// 32 has such bits, and it is read only from a bitset of at most kTwoHopSampleWords words.
+__host__ __device__ __forceinline__ std::uint32_t two_hop_sample_masked(std::uint32_t word,
+                                                                        std::uint32_t w,
+                                                                        std::uint32_t num_words,
+                                                                        std::uint64_t num_rows)
+{
+  if (w + 1 == num_words && (num_rows & 31) != 0) {
+    word &= (1u << static_cast<std::uint32_t>(num_rows & 31)) - 1u;
+  }
+  return word;
+}
+
+/// The number of rows that the words read from a bitset of `num_rows` rows cover. The estimated
+/// share of rows that pass is the number of set bits in those words divided by this number.
+__host__ __device__ __forceinline__ std::uint64_t two_hop_sample_rows(std::uint64_t num_rows)
+{
+  return (num_rows + 31) / 32 <= kTwoHopSampleWords ? num_rows
+                                                    : std::uint64_t{kTwoHopSampleWords} * 32;
+}
+
+/// Host: the smallest thread block of a search. A PASSING_TWO_HOP search that follows only the
+/// nearest bridges (`two_hop_bridges` below the graph degree) ranks the bridges of a parent node
+/// with one thread per graph entry, so its thread block has at least `graph_degree` threads. 0 for
+/// other searches.
+inline std::uint32_t two_hop_min_block_size(bool passing_two_hop,
+                                            std::uint32_t two_hop_bridges,
+                                            std::uint32_t graph_degree)
+{
+  return passing_two_hop && two_hop_bridges < graph_degree ? graph_degree : 0;
 }
 
 /// Device payload for linked CAGRA sample filters plus query offset for wrapped filters.

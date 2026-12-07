@@ -173,13 +173,21 @@ pub enum FilterExpansion {
     /// Passing two-hop -- the distance is computed only for nodes that pass
     /// the filter, and only these nodes enter the itopk list and are selected
     /// as parent nodes. The child nodes of a parent node are its neighbors
-    /// that pass the filter and, for each neighbor that is filtered out (a
-    /// bridge), the neighbors of the bridge that pass the filter, up to the
+    /// that pass the filter and, for neighbors that are filtered out
+    /// (bridges), the neighbors of the bridge that pass the filter, up to the
     /// child capacity of the result buffer (about `graph_degree` nodes). The
-    /// initial random seed nodes are random nodes that pass the filter, each
-    /// the nearest of up to `num_random_samplings` such nodes. `itopk_size` is not
-    /// increased according to `filtering_rate`, and the filtering rate of the
-    /// filter is not computed.
+    /// search follows the bridges nearest to the query, as many as the share
+    /// of rows that pass the filter calls for, when that share is known: from
+    /// each query's bitset, or, on an index with source indices, from
+    /// `filtering_rate`. Otherwise, and with a `thread_block_size` below the
+    /// graph degree, it follows every bridge (see `two_hop_bridges` of
+    /// `cuvsCagraSearchParams`). `SearchParams` does not expose
+    /// `two_hop_bridges` yet, so the search always uses its default, 0
+    /// (automatic). The initial random seed nodes are random nodes that pass
+    /// the filter, each the nearest of up to `num_random_samplings` such
+    /// nodes.
+    /// `itopk_size` is not increased according to `filtering_rate`, and the
+    /// filtering rate of the filter is not computed.
     PassingTwoHop,
 }
 

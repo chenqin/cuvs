@@ -342,16 +342,19 @@ def test_cagra_filter_search_params():
     assert search_params.filtering_rate == 0
     assert search_params.filter_expansion == "score_all"
     assert search_params.query_bitsets == 0
+    assert search_params.two_hop_bridges == 0
 
     query_bitsets = cp.zeros(4, dtype=cp.uint64)
     search_params = cagra.SearchParams(
         filtering_rate=0.9,
         filter_expansion="passing_two_hop",
         query_bitsets=query_bitsets,
+        two_hop_bridges=8,
     )
     assert np.isclose(search_params.filtering_rate, 0.9)
     assert search_params.filter_expansion == "passing_two_hop"
     assert search_params.query_bitsets == query_bitsets.data.ptr
+    assert search_params.two_hop_bridges == 8
 
     # The parameters keep the pointer array alive
     query_bitsets_ref = weakref.ref(query_bitsets)

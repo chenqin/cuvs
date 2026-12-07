@@ -453,6 +453,19 @@ inline float bitset_filtering_rate(
 }
 
 /**
+ * Set `params.two_hop_bridges` to the number of bridges the search is planned with (see
+ * detail::planned_two_hop_bridges), after the filter type has fixed `params.filter_expansion` and
+ * `params.filtering_rate`. `bitset_words`: the kernel reads the words of the filter's bitset or of
+ * `params.query_bitsets`.
+ */
+template <typename IndexT>
+void plan_two_hop_bridges(search_params& params, const IndexT& idx, bool bitset_words)
+{
+  params.two_hop_bridges = detail::planned_two_hop_bridges(
+    params, idx.graph_degree(), bitset_words, idx.source_indices().has_value());
+}
+
+/**
  * Resolve `params.algo` for a filtered search that uses PASSING_TWO_HOP or `query_bitsets`, which
  * are implemented by the MULTI_CTA search algorithm only.
  *
@@ -529,8 +542,10 @@ void search(raft::resources const& res,
     resolve_filtered_search_algo(params_copy);
     if (params_copy.filtering_rate < 0.0) {
       if (params_copy.filter_expansion == filter_expansion_mode::PASSING_TWO_HOP) {
-        // PASSING_TWO_HOP does not use the filtering rate (itopk_size is increased by it only
-        // for SCORE_ALL), so the bits of the filter are not counted.
+        // PASSING_TWO_HOP does not need the filtering rate (itopk_size is increased by it only
+        // for SCORE_ALL), so the bits of the filter are not counted. Its automatic number of
+        // bridges reads the bitset instead, or follows every bridge on an index with source
+        // indices.
         params_copy.filtering_rate = 0.0;
       } else {
         RAFT_EXPECTS(params.query_bitsets == nullptr,
@@ -540,6 +555,13 @@ void search(raft::resources const& res,
           res, {static_cast<int64_t>(idx.dataset().n_rows())}, {sample_filter.bitset_view_});
       }
     }
+    // The kernel reads the words of the bitset with standard 32-bit packing, as in
+    // set_multi_cta_filter_flags.
+    const auto& bitset      = sample_filter.bitset_view_;
+    const bool bitset_words = params_copy.query_bitsets != nullptr ||
+                              (bitset.data() != nullptr && (bitset.get_original_nbits() == 0 ||
+                                                            bitset.get_original_nbits() == 32));
+    plan_two_hop_bridges(params_copy, idx, bitset_words);
     auto sample_filter_copy = sample_filter;
     return search_with_filtering<T, IdxT, decltype(sample_filter_copy), OutputIdxT, DatasetViewT>(
       res, params_copy, idx, queries, neighbors, distances, sample_filter_copy);
@@ -561,6 +583,7 @@ void search(raft::resources const& res,
                    "bloom_filter must carry a valid cuvs::core::bloom_filter handle.");
       params_copy.filtering_rate = bloom_filter_obj->estimate_filtering_rate();
     }
+    plan_two_hop_bridges(params_copy, idx, false);
     auto sample_filter_copy = sample_filter;
     return search_with_filtering<T, IdxT, decltype(sample_filter_copy), OutputIdxT>(
       res, params_copy, idx, queries, neighbors, distances, sample_filter_copy);
@@ -584,6 +607,7 @@ void search(raft::resources const& res,
     if (params.filtering_rate < 0.0f) {
       params_copy.filtering_rate = sample_filter.filtering_rate();
     }
+    plan_two_hop_bridges(params_copy, idx, false);
     auto sample_filter_copy = sample_filter;
     return search_with_filtering<T, IdxT, decltype(sample_filter_copy), OutputIdxT, DatasetViewT>(
       res, params_copy, idx, queries, neighbors, distances, sample_filter_copy);
@@ -607,6 +631,7 @@ void search(raft::resources const& res,
           : std::min(std::max(sample_filter.filtering_rate, min_filtering_rate),
                      max_filtering_rate);
     }
+    plan_two_hop_bridges(params_copy, idx, false);
     auto sample_filter_copy = sample_filter;
     return search_with_filtering<T, IdxT, decltype(sample_filter_copy), OutputIdxT, DatasetViewT>(
       res, params_copy, idx, queries, neighbors, distances, sample_filter_copy);

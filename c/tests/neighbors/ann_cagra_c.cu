@@ -19,9 +19,11 @@
 #include <cstring>
 #include <cuvs/neighbors/cagra.h>
 #include <cuvs/neighbors/hnsw.h>
+#include <random>
 #include <string>
 #include <type_traits>
 #include <unistd.h>
+#include <vector>
 
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
@@ -1085,10 +1087,12 @@ TEST(CagraC, BuildSearchFilterExpansionAndQueryBitsets)
   search_params->filter_expansion = CUVS_CAGRA_FILTER_PASSING_TWO_HOP;
   ASSERT_EQ(search(search_params), CUVS_SUCCESS);
   expect_filtered_results();
-  // Following only the bridge nearest to the query finds them too.
-  search_params->two_hop_bridges = 1;
-  ASSERT_EQ(search(search_params), CUVS_SUCCESS);
-  expect_filtered_results();
+  // Following only the bridge nearest to the query, or every bridge, finds them too.
+  for (uint32_t bridges : {1u, static_cast<uint32_t>(CUVS_CAGRA_TWO_HOP_EVERY_BRIDGE)}) {
+    search_params->two_hop_bridges = bridges;
+    ASSERT_EQ(search(search_params), CUVS_SUCCESS);
+    expect_filtered_results();
+  }
   search_params->two_hop_bridges = 0;
 
   // One bitset per query: rows 1 and 2 pass for queries 0 and 1, rows 0 and 3 pass for query 2,
@@ -1126,6 +1130,131 @@ TEST(CagraC, BuildSearchFilterExpansionAndQueryBitsets)
   ASSERT_EQ(search(search_params), CUVS_ERROR);
 
   // de-allocate index and res
+  free_tensor(queries_tensor);
+  free_tensor(neighbors_tensor);
+  free_tensor(distances_tensor);
+  free_tensor(filter_tensor);
+  cuvsCagraSearchParamsDestroy(search_params);
+  cuvsDatasetDestroy(dataset_view);
+  cuvsDatasetDestroy(padded_dataset_owner);
+  cuvsCagraIndexParamsDestroy(build_params);
+  cuvsCagraIndexDestroy(index);
+  cuvsResourcesDestroy(res);
+}
+
+// `two_hop_bridges` of cuvsCagraSearchParams reaches the search. The rows are 100 clusters of
+// 100 rows so wide that they overlap, so the graph is connected and which rows a search reaches
+// depends on how many bridges it follows; the filter passes 1% of the rows, spread uniformly.
+// With one thread block per query (itopk_size 32) and that filter, the search is repeatable: the
+// same parameters return the same neighbors, and following only the bridge nearest to the query
+// returns other neighbors than following every bridge. If the value did not reach the search,
+// both searches would follow the automatic number of bridges and return the same neighbors.
+TEST(CagraC, TwoHopBridgesReachTheSearch)
+{
+  cuvsResources_t res;
+  cuvsResourcesCreate(&res);
+  cudaStream_t stream;
+  cuvsStreamGet(res, &stream);
+
+  constexpr int64_t n_rows = 10000, dim = 16, per_cluster = 100, n_queries = 32, k = 10;
+  constexpr int64_t n_clusters = n_rows / per_cluster;
+  std::mt19937 gen(1234);
+  std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+  std::normal_distribution<float> noise(0.0f, 1.0f);
+  std::vector<float> centers(n_clusters * dim);
+  for (auto& x : centers) {
+    x = uniform(gen);
+  }
+  std::vector<float> rows(n_rows * dim);
+  for (int64_t i = 0; i < n_rows; i++) {
+    for (int64_t d = 0; d < dim; d++) {
+      rows[i * dim + d] = centers[(i / per_cluster) * dim + d] + noise(gen);
+    }
+  }
+  std::vector<float> host_queries(n_queries * dim);
+  for (int64_t q = 0; q < n_queries; q++) {
+    const int64_t c = gen() % n_clusters;
+    for (int64_t d = 0; d < dim; d++) {
+      host_queries[q * dim + d] = centers[c * dim + d] + noise(gen);
+    }
+  }
+  std::vector<uint32_t> words((n_rows + 31) / 32, 0u);
+  for (int64_t i = 0; i < n_rows; i++) {
+    if (gen() % 100 == 0) { words[i / 32] |= 1u << (i % 32); }
+  }
+
+  DLManagedTensor dataset_tensor{};
+  dataset_tensor.dl_tensor.data               = rows.data();
+  dataset_tensor.dl_tensor.device.device_type = kDLCPU;
+  dataset_tensor.dl_tensor.ndim               = 2;
+  dataset_tensor.dl_tensor.dtype.code         = kDLFloat;
+  dataset_tensor.dl_tensor.dtype.bits         = 32;
+  dataset_tensor.dl_tensor.dtype.lanes        = 1;
+  int64_t dataset_shape[2]                    = {n_rows, dim};
+  dataset_tensor.dl_tensor.shape              = dataset_shape;
+  dataset_tensor.dl_tensor.strides            = nullptr;
+
+  // Graph degree 32, built with NN-descent, as in the C++ tests of two_hop_bridges.
+  cuvsCagraIndex_t index;
+  cuvsCagraIndexCreate(&index);
+  cuvsCagraIndexParams_t build_params;
+  cuvsCagraIndexParamsCreate(&build_params);
+  set_small_dataset_build_params(build_params);
+  build_params->graph_degree              = 32;
+  build_params->intermediate_graph_degree = 64;
+  cuvsDataset_t dataset_view;
+  ASSERT_EQ(cuvsDatasetMakeStandardView(res, &dataset_tensor, &dataset_view), CUVS_SUCCESS);
+  ASSERT_EQ(cuvsCagraBuild(res, build_params, dataset_view, index), CUVS_SUCCESS);
+  cuvsDataset_t padded_dataset_owner;
+  ASSERT_EQ(cuvsDatasetMakePadded(
+              res, &dataset_tensor, CUVS_DATASET_MEM_TYPE_DEVICE, &padded_dataset_owner),
+            CUVS_SUCCESS);
+  ASSERT_EQ(cuvsCagraUpdateDataset(res, padded_dataset_owner, index), CUVS_SUCCESS);
+
+  rmm::device_uvector<float> queries_d(n_queries * dim, stream);
+  raft::copy(queries_d.data(), host_queries.data(), n_queries * dim, stream);
+  rmm::device_uvector<uint32_t> neighbors_d(n_queries * k, stream);
+  rmm::device_uvector<float> distances_d(n_queries * k, stream);
+  rmm::device_uvector<uint32_t> filter_d(words.size(), stream);
+  raft::copy(filter_d.data(), words.data(), words.size(), stream);
+  auto queries_tensor   = make_device_matrix_tensor(queries_d.data(), n_queries, dim);
+  auto neighbors_tensor = make_device_matrix_tensor(neighbors_d.data(), n_queries, k);
+  auto distances_tensor = make_device_matrix_tensor(distances_d.data(), n_queries, k);
+  auto filter_tensor =
+    make_device_vector_tensor(filter_d.data(), static_cast<int64_t>(words.size()));
+  cuvsFilter prefilter{.addr = (uintptr_t)&filter_tensor, .type = BITSET};
+
+  cuvsCagraSearchParams_t search_params;
+  cuvsCagraSearchParamsCreate(&search_params);
+  search_params->algo             = MULTI_CTA;
+  search_params->filter_expansion = CUVS_CAGRA_FILTER_PASSING_TWO_HOP;
+  search_params->itopk_size       = 32;
+  search_params->max_iterations   = 20;
+  auto search = [&](uint32_t bridges) {
+    search_params->two_hop_bridges = bridges;
+    EXPECT_EQ(cuvsCagraSearch(res,
+                              search_params,
+                              index,
+                              &queries_tensor,
+                              &neighbors_tensor,
+                              &distances_tensor,
+                              prefilter),
+              CUVS_SUCCESS);
+    std::vector<uint32_t> found(n_queries * k);
+    raft::copy(found.data(), neighbors_d.data(), found.size(), stream);
+    cuvsStreamSync(res);
+    return found;
+  };
+  const auto one_bridge   = search(1);
+  const auto every_bridge = search(CUVS_CAGRA_TWO_HOP_EVERY_BRIDGE);
+  EXPECT_EQ(search(1), one_bridge);
+  EXPECT_EQ(search(CUVS_CAGRA_TWO_HOP_EVERY_BRIDGE), every_bridge);
+  EXPECT_NE(one_bridge, every_bridge);
+  for (uint32_t row : every_bridge) {
+    EXPECT_TRUE(row == 0xffffffffu || (row < n_rows && ((words[row / 32] >> (row % 32)) & 1u)))
+      << "returned row " << row;
+  }
+
   free_tensor(queries_tensor);
   free_tensor(neighbors_tensor);
   free_tensor(distances_tensor);

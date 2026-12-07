@@ -88,7 +88,7 @@ _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:77
 ### SCORE_ALL
 
 ```java
-SCORE_ALL(0), /** * The distance is computed only for nodes that pass the filter, and only * these nodes enter the itopk list and are selected as parent nodes. The * child nodes of a parent node are its neighbors that pass the filter and, * for each neighbor that is filtered out (a bridge), the neighbors of the * bridge that pass the filter, up to the child capacity of the result * buffer (about the graph degree). The initial random seed nodes are random * nodes that pass the filter, each the nearest of up to as many such nodes * as the number of random samplings (see * {@link Builder#withNumRandomSamplings(int)}). The itopk size is not * increased according to the filtering rate, and the filtering rate of the * prefilter is not computed. */ PASSING_TWO_HOP(1)
+SCORE_ALL(0), /** * The distance is computed only for nodes that pass the filter, and only * these nodes enter the itopk list and are selected as parent nodes. The * child nodes of a parent node are its neighbors that pass the filter and, * for neighbors that are filtered out (bridges), the neighbors of the * bridge that pass the filter, up to the child capacity of the result * buffer (about the graph degree). The search follows the bridges nearest * to the query, as many as the share of rows that pass the filter calls * for when that share is known: from the bitset of each query (the * prefilter, or the entry of the query in the query bitsets), or, on an * index with source indices, from the filtering rate when it is greater * than 0. Otherwise, and with a thread block size below the graph degree, * it follows every bridge (see {@code two_hop_bridges} of * {@code cuvsCagraSearchParams}). These parameters do not expose * two_hop_bridges yet, so the search always uses its default, 0, the * automatic number. The initial random seed nodes are random nodes that * pass the filter, each the nearest of up to as many such nodes as the * number of random samplings (see * {@link Builder#withNumRandomSamplings(int)}). The itopk size is not * increased according to the filtering rate, and the filtering rate of the * prefilter is not computed. */ PASSING_TWO_HOP(1)
 ```
 
 The distance is computed for every neighbor of a parent node, whether or
@@ -108,16 +108,25 @@ PASSING_TWO_HOP(1)
 The distance is computed only for nodes that pass the filter, and only
 these nodes enter the itopk list and are selected as parent nodes. The
 child nodes of a parent node are its neighbors that pass the filter and,
-for each neighbor that is filtered out (a bridge), the neighbors of the
+for neighbors that are filtered out (bridges), the neighbors of the
 bridge that pass the filter, up to the child capacity of the result
-buffer (about the graph degree). The initial random seed nodes are random
-nodes that pass the filter, each the nearest of up to as many such nodes
-as the number of random samplings (see
+buffer (about the graph degree). The search follows the bridges nearest
+to the query, as many as the share of rows that pass the filter calls
+for when that share is known: from the bitset of each query (the
+prefilter, or the entry of the query in the query bitsets), or, on an
+index with source indices, from the filtering rate when it is greater
+than 0. Otherwise, and with a thread block size below the graph degree,
+it follows every bridge (see `two_hop_bridges` of
+`cuvsCagraSearchParams`). These parameters do not expose
+two_hop_bridges yet, so the search always uses its default, 0, the
+automatic number. The initial random seed nodes are random nodes that
+pass the filter, each the nearest of up to as many such nodes as the
+number of random samplings (see
 `Builder#withNumRandomSamplings(int)`). The itopk size is not
 increased according to the filtering rate, and the filtering rate of the
 prefilter is not computed.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:130`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:139`_
 
 ### getMaxQueries
 
@@ -131,7 +140,7 @@ Gets the maximum number of queries to search at the same time (batch size).
 
 the maximum number of queries
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:210`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:219`_
 
 ### getITopKSize
 
@@ -145,7 +154,7 @@ Gets the number of intermediate search results retained during the search.
 
 the number of intermediate search results
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:219`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:228`_
 
 ### getMaxIterations
 
@@ -159,7 +168,7 @@ Gets the upper limit of search iterations.
 
 the upper limit value
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:228`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:237`_
 
 ### getTeamSize
 
@@ -173,7 +182,7 @@ Gets the number of threads used to calculate a single distance.
 
 the number of threads configured
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:237`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:246`_
 
 ### getSearchWidth
 
@@ -188,7 +197,7 @@ in each iteration.
 
 the number of graph nodes
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:247`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:256`_
 
 ### getMinIterations
 
@@ -202,7 +211,7 @@ Gets the lower limit of search iterations.
 
 the lower limit value
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:256`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:265`_
 
 ### getThreadBlockSize
 
@@ -216,7 +225,7 @@ Gets the thread block size.
 
 the thread block size
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:265`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:274`_
 
 ### getHashmapMinBitlen
 
@@ -230,7 +239,7 @@ Gets the lower limit of hash map bit length.
 
 the lower limit value
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:274`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:283`_
 
 ### getNumRandomSamplings
 
@@ -244,7 +253,7 @@ Gets the number of iterations of initial random seed node selection.
 
 the number of iterations
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:283`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:292`_
 
 ### getHashMapMaxFillRate
 
@@ -258,7 +267,7 @@ Gets the upper limit of hash map fill rate.
 
 the upper limit of hash map fill rate
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:292`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:301`_
 
 ### getRandXORMask
 
@@ -272,7 +281,7 @@ Gets the bit mask used for initial random seed node selection.
 
 the bit mask value
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:301`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:310`_
 
 ### getCagraSearchAlgo
 
@@ -286,7 +295,7 @@ Gets which search implementation is configured.
 
 the configured `SearchAlgo`
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:310`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:319`_
 
 ### getHashMapMode
 
@@ -300,7 +309,7 @@ Gets the hash map mode configured.
 
 the configured `HashMapMode`
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:319`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:328`_
 
 ### getFilteringRate
 
@@ -314,7 +323,7 @@ Gets the rate of nodes to be filtered-out, when filtering is used.
 
 the filtering rate, or 0 when it is automatically calculated
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:328`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:337`_
 
 ### getFilterExpansion
 
@@ -328,7 +337,7 @@ Gets how a filtered search traverses the graph.
 
 the configured `FilterExpansion`
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:337`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:346`_
 
 ### getQueryBitsets
 
@@ -342,7 +351,7 @@ Gets the device address of the array with one bitset pointer per query.
 
 the device address, or 0 when there are no per-query bitsets
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:346`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:355`_
 
 ### Builder
 
@@ -352,7 +361,7 @@ public Builder()
 
 Default constructor.
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:412`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:421`_
 
 ### withMaxQueries
 
@@ -373,7 +382,7 @@ Auto select when 0.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:421`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:430`_
 
 ### withItopkSize
 
@@ -395,7 +404,7 @@ Higher values improve the search accuracy.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:434`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:443`_
 
 ### withMaxIterations
 
@@ -415,7 +424,7 @@ Sets the upper limit of search iterations. Auto select when 0.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:445`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:454`_
 
 ### withAlgo
 
@@ -435,7 +444,7 @@ Sets which search implementation to use.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:456`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:465`_
 
 ### withTeamSize
 
@@ -456,7 +465,7 @@ Sets the number of threads used to calculate a single distance. 4, 8, 16, or
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:468`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:477`_
 
 ### withSearchWidth
 
@@ -477,7 +486,7 @@ in each iteration.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:480`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:489`_
 
 ### withMinIterations
 
@@ -497,7 +506,7 @@ Sets the lower limit of search iterations.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:491`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:500`_
 
 ### withThreadBlockSize
 
@@ -518,7 +527,7 @@ Sets the thread block size. 0, 64, 128, 256, 512, 1024. Auto selection when
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:503`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:512`_
 
 ### withHashMapMode
 
@@ -538,7 +547,7 @@ Sets the hash map type. Auto selection when AUTO.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:514`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:523`_
 
 ### withHashMapMinBitlen
 
@@ -558,7 +567,7 @@ Sets the lower limit of hash map bit length. More than 8.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:525`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:534`_
 
 ### withHashMapMaxFillRate
 
@@ -578,7 +587,7 @@ Sets the upper limit of hash map fill rate. More than 0.1, less than 0.9.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:536`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:545`_
 
 ### withNumRandomSamplings
 
@@ -599,7 +608,7 @@ more.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:549`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:558`_
 
 ### withRandXorMask
 
@@ -619,7 +628,7 @@ Sets the bit mask used for initial random seed node selection.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:560`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:569`_
 
 ### withFilteringRate
 
@@ -633,9 +642,13 @@ The value must be greater than 0.0 and less than 1.0. When set to 0
 (default), the filtering rate is automatically calculated: each
 `CagraIndex` search with a prefilter then counts the bits of the
 prefilter and waits for the result, unless the filter expansion is
-`FilterExpansion#PASSING_TWO_HOP`, which does not use the rate.
-`MultiPartitionCagraSearch` then counts the bits of the partition
-filters in every call.
+`FilterExpansion#PASSING_TWO_HOP`, which does not compute the
+rate. `MultiPartitionCagraSearch` then counts the bits of the
+partition filters in every call.
+
+`FilterExpansion#PASSING_TWO_HOP` uses a rate set here only on
+an index with source indices, where the search takes the number of
+bridges it follows from it (see `FilterExpansion#PASSING_TWO_HOP`).
 
 **Parameters**
 
@@ -647,7 +660,7 @@ filters in every call.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:579`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:592`_
 
 ### withFilterExpansion
 
@@ -675,7 +688,7 @@ without a prefilter.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:598`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:611`_
 
 ### withQueryBitsets
 
@@ -700,7 +713,8 @@ The query must be given a prefilter with
 selects MULTI_CTA; the search fails with any other algorithm. With
 `FilterExpansion#SCORE_ALL`, the filtering rate must be greater
 than 0, because it is not calculated from per-query bitsets.
-`FilterExpansion#PASSING_TWO_HOP` does not use it.
+`FilterExpansion#PASSING_TWO_HOP` does not need it, except on an
+index with source indices (see `FilterExpansion#PASSING_TWO_HOP`).
 `MultiPartitionCagraSearch` and `TieredIndex` do not support
 per-query bitsets and fail when this value is not 0.
 
@@ -718,7 +732,7 @@ the search submits to the CUDA stream has completed.
 
 an instance of this Builder
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:633`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:647`_
 
 ### build
 
@@ -733,6 +747,6 @@ parameters.
 
 an instance of CagraSearchParams
 
-_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:644`_
+_Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:658`_
 
 _Source: `java/cuvs-java/src/main/java/com/nvidia/cuvs/CagraSearchParams.java:13`_

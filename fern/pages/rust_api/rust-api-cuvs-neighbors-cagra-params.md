@@ -82,7 +82,7 @@ let params = SearchParams::builder().itopk_size(128).build()?;
 | Name | Source |
 | --- | --- |
 | `new` | `rust/cuvs/src/neighbors/cagra/params.rs:233` |
-| `set_query_bitsets` | `rust/cuvs/src/neighbors/cagra/params.rs:436` |
+| `set_query_bitsets` | `rust/cuvs/src/neighbors/cagra/params.rs:438` |
 
 ### new
 
@@ -138,7 +138,9 @@ be [`SearchAlgo::MultiCta`] or [`SearchAlgo::Auto`] (it defaults to
 [`SearchAlgo::MultiCta`] unless `persistent` is set, and the search
 fails with any other algorithm. With [`FilterExpansion::ScoreAll`],
 `filtering_rate` must be given, because it is not calculated from
-per-query bitsets. [`FilterExpansion::PassingTwoHop`] does not use it.
+per-query bitsets. [`FilterExpansion::PassingTwoHop`] does not need
+it, except on an index with source indices (see
+[`FilterExpansion::PassingTwoHop`]).
 
 #### Safety
 
@@ -152,7 +154,7 @@ the 32-bit words of a bitset that covers every row of the index;
 - the array and the bitsets remain valid until the work that the search
 submits to the CUDA stream has completed.
 
-_Source: `rust/cuvs/src/neighbors/cagra/params.rs:436`_
+_Source: `rust/cuvs/src/neighbors/cagra/params.rs:438`_
 
 _Source: `rust/cuvs/src/neighbors/cagra/params.rs:225`_
 

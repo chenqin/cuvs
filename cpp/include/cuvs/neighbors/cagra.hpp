@@ -85,11 +85,14 @@ inline constexpr uint32_t kTraversalInt8ConstantNorm = 1u;
  * node are its neighbors that pass the filter and, for neighbors that are filtered out (bridges),
  * the neighbors of the bridge that pass the filter, up to the child capacity of the result buffer
  * (about `graph_degree` nodes). `search_params::two_hop_bridges` sets how many bridges of a parent
- * node are followed: by default, the ones nearest to the query, as many as the share of rows that
- * pass the filter calls for. The initial random seed nodes are random nodes that pass the filter,
- * each the nearest of up to `num_random_samplings` such nodes. `itopk_size` is not increased
- * according to `filtering_rate`, and the filtering rate of a `filtering::bitset_filter` is not
- * computed.
+ * node are followed. By default these are the ones nearest to the query, as many as the share of
+ * rows that pass the filter calls for, when that share is known: from each query's bitset, or, on
+ * an index with source indices and for other filters, from the filtering rate of the search.
+ * Otherwise, and with a `thread_block_size` below the graph degree, every bridge is followed (see
+ * the description of `two_hop_bridges`). The initial random seed nodes are random nodes that pass
+ * the filter, each the nearest of up to `num_random_samplings` such nodes. `itopk_size` is not
+ * increased according to `filtering_rate`, and the filtering rate of a `filtering::bitset_filter`
+ * is not computed.
  *
  * `PASSING_TWO_HOP` is intended for filters that pass a small fraction of the dataset, where
  * `SCORE_ALL` computes most distances for nodes that are filtered out. The search only moves
@@ -122,6 +125,9 @@ enum class filter_expansion_mode {
    */
   AUTO = 100
 };
+
+/** `search_params::two_hop_bridges` value with which `PASSING_TWO_HOP` follows every bridge. */
+inline constexpr uint32_t kTwoHopEveryBridge = 0xffffffffu;
 
 struct search_params : cuvs::neighbors::search_params {
   /**
@@ -205,9 +211,11 @@ struct search_params : cuvs::neighbors::search_params {
    * negative. If both values are negative, CAGRA assumes 0.0 because a UDF's selectivity cannot be
    * inferred from the source string.
    *
-   * `PASSING_TWO_HOP` does not increase `itopk_size` by the rate. For a filter that is not a
-   * `filtering::bitset_filter` with standard 32-bit packing, it uses a rate above 0 for the
-   * automatic number of bridges (see `two_hop_bridges`).
+   * `PASSING_TWO_HOP` does not increase `itopk_size` by the rate, and does not compute the rate of
+   * a bitset filter. Its automatic number of bridges (`two_hop_bridges` = 0) samples each query's
+   * bitset, except on an index with source indices and for filters other than a bitset filter with
+   * standard 32-bit packing (`filtering::bitset_filter`): there it uses the rate when the rate is
+   * in (0, 1), and follows every bridge otherwise (see `two_hop_bridges`).
    */
   float filtering_rate = -1.0;
 
@@ -237,23 +245,31 @@ struct search_params : cuvs::neighbors::search_params {
    *
    *   - 0 (default): automatic. A query follows its `b` nearest bridges, where `b` is the multiple
    *     of 8 nearest to `(10.5 - d * p) / (d * p * (1 - p))`, the count at which `E(b)` is 10.5
-   *     rows, at least 8 and at most `d`. Multiples of 8 keep queries whose pass rates are close
-   *     at the same count: a batch whose queries follow different counts runs at the pace of the
-   *     slowest. With a `filtering::bitset_filter` (standard 32-bit packing) or `query_bitsets`,
-   *     `p` is the share of set bits in 512 words of the query's bitset at evenly spaced positions,
-   *     which each thread block of the query reads when it starts, so all thread blocks of a query
-   *     follow the same number of bridges. A query whose `query_bitsets` pointer is null is not
-   *     filtered and has no bridges. With other filters, `p = 1 - r` for the filtering rate `r` of
-   *     the search (`filtering_rate`, or the rate that the filter provides when that is negative)
-   *     if it is above 0, and every bridge is followed otherwise.
+   *     rows, at least 8 and at most `d` (`d` when `p` is 0). The target of 10.5 rows and the step
+   *     of 8 were fitted at graph degree 32; the step keeps queries whose pass rates are close at
+   *     the same count. `p` is the share of rows that pass the query's filter:
+   *       - with a `filtering::bitset_filter` (standard 32-bit packing) or `query_bitsets`, on an
+   *         index without source indices: the share of set bits in up to 512 words of the query's
+   *         bitset (every word of a shorter bitset, otherwise words at evenly spaced positions),
+   *         which each thread block of the query reads when it starts, so that all thread blocks
+   *         of a query follow the same number of bridges. A query whose `query_bitsets` pointer is
+   *         null is not filtered and has no bridges.
+   *       - on an index with source indices, whose bitset is indexed by source index, and with
+   *         other filters: `1 - r`, one share for all queries, for the filtering rate `r` of the
+   *         search (`filtering_rate`, or the rate that the filter provides when that is negative)
+   *         if `r` is in (0, 1). Otherwise, or when `b` is then `d`, every bridge is followed, and
+   *         the search is planned as with `kTwoHopEveryBridge`.
    *   - 1 to d - 1: the `b` bridges nearest to the query.
-   *   - d or more: every bridge, in graph order, with no distance computed for the bridges.
+   *   - d or more, for example `kTwoHopEveryBridge`: every bridge, in graph order, with no
+   *     distance computed for the bridges.
    *
    * Choosing the nearest bridges costs one distance computation per bridge and
    * `graph_degree * sizeof(float) + 4` bytes of shared memory per thread block, which the search
-   * adds whenever this value is below the graph degree. With a thread block of fewer threads than
-   * the graph degree, the search follows every bridge. The other filter expansion modes and search
-   * algorithms ignore this value.
+   * reserves for a value from 1 to d - 1, and for 0 unless it follows every bridge as described
+   * above. The bridges are ranked with one thread per graph entry: with `thread_block_size = 0`
+   * such a search has a thread block of at least `graph_degree` threads, and with a
+   * `thread_block_size` below the graph degree it follows every bridge and logs a warning, once
+   * per process. The other filter expansion modes and search algorithms ignore this value.
    */
   uint32_t two_hop_bridges = 0;
 
@@ -272,8 +288,10 @@ struct search_params : cuvs::neighbors::search_params {
    *   - `algo` must be MULTI_CTA or AUTO. AUTO selects MULTI_CTA unless `persistent` is set. The
    *     search fails with any other algorithm.
    *   - With `SCORE_ALL`, `filtering_rate` must be given (not negative), because it is not
-   *     calculated from per-query bitsets. `PASSING_TWO_HOP` does not use it: its automatic
-   *     `two_hop_bridges` reads each query's own bitset.
+   *     calculated from per-query bitsets. `PASSING_TWO_HOP` does not need it: its automatic
+   *     `two_hop_bridges` samples each query's own bitset, except on an index with source indices,
+   *     where it takes one number for all queries from `filtering_rate` when the rate is in (0, 1)
+   *     and follows every bridge otherwise.
    *   - Multi-partition search, tiered index search and dynamic batching do not support per-query
    *     bitsets and fail when this pointer is not null.
    *

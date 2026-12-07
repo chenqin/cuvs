@@ -27,11 +27,6 @@
 
 namespace cuvs::neighbors::cagra::detail::multi_cta_search {
 
-// PASSING_TWO_HOP with kCagraFilterBridgeCountFromBitset: the number of 32-bit words of a query's
-// bitset that a thread block reads, at evenly spaced positions, for the share of rows that pass
-// the query's filter.
-inline constexpr uint32_t kTwoHopSampleWords = 512;
-
 using cuvs::neighbors::cagra::detail::device::compute_distance_to_child_nodes_jit;
 using cuvs::neighbors::cagra::detail::device::compute_distance_to_random_nodes_jit;
 using cuvs::neighbors::detail::sample_filter;
@@ -514,9 +509,9 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   auto* __restrict__ bridge_count = reinterpret_cast<uint32_t*>(bridge_dist + buffer_graph_degree);
   // kCagraFilterBridgeCountFromBitset with a bitset for this query (a query whose query_bitsets
   // pointer is null is not filtered and has no bridges): every thread block of the query counts the
-  // set bits in the same kTwoHopSampleWords words of the bitset, at evenly spaced positions (every
-  // word of a shorter bitset, the last one masked to the rows), so that all of them follow the same
-  // number of bridges.
+  // set bits in the same words of the bitset (two_hop_sample_position), so that all of them follow
+  // the same number of bridges. The host sets the flag only for an index without source indices,
+  // whose bitset is indexed by graph node id.
   auto count_from_bitset = [&]() {
     return (filter_payload.flags & kCagraFilterBridgeCountFromBitset) != 0 &&
            filter_words != nullptr;
@@ -525,17 +520,10 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   if (passing_two_hop && count_from_bitset()) {
     const uint64_t num_rows    = graph_size > 0 ? graph_size : smem_desc->size;
     const uint32_t num_words   = static_cast<uint32_t>((num_rows + 31) / 32);
-    const uint32_t num_samples = num_words < kTwoHopSampleWords ? num_words : kTwoHopSampleWords;
+    const uint32_t num_samples = two_hop_sample_count(num_words);
     for (uint32_t i = threadIdx.x; i < num_samples; i += blockDim.x) {
-      const uint32_t w =
-        num_words <= kTwoHopSampleWords
-          ? i
-          : static_cast<uint32_t>((static_cast<uint64_t>(i) * num_words) / kTwoHopSampleWords);
-      uint32_t word = filter_words[w];
-      if (w + 1 == num_words && (num_rows & 31) != 0) {
-        word &= (1u << static_cast<uint32_t>(num_rows & 31)) - 1u;
-      }
-      sampled_passing += __popc(word);
+      const uint32_t w = two_hop_sample_position(i, num_words);
+      sampled_passing += __popc(two_hop_sample_masked(filter_words[w], w, num_words, num_rows));
     }
   }
 
@@ -605,9 +593,8 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   if (passing_two_hop && count_from_bitset() && threadIdx.x == 0) {
     // The share of rows that pass the query's filter, from the bits counted above.
     const uint64_t num_rows = graph_size > 0 ? graph_size : smem_desc->size;
-    const uint64_t num_bits =
-      (num_rows + 31) / 32 <= kTwoHopSampleWords ? num_rows : uint64_t{kTwoHopSampleWords} * 32;
-    *bridge_count = two_hop_bridge_count(
+    const uint64_t num_bits = two_hop_sample_rows(num_rows);
+    *bridge_count           = two_hop_bridge_count(
       static_cast<float>(*bridge_count) / static_cast<float>(num_bits), graph_degree);
   }
   _CLK_REC(clk_compute_1st_distance);
