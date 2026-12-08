@@ -24,7 +24,7 @@ formats (.fbin, .i8bin, .u8bin).
 import hashlib
 import itertools
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 
@@ -56,6 +56,8 @@ def dtype_from_filename(filename):
         return np.float16
     elif ext == ".ibin":
         return np.int32
+    elif ext == ".u32bin":
+        return np.uint32
     elif ext == ".u64bin":
         return np.uint64
     elif ext == ".u8bin":
@@ -124,29 +126,22 @@ def load_vectors(path: str, subset_size: Optional[int] = None) -> np.ndarray:
 
 
 def expand_param_grid(
-    param_spec: Dict[str, List[Any]],
+    param_spec: Union[Dict[str, List[Any]], List[Dict[str, List[Any]]]],
 ) -> List[Dict[str, Any]]:
     """
     Expand a parameter specification into all combinations via Cartesian product.
 
-    Takes a dict where each key maps to a list of values (as defined in
-    algorithm YAML configs) and produces a list of dicts, one per combination.
-
-    Parameters
-    ----------
-    param_spec : Dict[str, List[Any]]
-        Parameter specification, e.g., {"m": [16, 32], "ef_construction": [100, 200]}
-
-    Returns
-    -------
-    List[Dict[str, Any]]
-        List of parameter dicts, e.g.,
-        [{"m": 16, "ef_construction": 100}, {"m": 16, "ef_construction": 200},
-         {"m": 32, "ef_construction": 100}, {"m": 32, "ef_construction": 200}]
-        Returns [{}] if param_spec is empty.
+    Takes a dict where each key maps to a list of values (or a list of such
+    dicts, whose expanded combinations are concatenated in order).
+    Returns [{}] if param_spec is empty.
     """
     if not param_spec:
         return [{}]
+    if isinstance(param_spec, list):
+        combos: List[Dict[str, Any]] = []
+        for block in param_spec:
+            combos.extend(expand_param_grid(block))
+        return combos or [{}]
     keys = list(param_spec.keys())
     return [
         dict(zip(keys, vals))

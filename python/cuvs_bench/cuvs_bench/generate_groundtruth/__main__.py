@@ -13,6 +13,7 @@ from .utils import (
     add_jitter,
     groundtruth_neighbors_filename,
     memmap_bin_file,
+    neighbor_index_accumulator_dtype,
     offset_neighbor_indices,
     suffix_from_dtype,
     write_bin,
@@ -192,6 +193,180 @@ def cpu_search(dataset, queries, k, metric="squeclidean"):
     return distances, indices
 
 
+def _unpack_bitset_chunk(words_2d, start_row: int, end_row: int):
+    """Unpack LSB-first uint32 bitset words for global rows [start_row, end_row)."""
+    import numpy as _np
+
+    w0 = start_row // 32
+    w1 = (end_row + 31) // 32
+    sub = words_2d[:, w0:w1]
+    bytes_view = sub.astype("<u4", copy=False).view(_np.uint8)
+    bits = _np.unpackbits(bytes_view, axis=1, bitorder="little")
+    offset = start_row - w0 * 32
+    return bits[:, offset : offset + (end_row - start_row)].astype(bool)
+
+
+def calc_filtered_truth(
+    dataset,
+    queries,
+    k: int,
+    metric: str,
+    filter_bitset_path: str,
+    query_filters_path: str = None,
+):
+    """Compute exact filtered ground truth against packed LSB-first .u32bin bitset(s)."""
+    import numpy as _np
+
+    try:
+        import torch as _torch
+        use_torch = _torch.cuda.is_available()
+    except ImportError:
+        _torch = None
+        use_torch = False
+
+    n_samples = dataset.shape[0]
+    n_queries = queries.shape[0]
+    raw_bits = memmap_bin_file(filter_bitset_path, _np.uint32)
+    if query_filters_path is not None:
+        qf = memmap_bin_file(query_filters_path, _np.uint32).reshape(-1)
+        if qf.shape[0] != n_queries:
+            raise ValueError(
+                f"query_filters count {qf.shape[0]} != n_queries {n_queries}"
+            )
+        words_2d = _np.asarray(raw_bits)
+        n_filters = words_2d.shape[0]
+    else:
+        qf = _np.zeros(n_queries, dtype=_np.uint32)
+        words_2d = _np.asarray(raw_bits).reshape(1, -1)
+        n_filters = 1
+
+    idx_dtype = neighbor_index_accumulator_dtype(n_samples)
+    best_dist = _np.full(
+        (n_queries, k),
+        -_np.inf if metric == "inner_product" else _np.inf,
+        dtype=_np.float32,
+    )
+    best_idx = _np.full((n_queries, k), -1, dtype=_np.int64 if idx_dtype == _np.int64 else _np.int32)
+
+    q_f32 = _np.asarray(queries, dtype=_np.float32)
+    chunk_rows = 250000
+    q_batch = 512
+
+    if n_filters == 1 and query_filters_path is None:
+        mask_full = _unpack_bitset_chunk(words_2d, 0, n_samples)[0]
+        pass_ids_all = _np.flatnonzero(mask_full)
+        n_pass = pass_ids_all.shape[0]
+        if n_pass == 0:
+            return best_dist, best_idx
+        for c0 in range(0, n_pass, chunk_rows):
+            c1 = min(c0 + chunk_rows, n_pass)
+            chunk_ids = pass_ids_all[c0:c1]
+            X_c = _np.asarray(dataset[chunk_ids, :], dtype=_np.float32)
+            k_c = min(k, chunk_ids.shape[0])
+            if use_torch:
+                X_t = _torch.from_numpy(X_c).cuda()
+            for qs in range(0, n_queries, q_batch):
+                qe = min(qs + q_batch, n_queries)
+                if use_torch:
+                    Q_t = _torch.from_numpy(q_f32[qs:qe]).cuda()
+                    if metric == "inner_product":
+                        scores = Q_t @ X_t.T
+                        d_c, loc = _torch.topk(scores, k_c, dim=1, largest=True)
+                    else:
+                        dists = _torch.cdist(
+                            Q_t, X_t, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
+                        ).pow(2)
+                        d_c, loc = _torch.topk(dists, k_c, dim=1, largest=False)
+                    d_np = d_c.cpu().numpy()
+                    loc_np = loc.cpu().numpy()
+                else:
+                    diff = q_f32[qs:qe, None, :] - X_c[None, :, :]
+                    if metric == "inner_product":
+                        scores = q_f32[qs:qe] @ X_c.T
+                        loc_np = _np.argpartition(-scores, kth=k_c - 1, axis=1)[:, :k_c]
+                        d_np = _np.take_along_axis(scores, loc_np, axis=1)
+                    else:
+                        dists = _np.sum(diff * diff, axis=2)
+                        loc_np = _np.argpartition(dists, kth=k_c - 1, axis=1)[:, :k_c]
+                        d_np = _np.take_along_axis(dists, loc_np, axis=1)
+                g_np = chunk_ids[loc_np].astype(best_idx.dtype)
+                merged_d = _np.concatenate([best_dist[qs:qe], d_np], axis=1)
+                merged_i = _np.concatenate([best_idx[qs:qe], g_np], axis=1)
+                order = (
+                    _np.argsort(-merged_d, axis=1)
+                    if metric == "inner_product"
+                    else _np.argsort(merged_d, axis=1)
+                )[:, :k]
+                best_dist[qs:qe] = _np.take_along_axis(merged_d, order, axis=1)
+                best_idx[qs:qe] = _np.take_along_axis(merged_i, order, axis=1)
+        return best_dist, best_idx
+
+    # Multi-filter path: iterate chunks of base, mask per unique filter id in each query batch
+    for start in range(0, n_samples, chunk_rows):
+        end = min(start + chunk_rows, n_samples)
+        X_c = _np.asarray(dataset[start:end, :], dtype=_np.float32)
+        chunk_len = end - start
+        masks = _unpack_bitset_chunk(words_2d, start, end)
+        if use_torch:
+            X_t = _torch.from_numpy(X_c).cuda()
+            masks_t = _torch.from_numpy(masks).cuda()
+        for qs in range(0, n_queries, q_batch):
+            qe = min(qs + q_batch, n_queries)
+            qf_batch = qf[qs:qe]
+            if use_torch:
+                Q_t = _torch.from_numpy(q_f32[qs:qe]).cuda()
+                if metric == "inner_product":
+                    mat = Q_t @ X_t.T
+                else:
+                    mat = _torch.cdist(
+                        Q_t, X_t, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
+                    ).pow(2)
+                qf_t = _torch.from_numpy(qf_batch.astype(_np.int64)).cuda()
+                unfiltered = qf_t == _np.iinfo(_np.uint32).max
+                safe_qf = _torch.where(unfiltered, 0, qf_t)
+                m_batch = masks_t[safe_qf]
+                if unfiltered.any():
+                    m_batch = m_batch | unfiltered[:, None]
+                fill_val = -_np.inf if metric == "inner_product" else _np.inf
+                mat = mat.masked_fill(~m_batch, fill_val)
+                k_c = min(k, chunk_len)
+                d_c, loc = _torch.topk(
+                    mat, k_c, dim=1, largest=(metric == "inner_product")
+                )
+                d_np = d_c.cpu().numpy()
+                loc_np = loc.cpu().numpy()
+            else:
+                if metric == "inner_product":
+                    mat = q_f32[qs:qe] @ X_c.T
+                else:
+                    diff = q_f32[qs:qe, None, :] - X_c[None, :, :]
+                    mat = _np.sum(diff * diff, axis=2)
+                unfiltered = qf_batch == _np.iinfo(_np.uint32).max
+                safe_qf = _np.where(unfiltered, 0, qf_batch)
+                m_batch = masks[safe_qf]
+                if unfiltered.any():
+                    m_batch[unfiltered] = True
+                fill_val = -_np.inf if metric == "inner_product" else _np.inf
+                mat = _np.where(m_batch, mat, fill_val)
+                k_c = min(k, chunk_len)
+                sort_keys = -mat if metric == "inner_product" else mat
+                loc_np = _np.argpartition(sort_keys, kth=k_c - 1, axis=1)[:, :k_c]
+                d_np = _np.take_along_axis(mat, loc_np, axis=1)
+            invalid_mask = _np.isinf(d_np)
+            g_np = (loc_np + start).astype(best_idx.dtype)
+            g_np[invalid_mask] = -1
+            merged_d = _np.concatenate([best_dist[qs:qe], d_np], axis=1)
+            merged_i = _np.concatenate([best_idx[qs:qe], g_np], axis=1)
+            order = (
+                _np.argsort(-merged_d, axis=1)
+                if metric == "inner_product"
+                else _np.argsort(merged_d, axis=1)
+            )[:, :k]
+            best_dist[qs:qe] = _np.take_along_axis(merged_d, order, axis=1)
+            best_idx[qs:qe] = _np.take_along_axis(merged_i, order, axis=1)
+    return best_dist, best_idx
+
+
 def calc_truth(dataset, queries, k, metric="sqeuclidean"):
     n_samples = dataset.shape[0]
     n = 500000  # batch size for processing neighbors
@@ -233,6 +408,180 @@ def calc_truth(dataset, queries, k, metric="sqeuclidean"):
         i += n_batch
 
     return distances, indices
+
+
+def _unpack_bitset_chunk(words_2d, start_row: int, end_row: int):
+    """Unpack LSB-first uint32 bitset words for global rows [start_row, end_row)."""
+    import numpy as _np
+
+    w0 = start_row // 32
+    w1 = (end_row + 31) // 32
+    sub = words_2d[:, w0:w1]
+    bytes_view = sub.astype("<u4", copy=False).view(_np.uint8)
+    bits = _np.unpackbits(bytes_view, axis=1, bitorder="little")
+    offset = start_row - w0 * 32
+    return bits[:, offset : offset + (end_row - start_row)].astype(bool)
+
+
+def calc_filtered_truth(
+    dataset,
+    queries,
+    k: int,
+    metric: str,
+    filter_bitset_path: str,
+    query_filters_path: str = None,
+):
+    """Compute exact filtered ground truth against packed LSB-first .u32bin bitset(s)."""
+    import numpy as _np
+
+    try:
+        import torch as _torch
+        use_torch = _torch.cuda.is_available()
+    except ImportError:
+        _torch = None
+        use_torch = False
+
+    n_samples = dataset.shape[0]
+    n_queries = queries.shape[0]
+    raw_bits = memmap_bin_file(filter_bitset_path, _np.uint32)
+    if query_filters_path is not None:
+        qf = memmap_bin_file(query_filters_path, _np.uint32).reshape(-1)
+        if qf.shape[0] != n_queries:
+            raise ValueError(
+                f"query_filters count {qf.shape[0]} != n_queries {n_queries}"
+            )
+        words_2d = _np.asarray(raw_bits)
+        n_filters = words_2d.shape[0]
+    else:
+        qf = _np.zeros(n_queries, dtype=_np.uint32)
+        words_2d = _np.asarray(raw_bits).reshape(1, -1)
+        n_filters = 1
+
+    idx_dtype = neighbor_index_accumulator_dtype(n_samples)
+    best_dist = _np.full(
+        (n_queries, k),
+        -_np.inf if metric == "inner_product" else _np.inf,
+        dtype=_np.float32,
+    )
+    best_idx = _np.full((n_queries, k), -1, dtype=_np.int64 if idx_dtype == _np.int64 else _np.int32)
+
+    q_f32 = _np.asarray(queries, dtype=_np.float32)
+    chunk_rows = 250000
+    q_batch = 512
+
+    if n_filters == 1 and query_filters_path is None:
+        mask_full = _unpack_bitset_chunk(words_2d, 0, n_samples)[0]
+        pass_ids_all = _np.flatnonzero(mask_full)
+        n_pass = pass_ids_all.shape[0]
+        if n_pass == 0:
+            return best_dist, best_idx
+        for c0 in range(0, n_pass, chunk_rows):
+            c1 = min(c0 + chunk_rows, n_pass)
+            chunk_ids = pass_ids_all[c0:c1]
+            X_c = _np.asarray(dataset[chunk_ids, :], dtype=_np.float32)
+            k_c = min(k, chunk_ids.shape[0])
+            if use_torch:
+                X_t = _torch.from_numpy(X_c).cuda()
+            for qs in range(0, n_queries, q_batch):
+                qe = min(qs + q_batch, n_queries)
+                if use_torch:
+                    Q_t = _torch.from_numpy(q_f32[qs:qe]).cuda()
+                    if metric == "inner_product":
+                        scores = Q_t @ X_t.T
+                        d_c, loc = _torch.topk(scores, k_c, dim=1, largest=True)
+                    else:
+                        dists = _torch.cdist(
+                            Q_t, X_t, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
+                        ).pow(2)
+                        d_c, loc = _torch.topk(dists, k_c, dim=1, largest=False)
+                    d_np = d_c.cpu().numpy()
+                    loc_np = loc.cpu().numpy()
+                else:
+                    diff = q_f32[qs:qe, None, :] - X_c[None, :, :]
+                    if metric == "inner_product":
+                        scores = q_f32[qs:qe] @ X_c.T
+                        loc_np = _np.argpartition(-scores, kth=k_c - 1, axis=1)[:, :k_c]
+                        d_np = _np.take_along_axis(scores, loc_np, axis=1)
+                    else:
+                        dists = _np.sum(diff * diff, axis=2)
+                        loc_np = _np.argpartition(dists, kth=k_c - 1, axis=1)[:, :k_c]
+                        d_np = _np.take_along_axis(dists, loc_np, axis=1)
+                g_np = chunk_ids[loc_np].astype(best_idx.dtype)
+                merged_d = _np.concatenate([best_dist[qs:qe], d_np], axis=1)
+                merged_i = _np.concatenate([best_idx[qs:qe], g_np], axis=1)
+                order = (
+                    _np.argsort(-merged_d, axis=1)
+                    if metric == "inner_product"
+                    else _np.argsort(merged_d, axis=1)
+                )[:, :k]
+                best_dist[qs:qe] = _np.take_along_axis(merged_d, order, axis=1)
+                best_idx[qs:qe] = _np.take_along_axis(merged_i, order, axis=1)
+        return best_dist, best_idx
+
+    # Multi-filter path: iterate chunks of base, mask per unique filter id in each query batch
+    for start in range(0, n_samples, chunk_rows):
+        end = min(start + chunk_rows, n_samples)
+        X_c = _np.asarray(dataset[start:end, :], dtype=_np.float32)
+        chunk_len = end - start
+        masks = _unpack_bitset_chunk(words_2d, start, end)
+        if use_torch:
+            X_t = _torch.from_numpy(X_c).cuda()
+            masks_t = _torch.from_numpy(masks).cuda()
+        for qs in range(0, n_queries, q_batch):
+            qe = min(qs + q_batch, n_queries)
+            qf_batch = qf[qs:qe]
+            if use_torch:
+                Q_t = _torch.from_numpy(q_f32[qs:qe]).cuda()
+                if metric == "inner_product":
+                    mat = Q_t @ X_t.T
+                else:
+                    mat = _torch.cdist(
+                        Q_t, X_t, p=2.0, compute_mode="donot_use_mm_for_euclid_dist"
+                    ).pow(2)
+                qf_t = _torch.from_numpy(qf_batch.astype(_np.int64)).cuda()
+                unfiltered = qf_t == _np.iinfo(_np.uint32).max
+                safe_qf = _torch.where(unfiltered, 0, qf_t)
+                m_batch = masks_t[safe_qf]
+                if unfiltered.any():
+                    m_batch = m_batch | unfiltered[:, None]
+                fill_val = -_np.inf if metric == "inner_product" else _np.inf
+                mat = mat.masked_fill(~m_batch, fill_val)
+                k_c = min(k, chunk_len)
+                d_c, loc = _torch.topk(
+                    mat, k_c, dim=1, largest=(metric == "inner_product")
+                )
+                d_np = d_c.cpu().numpy()
+                loc_np = loc.cpu().numpy()
+            else:
+                if metric == "inner_product":
+                    mat = q_f32[qs:qe] @ X_c.T
+                else:
+                    diff = q_f32[qs:qe, None, :] - X_c[None, :, :]
+                    mat = _np.sum(diff * diff, axis=2)
+                unfiltered = qf_batch == _np.iinfo(_np.uint32).max
+                safe_qf = _np.where(unfiltered, 0, qf_batch)
+                m_batch = masks[safe_qf]
+                if unfiltered.any():
+                    m_batch[unfiltered] = True
+                fill_val = -_np.inf if metric == "inner_product" else _np.inf
+                mat = _np.where(m_batch, mat, fill_val)
+                k_c = min(k, chunk_len)
+                sort_keys = -mat if metric == "inner_product" else mat
+                loc_np = _np.argpartition(sort_keys, kth=k_c - 1, axis=1)[:, :k_c]
+                d_np = _np.take_along_axis(mat, loc_np, axis=1)
+            invalid_mask = _np.isinf(d_np)
+            g_np = (loc_np + start).astype(best_idx.dtype)
+            g_np[invalid_mask] = -1
+            merged_d = _np.concatenate([best_dist[qs:qe], d_np], axis=1)
+            merged_i = _np.concatenate([best_idx[qs:qe], g_np], axis=1)
+            order = (
+                _np.argsort(-merged_d, axis=1)
+                if metric == "inner_product"
+                else _np.argsort(merged_d, axis=1)
+            )[:, :k]
+            best_dist[qs:qe] = _np.take_along_axis(merged_d, order, axis=1)
+            best_idx[qs:qe] = _np.take_along_axis(merged_i, order, axis=1)
+    return best_dist, best_idx
 
 
 def main():
@@ -335,6 +684,19 @@ def main():
         "those that are accepted by cuvs.neighbors.brute_force.knn. Most"
         " commonly used with cuVS are 'sqeuclidean' and 'inner_product'",
     )
+    parser.add_argument(
+        "--filter-bitset",
+        type=str,
+        default=None,
+        help="Optional packed uint32 .u32bin filter bitset file "
+        "([1, words] or [n_filters, words]).",
+    )
+    parser.add_argument(
+        "--query-filters",
+        type=str,
+        default=None,
+        help="Optional per-query filter index .u32bin file ([n_queries, 1]).",
+    )
 
     if len(sys.argv) == 1:
         parser.print_help()
@@ -390,7 +752,17 @@ def main():
         queries = memmap_bin_file(args.queries, dtype)
 
     print("Calculating true nearest neighbors")
-    distances, indices = calc_truth(dataset, queries, args.k, args.metric)
+    if args.filter_bitset is not None:
+        distances, indices = calc_filtered_truth(
+            dataset,
+            queries,
+            args.k,
+            args.metric,
+            args.filter_bitset,
+            args.query_filters,
+        )
+    else:
+        distances, indices = calc_truth(dataset, queries, args.k, args.metric)
 
     n_base = dataset.shape[0]
     write_groundtruth_neighbors(

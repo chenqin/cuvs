@@ -189,6 +189,18 @@ from ..orchestrator import BenchmarkOrchestrator
     "type (e.g., 'opensearch', 'elastic'). All other fields are "
     "passed as backend-specific parameters.",
 )
+@click.option(
+    "--gbench-args",
+    default=None,
+    help="Extra arguments forwarded to Google Benchmark C++ binary, "
+    "for example '--benchmark_min_time=10x --benchmark_min_warmup_time=0'.",
+)
+@click.option(
+    "--search-timeout",
+    type=float,
+    default=None,
+    help="Timeout in seconds for each search subprocess call.",
+)
 def main(
     subset_size: Optional[int],
     count: int,
@@ -213,6 +225,8 @@ def main(
     constraints: Optional[str],
     n_trials: Optional[int],
     backend_config: Optional[str],
+    gbench_args: Optional[str],
+    search_timeout: Optional[float],
 ) -> None:
     """
     Main function to run the benchmark with the provided options.
@@ -326,6 +340,8 @@ def main(
         subset_size=subset_size,
         executable_dir=executable_dir,
         search_device=search_device,
+        **({"gbench_args": gbench_args} if gbench_args else {}),
+        **({"search_timeout": search_timeout} if search_timeout is not None else {}),
         **backend_kwargs,
     )
 

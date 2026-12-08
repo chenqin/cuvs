@@ -70,7 +70,45 @@ def cuvs_ivf_pq_search(params, build_params, k, batch_size):
     return ret
 
 
+ALLOWED_CUVS_CAGRA_SEARCH_KEYS = frozenset(
+    {
+        "itopk",
+        "search_width",
+        "max_iterations",
+        "persistent",
+        "persistent_lifetime",
+        "persistent_device_usage",
+        "thread_block_size",
+        "algo",
+        "graph_memory_type",
+        "internal_dataset_memory_type",
+        "refine_ratio",
+        "filter_expansion",
+        "two_hop_bridges",
+        "two_hop_stone_gate",
+        "num_random_samplings",
+        "filtering_rate",
+        "label",
+        "dynamic_batching",
+        "dynamic_batching_max_batch_size",
+        "dynamic_batching_conservative_dispatch",
+        "dynamic_batching_dispatch_timeout_ms",
+        "dynamic_batching_n_queues",
+        "dataset_memory_type",
+        "query_memory_type",
+        "merge_mode",
+    }
+)
+
+
 def cuvs_cagra_search(params, build_params, k, batch_size):
+    unknown = set(params.keys()) - ALLOWED_CUVS_CAGRA_SEARCH_KEYS
+    if unknown:
+        raise ValueError(
+            f"Unknown cuvs_cagra search parameter(s): {sorted(unknown)}"
+        )
+    if params.get("algo") == "single_cta" and params.get("itopk", 0) > 512:
+        return False
     if "itopk" in params:
         return params["itopk"] >= k
     return True

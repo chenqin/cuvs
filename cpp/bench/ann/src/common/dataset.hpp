@@ -7,23 +7,32 @@
 #include "ann_types.hpp"
 #include "blob.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
+#include <unordered_set>
+#include <vector>
 
 namespace cuvs::bench {
 
 template <typename CarrierT>
-void generate_bernoulli(CarrierT* data, size_t words, double p)
+void generate_bernoulli(CarrierT* data,
+                        size_t words,
+                        double p,
+                        std::optional<uint64_t> seed = std::nullopt)
 {
   constexpr size_t kBitsPerCarrierValue = sizeof(CarrierT) * 8;
-  std::random_device rd;
-  std::mt19937 gen(rd());
+  std::mt19937_64 gen(seed.has_value() ? *seed : std::random_device{}());
   std::bernoulli_distribution d(p);
   for (size_t i = 0; i < words; i++) {
     CarrierT word = 0;
@@ -41,54 +50,55 @@ struct ground_truth_map {
 
   explicit ground_truth_map(std::string file_name,
                             uint32_t n_queries,
-                            std::optional<blob<bitset_carrier_type>>& filter_bitset)
+                            std::optional<blob<bitset_carrier_type>>& filter_bitset,
+                            size_t n_filters               = 1,
+                            size_t filter_stride_words     = 0,
+                            const uint32_t* query_filters  = nullptr,
+                            bool groundtruth_filtered      = false)
     : gt_maps_(n_queries)
   {
-    // Eagerly iterate over and optionally filter the ground truth set to build gt_maps_ for up to
-    // kMaxQueriesForRecall queries
-    /* NOTE: recall correctness & filtering
-
-    We generate the filtered ground truth values and build unordered_maps with them to
-    enable O(1) lookup. We need enough ground truth values to compute recall correctly
-    though. But the ground truth file only contains `max_k_` values per row; if there are
-    less valid values than k among them, we overestimate the recall. Essentially, we compare
-    the first `gt_maps_[query_idx].size()` values of the algorithm output, and this value can be
-    less than `k`. In the extreme case of very high filtering rate, we may be bypassing
-    entire rows of results. However, this is still better than no recall estimate at all.
-
-    */
     auto ground_truth_set = blob<T>(file_name);
     max_k_                = ground_truth_set.n_cols();
-    auto filter           = [&](T i) -> bool {
-      if (!filter_bitset.has_value()) { return true; }
-      // bitset is `32 = bitset_carrier_type * 8` times more dense than the data
-      // use bitwise arithmetic to get the `row_id` and correct bit pos in the `word`
-      auto word = filter_bitset->data(MemoryType::kHostMmap)[i >> 5];
-      return word & (1 << (i & 31));
+    auto filter           = [&](int query_idx, T i) -> bool {
+      if constexpr (std::is_signed_v<T>) {
+        if (i < 0) { return false; }
+      }
+      if (groundtruth_filtered || !filter_bitset.has_value()) { return true; }
+      size_t f_id = 0;
+      if (query_filters != nullptr) {
+        f_id = static_cast<size_t>(query_filters[query_idx]);
+        if (f_id == std::numeric_limits<uint32_t>::max()) { return true; }
+        if (f_id >= n_filters) {
+          throw std::out_of_range("query_filter id out of range in ground_truth_map");
+        }
+      }
+      const auto* bits =
+        filter_bitset->data(MemoryType::kHostMmap) + f_id * filter_stride_words;
+      const auto ui = static_cast<size_t>(i);
+      return (bits[ui >> 5] & (uint32_t{1} << (ui & 31))) != 0;
     };
     // Avoid CPU oversubscription when parallelizing recall calculation loop
     int num_map_building_worker_threads =
-      std::thread::hardware_concurrency() - 1;  // -1 for the main thread
-    // ensure non-negative number of workers (possible if hardware_concurrency()
-    // does not return an expected value) by clamping to 0
+      static_cast<int>(std::thread::hardware_concurrency()) - 1;  // -1 for the main thread
     if (num_map_building_worker_threads < 0) { num_map_building_worker_threads = 0; }
     std::vector<std::thread> gt_map_building_workers;
     gt_map_building_workers.reserve(num_map_building_worker_threads);
     int chunk_size    = n_queries / (num_map_building_worker_threads + 1);
     int remainder     = n_queries % (num_map_building_worker_threads + 1);
-    int stride        = (n_queries - 1) / kMaxQueriesForRecall + 1;  // round-up division
-    auto build_gt_map = [&](int start, int end, int tid) -> void {
+    stride_           = (n_queries - 1) / kMaxQueriesForRecall + 1;  // round-up division
+    auto build_gt_map = [&](int start, int end, int /*tid*/) -> void {
       for (int query_idx = start; query_idx < end; ++query_idx) {
-        if (query_idx % stride) continue;
+        if (query_idx % stride_) continue;
+        uint32_t filtered_rank = 0;
         for (std::uint32_t neighbor_rank = 0; neighbor_rank < max_k_; ++neighbor_rank) {
           auto id = ground_truth_set.data()[query_idx * max_k_ + neighbor_rank];
-          if (!filter(id)) { continue; }
+          if (!filter(query_idx, id)) { continue; }
           if (gt_maps_[query_idx].count(id)) {
             throw std::invalid_argument(
               "Duplicate neighbor id found in ground truth set for query " +
               std::to_string(query_idx));
           }
-          gt_maps_[query_idx][id] = neighbor_rank;
+          gt_maps_[query_idx][id] = static_cast<T>(filtered_rank++);
         }
       }
     };
@@ -117,6 +127,15 @@ struct ground_truth_map {
 
   [[nodiscard]] auto max_k() const -> uint32_t { return max_k_; }
 
+  [[nodiscard]] auto count_short_queries(uint32_t k) const -> size_t
+  {
+    size_t n_short = 0;
+    for (size_t q = 0; q < gt_maps_.size(); q += static_cast<size_t>(stride_)) {
+      if (gt_maps_[q].size() < static_cast<size_t>(k)) { ++n_short; }
+    }
+    return n_short;
+  }
+
   template <typename index_type>
   [[nodiscard]] auto count_matches(size_t query_idx, const index_type* candidates, uint32_t k) const
     -> std::pair<size_t, size_t>
@@ -124,11 +143,32 @@ struct ground_truth_map {
     if (query_idx >= gt_maps_.size() || gt_maps_[query_idx].empty()) return {0, 0};
 
     size_t matching = 0;
-    for (uint32_t i = 0; i < k; ++i) {
-      auto act_idx = candidates[i];
-      if (gt_maps_[query_idx].count(act_idx) &&
-          static_cast<uint32_t>(gt_maps_[query_idx].at(act_idx)) < k) {
-        ++matching;
+    if (k <= 128) {
+      for (uint32_t i = 0; i < k; ++i) {
+        auto act_idx = candidates[i];
+        bool dup     = false;
+        for (uint32_t j = 0; j < i; ++j) {
+          if (candidates[j] == act_idx) {
+            dup = true;
+            break;
+          }
+        }
+        if (dup) { continue; }
+        auto it = gt_maps_[query_idx].find(act_idx);
+        if (it != gt_maps_[query_idx].end() && static_cast<uint32_t>(it->second) < k) {
+          ++matching;
+        }
+      }
+    } else {
+      std::unordered_set<index_type> seen;
+      seen.reserve(k);
+      for (uint32_t i = 0; i < k; ++i) {
+        auto act_idx = candidates[i];
+        if (!seen.insert(act_idx).second) { continue; }
+        auto it = gt_maps_[query_idx].find(act_idx);
+        if (it != gt_maps_[query_idx].end() && static_cast<uint32_t>(it->second) < k) {
+          ++matching;
+        }
       }
     }
     size_t total = std::min(gt_maps_[query_idx].size(), static_cast<size_t>(k));
@@ -136,11 +176,10 @@ struct ground_truth_map {
   }
 
  private:
-  // Hash maps of {id, neighbor_rank} for up to kMaxQueriesForRecall queries in the ground truth set
-  // e.g. gt_maps_[i][j] = k means that for the i-th query in the ground truth set, the neighbor
-  // with idx j is the k-th nearest. Note that the nearest neighbor rank starts from 0.
+  // Hash maps of {id, filtered_rank} for up to kMaxQueriesForRecall queries in the ground truth set
   std::vector<std::unordered_map<T, T>> gt_maps_;
   uint32_t max_k_ = 0;  // number of nearest neighbors in the ground truth
+  int stride_     = 1;
 };
 
 template <typename DataT, typename IdxT = int32_t>
@@ -155,7 +194,13 @@ struct dataset {
   blob<DataT> base_set_;
   blob<DataT> query_set_;
   std::optional<blob<bitset_carrier_type>> filter_bitset_;
+  std::optional<blob<uint32_t>> query_filters_;
   std::optional<ground_truth_map<IdxT>> ground_truth_map_;
+  std::optional<size_t> filter_pass_count_;
+  std::vector<uint64_t> filter_pass_counts_;
+  size_t n_filters_{0};
+  size_t filter_words_{0};
+  size_t base_n_rows_{0};
 
   // Protects the lazy mutations of the blobs accessed by multiple threads
   mutable std::mutex mutex_;
@@ -179,32 +224,88 @@ struct dataset {
           std::string query_file,
           std::string distance,
           std::optional<std::string> groundtruth_neighbors_file,
-          std::optional<double> filtering_rate = std::nullopt)
+          std::optional<double> filtering_rate         = std::nullopt,
+          std::optional<uint64_t> filter_seed          = std::nullopt,
+          std::optional<std::string> filter_file       = std::nullopt,
+          bool groundtruth_filtered                    = false,
+          std::optional<std::string> query_filter_file = std::nullopt)
     : name_{std::move(name)},
       distance_{std::move(distance)},
       base_set_{base_file, subset_first_row, subset_size},
       query_set_{query_file}
   {
-    if (filtering_rate.has_value()) {
-      // Generate a random bitset for filtering
-      auto n_rows = static_cast<size_t>(subset_size) + static_cast<size_t>(subset_first_row);
-      if (subset_size == 0) {
-        // Read the base set size as a last resort only - for better laziness
-        n_rows = base_set_size();
+    auto resolve_n_rows = [&]() -> size_t {
+      auto r = static_cast<size_t>(subset_size) + static_cast<size_t>(subset_first_row);
+      if (subset_size == 0) { r = base_set_size(); }
+      return r;
+    };
+
+    if (filter_file.has_value()) {
+      auto n_rows              = resolve_n_rows();
+      base_n_rows_             = n_rows;
+      const size_t expected_w  = (n_rows - 1) / kBitsPerCarrierValue + 1;
+      blob<bitset_carrier_type> loaded_bitset{*filter_file};
+      const size_t f_rows = loaded_bitset.n_rows();
+      const size_t f_cols = loaded_bitset.n_cols();
+      if (query_filter_file.has_value()) {
+        if (f_rows == 0 || f_cols < expected_w) {
+          throw std::invalid_argument("multi-filter bitset file too narrow: expected >= " +
+                                      std::to_string(expected_w) + " uint32 words per row");
+        }
+        n_filters_    = f_rows;
+        filter_words_ = f_cols;
+        query_filters_.emplace(*query_filter_file);
+        if (query_filters_->n_rows() != query_set_.n_rows() || query_filters_->n_cols() != 1) {
+          throw std::invalid_argument("query_filter_file shape mismatch with query_file");
+        }
+        const auto* bits = loaded_bitset.data(MemoryType::kHostMmap);
+        filter_pass_counts_.resize(n_filters_);
+        for (size_t fi = 0; fi < n_filters_; ++fi) {
+          filter_pass_counts_[fi] = count_bitset_passing_bits(bits + fi * filter_words_, n_rows);
+        }
+        const auto* qf = query_filters_->data(MemoryType::kHostMmap);
+        for (size_t qi = 0; qi < query_filters_->n_rows(); ++qi) {
+          if (qf[qi] != std::numeric_limits<uint32_t>::max() && qf[qi] >= n_filters_) {
+            throw std::out_of_range("query_filter_file contains out-of-range filter id");
+          }
+        }
+      } else {
+        if (f_rows * f_cols < expected_w) {
+          throw std::invalid_argument("filter_file has fewer words than required for base_file");
+        }
+        n_filters_         = 1;
+        filter_words_      = expected_w;
+        filter_pass_count_ = count_bitset_passing_bits(
+          loaded_bitset.data(MemoryType::kHostMmap), n_rows);
       }
-      auto bitset_size = (n_rows - 1) / kBitsPerCarrierValue + 1;
+      filter_bitset_.emplace(std::move(loaded_bitset));
+    } else if (filtering_rate.has_value()) {
+      auto n_rows       = resolve_n_rows();
+      base_n_rows_      = n_rows;
+      auto bitset_size  = (n_rows - 1) / kBitsPerCarrierValue + 1;
+      n_filters_        = 1;
+      filter_words_     = bitset_size;
       blob_file<bitset_carrier_type> bitset_blob_file{static_cast<uint32_t>(bitset_size), 1};
       blob_mmap<bitset_carrier_type> bitset_blob{
         std::move(bitset_blob_file), false, HugePages::kDisable};
       generate_bernoulli(const_cast<bitset_carrier_type*>(bitset_blob.data()),
                          bitset_size,
-                         1.0 - filtering_rate.value());
+                         1.0 - filtering_rate.value(),
+                         filter_seed);
+      filter_pass_count_ = count_bitset_passing_bits(bitset_blob.data(), n_rows);
       filter_bitset_.emplace(std::move(bitset_blob));
     }
 
     if (groundtruth_neighbors_file.has_value()) {
-      ground_truth_map_.emplace(ground_truth_map<IdxT>{
-        groundtruth_neighbors_file.value(), query_set_.n_rows(), filter_bitset_});
+      const uint32_t* qf_ptr =
+        query_filters_.has_value() ? query_filters_->data(MemoryType::kHostMmap) : nullptr;
+      ground_truth_map_.emplace(ground_truth_map<IdxT>{groundtruth_neighbors_file.value(),
+                                                       query_set_.n_rows(),
+                                                       filter_bitset_,
+                                                       n_filters_,
+                                                       filter_words_,
+                                                       qf_ptr,
+                                                       groundtruth_filtered});
     }
   }
 
@@ -302,6 +403,24 @@ struct dataset {
     if (filter_bitset_.has_value()) {
       return filter_bitset_->data(memory_type, request_hugepages_2mb);
     }
+    return nullptr;
+  }
+
+  [[nodiscard]] auto filter_pass_count() const -> std::optional<size_t>
+  {
+    return filter_pass_count_;
+  }
+  [[nodiscard]] auto filter_pass_counts() const -> const std::vector<uint64_t>&
+  {
+    return filter_pass_counts_;
+  }
+  [[nodiscard]] auto n_filters() const -> size_t { return n_filters_; }
+  [[nodiscard]] auto filter_words() const -> size_t { return filter_words_; }
+  [[nodiscard]] auto base_n_rows() const -> size_t { return base_n_rows_; }
+  [[nodiscard]] auto query_filters() const -> const uint32_t*
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (query_filters_.has_value()) { return query_filters_->data(MemoryType::kHostMmap); }
     return nullptr;
   }
 };

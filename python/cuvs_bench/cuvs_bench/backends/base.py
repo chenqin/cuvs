@@ -11,11 +11,46 @@ along with standardized data structures for datasets and results.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+import os
+import shutil
+import subprocess
 from typing import Dict, List, Any, Optional, TYPE_CHECKING
 import numpy as np
 
 if TYPE_CHECKING:
     from ..orchestrator.config_loaders import IndexConfig
+
+
+def detect_gpu_available() -> bool:
+    """Detect whether at least one CUDA GPU is available to C++ / Python benchmarks."""
+    if os.environ.get("CUDA_VISIBLE_DEVICES") in ("", "-1"):
+        return False
+    try:
+        import rmm  # noqa: F401
+
+        return True
+    except ImportError:
+        pass
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return True
+    except Exception:
+        pass
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        try:
+            res = subprocess.run(
+                [smi, "-L"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            return res.returncode == 0
+        except Exception:
+            pass
+    return False
 
 
 class Dataset:
@@ -496,20 +531,8 @@ class BenchmarkBackend(ABC):
         pass
 
     def _check_gpu_available(self) -> bool:
-        """
-        Check if GPU is available (same logic as run.py rmm_present()).
-
-        Returns
-        -------
-        bool
-            True if RMM/GPU is available, False otherwise
-        """
-        try:
-            import rmm  # noqa: F401
-
-            return True
-        except ImportError:
-            return False
+        """Check if GPU is available."""
+        return detect_gpu_available()
 
     def _check_network_available(self) -> bool:
         """

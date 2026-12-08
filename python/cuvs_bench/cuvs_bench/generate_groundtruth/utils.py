@@ -30,10 +30,12 @@ def dtype_from_filename(filename):
     ext = os.path.splitext(filename)[1]
     if ext == ".fbin":
         return np.float32
-    if ext == ".hbin":
+    if ext in (".f16bin", ".hbin"):
         return np.float16
     elif ext == ".ibin":
         return np.int32
+    elif ext == ".u32bin":
+        return np.uint32
     elif ext == ".u64bin":
         return np.uint64
     elif ext == ".u8bin":
@@ -48,8 +50,11 @@ def suffix_from_dtype(dtype):
     if dtype == np.float32:
         return ".fbin"
     if dtype == np.float16:
-        return ".hbin"
+        return ".f16bin"
     elif dtype == np.int32:
+        return ".ibin"
+    elif dtype == np.uint32:
+        return ".u32bin"
         return ".ibin"
     elif dtype == np.uint64:
         return ".u64bin"

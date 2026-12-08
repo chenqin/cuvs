@@ -11,6 +11,8 @@ backward compatibility with the current cuvs-bench infrastructure.
 
 import subprocess
 import json
+import shlex
+import shutil
 import tempfile
 import time
 import os
@@ -59,6 +61,13 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
         self.data_prefix = config.get("data_prefix", "")
         self.warmup_time = config.get("warmup_time", 1.0)
         self.dataset_name = config.get("dataset", "")
+        raw_gbench_args = config.get("gbench_args") or []
+        self.gbench_args = (
+            shlex.split(raw_gbench_args)
+            if isinstance(raw_gbench_args, str)
+            else [str(a) for a in raw_gbench_args]
+        )
+        self.search_timeout = config.get("search_timeout")
         # Tuple: (build_name, search_name) e.g., ("cuvs_ivf_flat,test", "cuvs_ivf_flat,test,k10,bs1000")
         self.output_filename = config.get("output_filename", ("", ""))
 
@@ -66,6 +75,33 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
             raise FileNotFoundError(
                 f"C++ benchmark executable not found: {self.executable_path}"
             )
+
+    @staticmethod
+    def _dataset_json_config(dataset: Dataset) -> Dict[str, Any]:
+        dataset_config: Dict[str, Any] = {
+            "name": dataset.name,
+            "base_file": dataset.base_file,
+            "query_file": dataset.query_file,
+            "distance": dataset.distance_metric,
+        }
+        if dataset.groundtruth_neighbors_file:
+            dataset_config["groundtruth_neighbors_file"] = (
+                dataset.groundtruth_neighbors_file
+            )
+        meta = dataset.metadata or {}
+        for key in (
+            "dtype",
+            "subset_first_row",
+            "subset_size",
+            "filtering_rate",
+            "filter_seed",
+            "filter_file",
+            "groundtruth_filtered",
+            "query_filter_file",
+        ):
+            if meta.get(key) is not None:
+                dataset_config[key] = meta[key]
+        return dataset_config
 
     def build(
         self,
@@ -155,17 +191,7 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
             delete=False,
         ) as f:
             temp_config_path = f.name
-            dataset_config = {
-                "name": dataset.name,
-                "base_file": dataset.base_file,
-                "query_file": dataset.query_file,
-                "distance": dataset.distance_metric,
-            }
-            # groundtruth_neighbors_file is optional in C++
-            if dataset.groundtruth_neighbors_file:
-                dataset_config["groundtruth_neighbors_file"] = (
-                    dataset.groundtruth_neighbors_file
-                )
+            dataset_config = self._dataset_json_config(dataset)
 
             # Build index list from ALL IndexConfig objects (matches runners.py)
             index_list = [
@@ -228,13 +254,24 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
 
         # Execute subprocess
         start_time = time.perf_counter()
+        timeout_sec = (
+            float(self.search_timeout)
+            if self.search_timeout is not None
+            else float(3600 * len(indexes))
+        )
+
+        def _preserve_partial_json() -> Optional[str]:
+            if temp_output_json.exists() and temp_output_json.stat().st_size > 0:
+                partial_path = output_json.with_suffix(".partial.json")
+                shutil.copyfile(temp_output_json, partial_path)
+                return str(partial_path)
+            return None
 
         try:
             subprocess.run(
                 cmd,
                 check=True,
-                # Scale timeout with number of indexes
-                timeout=3600 * len(indexes),
+                timeout=timeout_sec,
             )
             elapsed_time = time.perf_counter() - start_time
 
@@ -403,17 +440,7 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
             delete=False,
         ) as f:
             temp_config_path = f.name
-            dataset_config = {
-                "name": dataset.name,
-                "base_file": dataset.base_file,
-                "query_file": dataset.query_file,
-                "distance": dataset.distance_metric,
-            }
-            # groundtruth_neighbors_file is optional in C++, but needed for recall calculation
-            if dataset.groundtruth_neighbors_file:
-                dataset_config["groundtruth_neighbors_file"] = (
-                    dataset.groundtruth_neighbors_file
-                )
+            dataset_config = self._dataset_json_config(dataset)
 
             # Build index list from ALL IndexConfig objects (matches runners.py)
             index_list = [
@@ -463,6 +490,8 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
             cmd.append("--force")
         if search_threads:
             cmd.append(f"--threads={search_threads}")
+        if self.gbench_args:
+            cmd.extend(self.gbench_args)
 
         cmd.append(temp_config_path)
 
@@ -495,13 +524,24 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
 
         # Execute subprocess
         start_time = time.perf_counter()
+        timeout_sec = (
+            float(self.search_timeout)
+            if self.search_timeout is not None
+            else float(3600 * len(indexes))
+        )
+
+        def _preserve_partial_json() -> Optional[str]:
+            if temp_output_json.exists() and temp_output_json.stat().st_size > 0:
+                partial_path = output_json.with_suffix(".partial.json")
+                shutil.copyfile(temp_output_json, partial_path)
+                return str(partial_path)
+            return None
 
         try:
             subprocess.run(
                 cmd,
                 check=True,
-                # Scale timeout with number of indexes
-                timeout=3600 * len(indexes),
+                timeout=timeout_sec,
             )
             elapsed_time = time.perf_counter() - start_time
 
@@ -533,6 +573,15 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
             if not benchmarks:
                 raise ValueError(
                     "No benchmarks found in Google Benchmark output"
+                )
+            failed_msgs = [
+                f"{b.get('name')}: {b.get('error_message')}"
+                for b in benchmarks
+                if b.get("error_occurred")
+            ]
+            if failed_msgs:
+                raise RuntimeError(
+                    "Benchmark error(s): " + "; ".join(failed_msgs)
                 )
 
             # Aggregate metrics across all benchmarks
@@ -576,7 +625,8 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
                 )
             ]
 
-        except subprocess.CalledProcessError as e:
+        except subprocess.TimeoutExpired as e:
+            partial_path = _preserve_partial_json()
             return [
                 SearchResult(
                     neighbors=np.array([]),
@@ -586,6 +636,27 @@ class CppGoogleBenchmarkBackend(BenchmarkBackend):
                     recall=0.0,
                     algorithm=first_index.algo,
                     search_params=first_index.search_params,
+                    metadata={
+                        "timed_out": True,
+                        "partial_json": partial_path,
+                    },
+                    success=False,
+                    error_message=f"Search timed out after {e.timeout}s",
+                )
+            ]
+
+        except subprocess.CalledProcessError as e:
+            partial_path = _preserve_partial_json()
+            return [
+                SearchResult(
+                    neighbors=np.array([]),
+                    distances=np.array([]),
+                    search_time_ms=time.perf_counter() - start_time,
+                    queries_per_second=0.0,
+                    recall=0.0,
+                    algorithm=first_index.algo,
+                    search_params=first_index.search_params,
+                    metadata={"partial_json": partial_path} if partial_path else {},
                     success=False,
                     error_message=f"Search failed: {e.stderr}",
                 )

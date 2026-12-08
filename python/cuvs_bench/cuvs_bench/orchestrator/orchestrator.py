@@ -670,7 +670,16 @@ class BenchmarkOrchestrator:
             groundtruth_neighbors_file=dataset_config.groundtruth_neighbors_file,
             groundtruth_distances_file=dataset_config.groundtruth_distances_file,
             distance_metric=dataset_config.distance,
-            metadata={"subset_size": dataset_config.subset_size},
+            metadata={
+                "subset_size": dataset_config.subset_size,
+                "subset_first_row": dataset_config.subset_first_row,
+                "dtype": dataset_config.dtype,
+                "filtering_rate": dataset_config.filtering_rate,
+                "filter_seed": dataset_config.filter_seed,
+                "filter_file": dataset_config.filter_file,
+                "groundtruth_filtered": dataset_config.groundtruth_filtered,
+                "query_filter_file": dataset_config.query_filter_file,
+            },
         )
 
     @staticmethod
