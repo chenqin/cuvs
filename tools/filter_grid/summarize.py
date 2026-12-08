@@ -828,7 +828,7 @@ def _write_crosscheck(clean: pd.DataFrame, winners: pd.DataFrame, run_dirs: List
 
     # 1. Upstream spot check vs Fork
     up_rows = clean[clean["run_id"].str.contains("upstream")]
-    fk_rows = clean[(clean["dataset"] == "deep10M-f16") & (clean["index"] == "cagra_d32")]
+    fk_rows = clean[(clean["dataset"] == "deep10M-f16") & (clean["index"] == "cagra_d32") & (clean["k"] == 10)]
     if not up_rows.empty and not fk_rows.empty:
         lines.append("## 1. Upstream (`99f8f00e66`) vs Fork (`cuvs-bench-filter`) Spot Check (`deep10M-f16`, `cagra_d32`)")
         lines.append("")
