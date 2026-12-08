@@ -61,7 +61,7 @@ How a filtered CAGRA search traverses the graph
 
 `PASSING_TWO_HOP` is intended for filters that pass a small fraction of the dataset, where `SCORE_ALL` computes most distances for nodes that are filtered out. The search only moves between nodes that pass the filter and are at most two hops apart in the graph, so `PASSING_TWO_HOP` is effective when the rows that pass the filter are close to each other in the graph. When fewer than roughly one row in `graph_degree * graph_degree` passes the filter, the search cannot move beyond its initial random seed nodes. When the rows that pass are spread uniformly over the dataset at a rate not far above that, the search converges slowly and needs a much larger `itopk_size` than `SCORE_ALL` for the same recall. Use `SCORE_ALL` or an exact search (`brute_force::search` with a bitset filter) for such filters.
 
-Only the MULTI_CTA search algorithm implements `PASSING_TWO_HOP`. Multi-partition search always uses `SCORE_ALL`.
+The MULTI_CTA and SINGLE_CTA search algorithms implement `PASSING_TWO_HOP` (AUTO selects MULTI_CTA unless `persistent` is set). Multi-partition search always uses `SCORE_ALL`.
 
 ```cpp
 enum class filter_expansion_mode {

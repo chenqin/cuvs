@@ -490,8 +490,9 @@ enum cuvsCagraHashMode { HASH = 0, SMALL = 1, AUTO_HASH = 100 };
  * CUVS_CAGRA_FILTER_SCORE_ALL for the same recall. Use CUVS_CAGRA_FILTER_SCORE_ALL or an exact
  * search (cuvsBruteForceSearch with a BITSET filter) for such filters.
  *
- * Only the MULTI_CTA search algorithm implements CUVS_CAGRA_FILTER_PASSING_TWO_HOP.
- * cuvsCagraSearchMultiPartition always uses CUVS_CAGRA_FILTER_SCORE_ALL.
+ * Both MULTI_CTA and SINGLE_CTA (including persistent search) implement
+ * CUVS_CAGRA_FILTER_PASSING_TWO_HOP. cuvsCagraSearchMultiPartition always uses
+ * CUVS_CAGRA_FILTER_SCORE_ALL.
  */
 enum cuvsCagraFilterExpansion {
   /** Compute the distance to every neighbor of a parent node; remove filtered-out nodes. */
@@ -596,10 +597,11 @@ struct cuvsCagraSearchParams {
    * How a filtered search traverses the graph (see `cuvsCagraFilterExpansion`).
    * Default: CUVS_CAGRA_FILTER_SCORE_ALL.
    *
-   * CUVS_CAGRA_FILTER_PASSING_TWO_HOP is implemented by the MULTI_CTA algorithm only. It selects
-   * MULTI_CTA when `algo` is AUTO, unless `persistent` is set. The other algorithms ignore it and
-   * log a warning. cuvsCagraSearchParamsCreate leaves `algo` at SINGLE_CTA (0), so `algo` must be
-   * set to MULTI_CTA (or AUTO) for CUVS_CAGRA_FILTER_PASSING_TWO_HOP to take effect.
+   * CUVS_CAGRA_FILTER_PASSING_TWO_HOP is implemented by both MULTI_CTA and SINGLE_CTA (including
+   * persistent search). When `algo` is AUTO, it selects MULTI_CTA unless `persistent` is set.
+   * MULTI_KERNEL ignores it and logs a warning. cuvsCagraSearchParamsCreate leaves `algo` at
+   * SINGLE_CTA (0), which runs CUVS_CAGRA_FILTER_PASSING_TWO_HOP directly; set `algo` to MULTI_CTA
+   * (or AUTO) for higher throughput at larger `itopk_size` or batch sizes.
    * cuvsCagraSearchMultiPartition always uses CUVS_CAGRA_FILTER_SCORE_ALL. The value has no effect
    * on a search without a filter.
    */

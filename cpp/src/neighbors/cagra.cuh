@@ -468,26 +468,30 @@ void plan_two_hop_bridges(search_params& params, const IndexT& idx, bool bitset_
 }
 
 /**
- * Resolve `params.algo` for a filtered search that uses PASSING_TWO_HOP or `query_bitsets`, which
- * are implemented by the MULTI_CTA search algorithm only.
+ * Resolve `params.algo` for a filtered search that uses PASSING_TWO_HOP or `query_bitsets`.
  *
- * AUTO becomes MULTI_CTA unless `persistent` is set (search_plan_impl_base then selects
- * SINGLE_CTA). If PASSING_TWO_HOP is requested and the algorithm is not MULTI_CTA after that, a
- * warning is logged, because the other algorithms ignore PASSING_TWO_HOP. `query_bitsets` with an
- * algorithm other than MULTI_CTA is rejected by search_plan_impl::check_params().
+ * `query_bitsets` is implemented by MULTI_CTA only, and PASSING_TWO_HOP is faster on MULTI_CTA
+ * even at large query batches. When `algo == AUTO` and `!persistent`, both select MULTI_CTA
+ * (`persistent` routes to SINGLE_CTA in search_plan_impl_base, which supports PASSING_TWO_HOP but
+ * rejects `query_bitsets`). Explicit `algo == SINGLE_CTA` also runs PASSING_TWO_HOP. If
+ * PASSING_TWO_HOP is requested with MULTI_KERNEL, a warning is logged.
  */
 inline void resolve_filtered_search_algo(search_params& params)
 {
   const bool two_hop = params.filter_expansion == filter_expansion_mode::PASSING_TWO_HOP;
-  if (!two_hop && params.query_bitsets == nullptr) { return; }
-  if (params.algo == search_algo::AUTO && !params.persistent) {
-    params.algo = search_algo::MULTI_CTA;
-    RAFT_LOG_DEBUG("Auto strategy: PASSING_TWO_HOP or query_bitsets set, selecting multi-cta");
-  } else if (two_hop && params.algo != search_algo::MULTI_CTA) {
-    RAFT_LOG_WARN(
-      "CAGRA filter_expansion PASSING_TWO_HOP is only supported with MULTI_CTA search (algo=%d); "
-      "filter_expansion will have no effect",
-      static_cast<int>(params.algo));
+  if (params.query_bitsets != nullptr || two_hop) {
+    if (params.algo == search_algo::AUTO && !params.persistent) {
+      params.algo = search_algo::MULTI_CTA;
+      RAFT_LOG_DEBUG("Auto strategy: %s set, selecting multi-cta",
+                     params.query_bitsets != nullptr ? "query_bitsets" : "PASSING_TWO_HOP");
+    }
+    if (two_hop && params.query_bitsets == nullptr && params.algo != search_algo::AUTO &&
+        params.algo != search_algo::MULTI_CTA && params.algo != search_algo::SINGLE_CTA) {
+      RAFT_LOG_WARN(
+        "CAGRA filter_expansion PASSING_TWO_HOP is only supported with MULTI_CTA and SINGLE_CTA "
+        "search (algo=%d); filter_expansion will have no effect",
+        static_cast<int>(params.algo));
+    }
   }
 }
 

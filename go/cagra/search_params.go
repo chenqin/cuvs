@@ -47,7 +47,7 @@ const (
 // converges slowly and needs a much larger itopk_size than FilterExpansionScoreAll for the same
 // recall. Use FilterExpansionScoreAll or an exact search for such filters.
 //
-// Only the MULTI_CTA search algorithm implements FilterExpansionPassingTwoHop.
+// Both MULTI_CTA and SINGLE_CTA (including persistent search) implement FilterExpansionPassingTwoHop.
 type FilterExpansion int
 
 const (
@@ -215,11 +215,12 @@ func (p *SearchParams) SetFilteringRate(filtering_rate float32) (*SearchParams, 
 // How a filtered search traverses the graph (see FilterExpansion).
 // Default: FilterExpansionScoreAll.
 //
-// FilterExpansionPassingTwoHop is implemented by the MULTI_CTA algorithm only. It selects
-// SearchAlgoMultiCta when the algo is SearchAlgoAuto. The other algorithms ignore it and log a
-// warning. CreateSearchParams leaves the algo at SearchAlgoSingleCta, so the algo must be set to
-// SearchAlgoMultiCta (or SearchAlgoAuto) for FilterExpansionPassingTwoHop to take effect. The
-// value has no effect on a search without a filter.
+// FilterExpansionPassingTwoHop is implemented by both MULTI_CTA and SINGLE_CTA (including
+// persistent search). It selects SearchAlgoMultiCta when the algo is SearchAlgoAuto (unless
+// persistent is set). MULTI_KERNEL ignores it and logs a warning. CreateSearchParams leaves the
+// algo at SearchAlgoSingleCta, which runs FilterExpansionPassingTwoHop directly; set the algo to
+// SearchAlgoMultiCta (or SearchAlgoAuto) for higher throughput at larger itopk_size or batch sizes.
+// The value has no effect on a search without a filter.
 func (p *SearchParams) SetFilterExpansion(filter_expansion FilterExpansion) (*SearchParams, error) {
 	CFilterExpansion := C.CUVS_CAGRA_FILTER_SCORE_ALL
 

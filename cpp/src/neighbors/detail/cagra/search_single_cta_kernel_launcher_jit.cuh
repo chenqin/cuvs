@@ -19,6 +19,7 @@
 #include "multi_partition_desc.hpp"
 #include "sample_filter_utils.cuh"  // For CagraSampleFilterWithQueryIdOffset
 #include "search_plan.cuh"          // For search_params
+#include "two_hop_filter_flags.cuh"
 #include "search_single_cta_kernel_launcher_common.cuh"
 #include "shared_launcher_jit.hpp"  // For shared JIT helper functions
 
@@ -533,12 +534,17 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
     float persistent_lifetime,
     float persistent_device_usage,
     bool topk_by_bitonic_sort,
-    bool bitonic_sort_and_merge_multi_warps) -> uint64_t
+    bool bitonic_sort_and_merge_multi_warps,
+    bool two_hop,
+    bool stones,
+    const cagra_sample_filter<SourceIndexT>& initial_filter_payload) -> uint64_t
   {
     (void)small_hash_bitlen;
     const uint64_t filter_key = cagra_sample_filter_hash<SourceIndexT>(sample_filter);
     const uint64_t bitonic_key =
-      (topk_by_bitonic_sort ? 1ULL : 0ULL) ^ (bitonic_sort_and_merge_multi_warps ? 2ULL : 0ULL);
+      (topk_by_bitonic_sort ? 1ULL : 0ULL) ^ (bitonic_sort_and_merge_multi_warps ? 2ULL : 0ULL) ^
+      (two_hop ? 4ULL : 0ULL) ^ (stones ? 8ULL : 0ULL) ^
+      (uint64_t(initial_filter_payload.flags) << 16);
     return uint64_t(graph.data_handle()) ^ uint64_t(source_indices_ptr) ^
            dataset_desc.get().codes_key ^ dataset_desc.get().team_size ^ num_itopk_candidates ^
            block_size ^ smem_size ^ hash_bitlen ^ small_hash_reset_interval ^ num_random_samplings ^
@@ -551,7 +557,9 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
     const dataset_descriptor_host<DataT, IndexT, DistanceT>& dataset_desc,
     bool topk_by_bitonic_sort,
     bool bitonic_sort_and_merge_multi_warps,
-    SampleFilterT sample_filter) -> std::shared_ptr<rtcx::algorithm_launcher>
+    SampleFilterT sample_filter,
+    bool two_hop,
+    bool stones) -> std::shared_ptr<rtcx::algorithm_launcher>
   {
     auto launcher = make_cagra_single_cta_jit_launcher<DataT,
                                                        IndexT,
@@ -562,7 +570,9 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
       topk_by_bitonic_sort,
       bitonic_sort_and_merge_multi_warps,
       true /* persistent */,
-      make_cagra_sample_filter_udf_fragment<SourceIndexT>(sample_filter));
+      make_cagra_sample_filter_udf_fragment<SourceIndexT>(sample_filter),
+      two_hop,
+      stones);
     if (!launcher) { RAFT_FAIL("Failed to get JIT launcher for CAGRA persistent search kernel"); }
     return launcher;
   }
@@ -590,12 +600,17 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
     float persistent_lifetime,
     float persistent_device_usage,
     bool topk_by_bitonic_sort,
-    bool bitonic_sort_and_merge_multi_warps)
+    bool bitonic_sort_and_merge_multi_warps,
+    bool two_hop,
+    bool stones,
+    cagra_sample_filter<SourceIndexT> initial_filter_payload)
     : persistent_runner_base_t{persistent_lifetime},
       launcher{make_persistent_launcher(dataset_desc.get(),
                                         topk_by_bitonic_sort,
                                         bitonic_sort_and_merge_multi_warps,
-                                        sample_filter)},
+                                        sample_filter,
+                                        two_hop,
+                                        stones)},
       block_size{block_size},
       worker_handles(0, stream, worker_handles_mr),
       job_descriptors(kMaxJobsNum, stream, job_descriptor_mr),
@@ -624,9 +639,12 @@ struct alignas(kCacheLineBytes) persistent_runner_jit_t : public persistent_runn
                                           persistent_lifetime,
                                           persistent_device_usage,
                                           topk_by_bitonic_sort,
-                                          bitonic_sort_and_merge_multi_warps))
+                                          bitonic_sort_and_merge_multi_warps,
+                                          two_hop,
+                                          stones,
+                                          initial_filter_payload))
   {
-    this->filter_payload = extract_cagra_sample_filter<SourceIndexT>(sample_filter, stream);
+    this->filter_payload = initial_filter_payload;
     const uint32_t query_id_offset = filter_payload.query_id_offset;
 
     // set kernel launch parameters
@@ -817,7 +835,12 @@ void select_and_run(
   const SourceIndexT* source_indices_ptr =
     source_indices.has_value() ? source_indices->data_handle() : nullptr;
 
-  const auto filter_payload      = extract_cagra_sample_filter<SourceIndexT>(sample_filter, stream);
+  auto filter_payload = extract_cagra_sample_filter<SourceIndexT>(sample_filter, stream);
+  set_cagra_filter_flags(filter_payload, sample_filter, ps);
+  set_two_hop_bridge_flags(
+    filter_payload, ps, static_cast<uint32_t>(graph.extent(1)), source_indices_ptr != nullptr);
+  smem_size +=
+    set_two_hop_stone_flags(filter_payload, ps, static_cast<uint32_t>(graph.extent(1)), block_size);
   const uint32_t query_id_offset = filter_payload.query_id_offset;
 
   // Use common logic to compute launch config
@@ -832,6 +855,8 @@ void select_and_run(
     // Use persistent runner for JIT kernels
     using runner_type =
       persistent_runner_jit_t<DataT, IndexT, DistanceT, SourceIndexT, SampleFilterT>;
+    const bool two_hop = (filter_payload.flags & kCagraFilterPassingTwoHop) != 0;
+    const bool stones  = two_hop && (filter_payload.flags & kCagraFilterStoneGateMask) != 0;
 
     // Ensure device descriptor is initialized on every search (including runner cache hits).
     (void)dataset_desc.dev_ptr(stream);
@@ -859,10 +884,16 @@ void select_and_run(
                                 ps.persistent_lifetime,
                                 ps.persistent_device_usage,
                                 topk_by_bitonic_sort,
-                                bitonic_sort_and_merge_multi_warps)
+                                bitonic_sort_and_merge_multi_warps,
+                                two_hop,
+                                stones,
+                                filter_payload)
       ->launch(topk_indices_ptr, topk_distances_ptr, queries_ptr, num_queries, topk);
     return;
   } else {
+    const bool two_hop =
+      (filter_payload.flags & kCagraFilterPassingTwoHop) != 0 && dev_seed_ptr == nullptr;
+    const bool stones = two_hop && (filter_payload.flags & kCagraFilterStoneGateMask) != 0;
     std::shared_ptr<rtcx::algorithm_launcher> launcher =
       make_cagra_single_cta_jit_launcher<DataT,
                                          IndexT,
@@ -873,7 +904,9 @@ void select_and_run(
         topk_by_bitonic_sort,
         bitonic_sort_and_merge_multi_warps,
         false /* persistent */,
-        make_cagra_sample_filter_udf_fragment<SourceIndexT>(sample_filter));
+        make_cagra_sample_filter_udf_fragment<SourceIndexT>(sample_filter),
+        two_hop,
+        stones);
     if (!launcher) { RAFT_FAIL("Failed to get JIT launcher for CAGRA search kernel"); }
 
     // Get the device descriptor pointer - dev_ptr() initializes it if needed

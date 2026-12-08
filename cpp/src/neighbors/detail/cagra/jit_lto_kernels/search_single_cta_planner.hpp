@@ -1,6 +1,8 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+ * Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
  */
 
 #pragma once
@@ -22,7 +24,24 @@ template <typename DataTag,
 struct CagraSingleCtaSearchPlanner
   : CagraPlannerBase<DataTag, IndexTag, DistanceTag, QueryTag, CodebookTag, SampleFilterJitTag> {
   static inline rtcx::launcher_jit_cache launcher_jit_cache{};
+  static inline rtcx::launcher_jit_cache launcher_jit_cache_two_hop{};
+  static inline rtcx::launcher_jit_cache launcher_jit_cache_stones{};
+  static inline rtcx::launcher_jit_cache launcher_jit_cache_p{};
+  static inline rtcx::launcher_jit_cache launcher_jit_cache_p_two_hop{};
+  static inline rtcx::launcher_jit_cache launcher_jit_cache_p_stones{};
 
+  static rtcx::launcher_jit_cache& launcher_cache(bool persistent, bool two_hop, bool stones)
+  {
+    if (persistent) {
+      return two_hop ? (stones ? launcher_jit_cache_p_stones : launcher_jit_cache_p_two_hop)
+                     : launcher_jit_cache_p;
+    }
+    return two_hop ? (stones ? launcher_jit_cache_stones : launcher_jit_cache_two_hop)
+                   : launcher_jit_cache;
+  }
+
+  /// Each entry point has its own launcher cache because `score_all`, `two_hop`, and `stones`
+  /// link the same static fragment tags.
   CagraSingleCtaSearchPlanner(cuvs::distance::DistanceType /*metric*/,
                               bool /*topk_by_bitonic_sort*/,
                               bool /*bitonic_sort_and_merge_multi_warps*/,
@@ -31,10 +50,24 @@ struct CagraSingleCtaSearchPlanner
                               bool /*is_vpq*/,
                               uint32_t /*pq_bits*/,
                               uint32_t /*pq_len*/,
-                              bool persistent = false)
+                              bool persistent = false,
+                              bool two_hop    = false,
+                              bool stones     = false)
     : CagraPlannerBase<DataTag, IndexTag, DistanceTag, QueryTag, CodebookTag, SampleFilterJitTag>(
-        persistent ? "search_single_cta_p" : "search_single_cta", launcher_jit_cache)
+        single_cta_entry_point(persistent, two_hop, stones),
+        launcher_cache(persistent, two_hop, stones))
   {
+    this->linktime_extra_options.push_back("-kernels-used=" + this->entrypoint);
+  }
+
+  static const char* single_cta_entry_point(bool persistent, bool two_hop, bool stones)
+  {
+    if (persistent) {
+      return two_hop ? (stones ? "search_single_cta_p_stones" : "search_single_cta_p_two_hop")
+                     : "search_single_cta_p_score_all";
+    }
+    return two_hop ? (stones ? "search_single_cta_stones" : "search_single_cta_two_hop")
+                   : "search_single_cta_score_all";
   }
 
   void add_search_kernel_fragment(bool topk_by_bitonic_sort,

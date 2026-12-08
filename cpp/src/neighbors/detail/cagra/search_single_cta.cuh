@@ -9,6 +9,7 @@
 #include "../neighbors_device_intrinsics.cuh"
 #include "bitonic.hpp"
 #include "device_memory_ops.hpp"
+#include "jit_lto_kernels/cagra_filter_payload.cuh"
 #include "hashmap.hpp"
 #include "search_plan.cuh"
 #include "search_single_cta_kernel.cuh"
@@ -56,6 +57,7 @@ struct search
   using DISTANCE_T = typename base_type::DISTANCE_T;
 
   using base_type::algo;
+  using base_type::filter_expansion;
   using base_type::hashmap_max_fill_rate;
   using base_type::hashmap_min_bitlen;
   using base_type::hashmap_mode;
@@ -68,6 +70,7 @@ struct search
   using base_type::search_width;
   using base_type::team_size;
   using base_type::thread_block_size;
+  using base_type::two_hop_bridges;
 
   using base_type::dim;
   using base_type::graph_degree;
@@ -132,12 +135,21 @@ struct search
     constexpr unsigned min_block_size_radix = 256;
     constexpr unsigned max_block_size       = 1024;
     //
+    const bool two_hop = (filter_expansion == filter_expansion_mode::PASSING_TWO_HOP);
+    const std::uint32_t two_hop_min_block =
+      two_hop_min_block_size(two_hop, two_hop_bridges, static_cast<std::uint32_t>(graph_degree));
     const std::uint32_t topk_ws_size = 3;
-    const std::uint32_t base_smem_size =
+    std::uint32_t base_smem_size =
       dataset_desc.smem_ws_size_in_bytes +
       (sizeof(INDEX_T) + sizeof(DISTANCE_T)) * result_buffer_size_32 +
       sizeof(INDEX_T) * hashmap::get_size(small_hash_bitlen) + sizeof(INDEX_T) * search_width +
       sizeof(std::uint32_t) * topk_ws_size + sizeof(std::uint32_t);
+    if (two_hop) {
+      base_smem_size += sizeof(int) + sizeof(INDEX_T) * graph_degree;
+      if (two_hop_min_block > 0) {
+        base_smem_size += sizeof(DISTANCE_T) * graph_degree + sizeof(std::uint32_t);
+      }
+    }
 
     std::uint32_t additional_smem_size = 0;
     if (num_itopk_candidates > 256) {  // radix sort
@@ -183,10 +195,25 @@ struct search
       // is small, that is, number of queries is low.
       cudaDeviceProp deviceProp = raft::resource::get_device_properties(res);
       RAFT_LOG_DEBUG("# multiProcessorCount: %d", deviceProp.multiProcessorCount);
-      while ((block_size < max_block_size) &&
-             (graph_degree * search_width * team_size >= block_size * 2) &&
+      const uint32_t target_block_work =
+        two_hop ? std::max<uint32_t>(graph_degree * search_width * team_size, 256u)
+                : (graph_degree * search_width * team_size);
+      while ((block_size < max_block_size) && (target_block_work >= block_size * 2) &&
              (max_queries <= (1024 / (block_size * 2)) * deviceProp.multiProcessorCount)) {
         block_size *= 2;
+      }
+    }
+    if (block_size < two_hop_min_block) {
+      if (thread_block_size == 0) {
+        while (block_size < two_hop_min_block && block_size < max_block_size) {
+          block_size *= 2;
+        }
+      } else {
+        RAFT_LOG_WARN(
+          "thread_block_size %u is smaller than the graph degree %u: PASSING_TWO_HOP follows every "
+          "bridge (see search_params::two_hop_bridges).",
+          block_size,
+          two_hop_min_block);
       }
     }
     RAFT_LOG_DEBUG("# thread_block_size: %u", block_size);

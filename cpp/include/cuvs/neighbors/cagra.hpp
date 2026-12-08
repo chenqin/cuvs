@@ -123,8 +123,8 @@ inline constexpr uint32_t kTraversalInt8ConstantNorm = 1u;
  * are spread uniformly, also those that stepping stones help, and applies a gate above 0 only to
  * the clustered filters for which it uses `PASSING_TWO_HOP`.
  *
- * Only the MULTI_CTA search algorithm implements `PASSING_TWO_HOP`. Multi-partition search always
- * uses `SCORE_ALL`.
+ * The MULTI_CTA and SINGLE_CTA search algorithms implement `PASSING_TWO_HOP` (AUTO selects
+ * MULTI_CTA unless `persistent` is set). Multi-partition search always uses `SCORE_ALL`.
  */
 enum class filter_expansion_mode {
   /** Compute the distance to every neighbor of a parent node; remove filtered-out nodes. */
@@ -232,10 +232,10 @@ struct search_params : cuvs::neighbors::search_params {
   /**
    * How a filtered search traverses the graph (see `filter_expansion_mode`).
    *
-   * `PASSING_TWO_HOP` is implemented by the MULTI_CTA algorithm only. It selects MULTI_CTA when
-   * `algo` is AUTO, unless `persistent` is set. The other algorithms ignore it and log a warning.
-   * Multi-partition search always uses `SCORE_ALL`. The value has no effect on a search without a
-   * filter.
+   * `PASSING_TWO_HOP` is implemented by both MULTI_CTA and SINGLE_CTA (including persistent search).
+   * When `algo` is AUTO, it selects MULTI_CTA unless `persistent` is set. MULTI_KERNEL ignores it
+   * and logs a warning. Multi-partition search always uses `SCORE_ALL`. The value has no effect on
+   * a search without a filter.
    */
   filter_expansion_mode filter_expansion = filter_expansion_mode::SCORE_ALL;
 
@@ -254,10 +254,13 @@ struct search_params : cuvs::neighbors::search_params {
    * bridges nearest to the query are followed first (equal distances: in graph order).
    *
    *   - 0 (default): automatic. A query follows its `b` nearest bridges, where `b` is the multiple
-   *     of 8 nearest to `(10.5 - d * p) / (d * p * (1 - p))`, the count at which `E(b)` is 10.5
-   *     rows, at least 8 and at most `d` (`d` when `p` is 0). The target of 10.5 rows and the step
-   *     of 8 were fitted at graph degree 32; the step keeps queries whose pass rates are close at
-   *     the same count. `p` is the share of rows that pass the query's filter:
+   *     of 8 nearest to `(target - d * p) / (d * p * (1 - p))`, at least 8 and at most `d` (`d` when
+   *     `p` is 0). Without stepping stones (`two_hop_stone_gate` <= 0), `target` is 10.5 (`E(b)` of
+   *     10.5 rows); with stepping stones (`two_hop_stone_gate` > 0), `target` is 6.0 so stepping
+   *     stones stay active down to ~0.6% pass rate at graph degree 32 (for example 8 bridges at 2%
+   *     and 16 at 1%). These constants and the step of 8 were fitted at graph degree 32; the step
+   *     keeps queries whose pass rates are close at the same count. `p` is the share of rows that
+   *     pass the query's filter:
    *       - with a `filtering::bitset_filter` (standard 32-bit packing) or `query_bitsets`, on an
    *         index without source indices: the share of set bits in up to 512 words of the query's
    *         bitset (every word of a shorter bitset, otherwise words at evenly spaced positions),
@@ -292,9 +295,9 @@ struct search_params : cuvs::neighbors::search_params {
    * stepping stone. A stone is filtered out, but it is sorted with the other nodes and can be
    * selected as a parent node, whose passing neighbors and nearest bridges are followed as for any
    * parent node. A stone is removed from the itopk list after its expansion, and the search never
-   * returns one. A search that follows every bridge adds no stones; at graph degree 32 the
-   * automatic number follows every bridge for a filter that passes less than about 1.1% of the
-   * rows.
+   * returned (a search that follows every bridge adds no stones; at graph degree 32 the
+   * automatic number follows every bridge for a filter that passes less than about 0.6% of the
+   * rows with stepping stones, or ~1.1% without them).
    *
    * A step adds at most one stone, and only while the mean number of neighbors that pass the filter
    * per parent node of its thread block, this step's parent node included, is below this value.
@@ -324,7 +327,7 @@ struct search_params : cuvs::neighbors::search_params {
    *
    * The value is used in steps of 1/16, and with a value above the graph degree the gate is always
    * open. Stepping stones take 8 bytes of shared memory per thread block. The other filter
-   * expansion modes and search algorithms otherwise ignore this value.
+   * expansion modes, MULTI_KERNEL, and multi-partition search otherwise ignore this value.
    */
   float two_hop_stone_gate = 0.0f;
 

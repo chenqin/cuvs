@@ -33,6 +33,7 @@
 #include "extern_device_functions.cuh"
 // Include shared JIT device functions
 #include "device_common_jit.cuh"
+#include "two_hop_jit.cuh"
 
 namespace cuvs::neighbors::cagra::detail::single_cta_search {
 
@@ -52,7 +53,9 @@ template <bool TOPK_BY_BITONIC_SORT,
           typename IndexT,
           typename DistanceT,
           typename SourceIndexT,
-          typename BitsetT = cagra_bitset<SourceIndexT>>
+          bool kPassingTwoHop = false,
+          bool kStones        = false,
+          typename BitsetT    = cagra_bitset<SourceIndexT>>
 RAFT_DEVICE_INLINE_FUNCTION void search_core(
   uintptr_t result_indices_ptr,
   DistanceT* const result_distances_ptr,
@@ -89,9 +92,24 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
 
   // Maps a graph node id to its source index (for output and filtering). The multi-partition bit
   // offset is NOT folded in here — it applies only to the bitset test below, not to output indices.
+  static_assert(kPassingTwoHop || !kStones, "stepping stones are part of PASSING_TWO_HOP");
+
   auto to_source_index = [source_indices_ptr](IndexT x) {
     return source_indices_ptr == nullptr ? static_cast<SourceIndexT>(x) : source_indices_ptr[x];
   };
+
+  const uint32_t* filter_words = nullptr;
+  if (filter_payload.flags & kCagraFilterBitsetWords) {
+    filter_words = static_cast<const BitsetT*>(filter_payload.filter_data)->bitset_ptr;
+  }
+  auto passes = [&](const IndexT node) -> bool {
+    const auto source = to_source_index(node);
+    if (filter_words != nullptr) { return (filter_words[source >> 5] >> (source & 31u)) & 1u; }
+    return sample_filter<SourceIndexT>(
+      query_id + query_id_offset, source, filter_payload.sample_filter_data());
+  };
+  const uint32_t* const node_filter_words =
+    (source_indices_ptr == nullptr) ? filter_words : nullptr;
 
 #ifdef _CLK_BREAKDOWN
   std::uint64_t clk_init                 = 0;
@@ -133,18 +151,79 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   auto* __restrict__ parent_list_buffer =
     reinterpret_cast<IndexT*>(visited_hash_buffer + small_hash_size);
   auto* __restrict__ topk_ws = reinterpret_cast<std::uint32_t*>(parent_list_buffer + search_width);
-  auto* terminate_flag       = reinterpret_cast<std::uint32_t*>(topk_ws + 3);
-  auto* __restrict__ smem_work_ptr = reinterpret_cast<std::uint32_t*>(terminate_flag + 1);
+  auto* terminate_flag     = reinterpret_cast<std::uint32_t*>(topk_ws + 3);
+  auto* result_position    = reinterpret_cast<int*>(terminate_flag + 1);
+  auto* __restrict__ bridges = reinterpret_cast<IndexT*>(result_position + 1);
+  auto* __restrict__ bridge_dist =
+    reinterpret_cast<DistanceT*>(bridges + graph_degree);
+  auto* __restrict__ bridge_count = reinterpret_cast<uint32_t*>(bridge_dist + graph_degree);
+  auto* __restrict__ stone_state  = reinterpret_cast<int*>(bridge_count + 1);
+
+  std::uint32_t* __restrict__ smem_work_ptr = reinterpret_cast<std::uint32_t*>(terminate_flag + 1);
+  if constexpr (kPassingTwoHop) {
+    uintptr_t next_smem = reinterpret_cast<uintptr_t>(bridges + graph_degree);
+    if ((filter_payload.flags & kCagraFilterNearestBridges) != 0) {
+      next_smem = reinterpret_cast<uintptr_t>(bridge_count + 1);
+      if constexpr (kStones) { next_smem += sizeof(int) * kTwoHopStoneStateWords; }
+    }
+    smem_work_ptr = reinterpret_cast<std::uint32_t*>(next_smem);
+  }
 
   // Set when the filter has removed an entry of the itopk list. It shares its word with
   // terminate_flag: it is only read before pickup_next_parents, which overwrites the word.
   auto filter_flag = terminate_flag;
 
+  const IndexT* const local_seed_ptr = seed_ptr ? seed_ptr + (num_seeds * query_id) : nullptr;
+
+  auto may_hold_filtered_out = [&]() -> bool {
+    if constexpr (!kPassingTwoHop) {
+      return true;
+    } else if constexpr (kStones) {
+      return local_seed_ptr != nullptr ||
+             ((filter_payload.flags & kCagraFilterStoneGateMask) != 0 && stone_state[1] != 0);
+    } else {
+      return local_seed_ptr != nullptr;
+    }
+  };
+
+  auto count_from_bitset = [&]() {
+    return (filter_payload.flags & kCagraFilterBridgeCountFromBitset) != 0 &&
+           filter_words != nullptr;
+  };
+  uint32_t sampled_passing = 0;
+  if (kPassingTwoHop && count_from_bitset()) {
+    const uint64_t num_rows    = graph_size > 0 ? graph_size : smem_desc->size;
+    const uint32_t num_words   = static_cast<uint32_t>((num_rows + 31) / 32);
+    const uint32_t num_samples = two_hop_sample_count(num_words);
+    for (uint32_t i = threadIdx.x; i < num_samples; i += blockDim.x) {
+      const uint32_t w = two_hop_sample_position(i, num_words);
+      sampled_passing += __popc(two_hop_sample_masked(filter_words[w], w, num_words, num_rows));
+    }
+  }
+
   if (threadIdx.x == 0) {
     terminate_flag[0] = 0;
     topk_ws[0]        = ~0u;
+    if constexpr (kPassingTwoHop) {
+      if ((filter_payload.flags & kCagraFilterNearestBridges) != 0) {
+        *bridge_count =
+          (filter_payload.flags & kCagraFilterBridgeCountFromBitset) != 0
+            ? (count_from_bitset() ? 0u : graph_degree)
+            : (filter_payload.flags & kCagraFilterBridgeCountMask) >> kCagraFilterBridgeCountShift;
+      }
+      if constexpr (kStones) {
+        if ((filter_payload.flags & kCagraFilterStoneGateMask) != 0) {
+          stone_state[0] = 0;
+          stone_state[1] = 0;
+        }
+      }
+    }
   }
 
+  for (uint32_t i = threadIdx.x; i < result_buffer_size_32; i += blockDim.x) {
+    result_indices_buffer[i]   = invalid_index;
+    result_distances_buffer[i] = utils::get_max_value<DistanceT>();
+  }
   // Init hashmap
   IndexT* local_visited_hashmap_ptr;
   if (small_hash_bitlen) {
@@ -156,29 +235,76 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
   }
   hashmap::init(local_visited_hashmap_ptr, hash_bitlen, 0);
   __syncthreads();
+  if constexpr (kPassingTwoHop) {
+    if (sampled_passing != 0) { atomicAdd(bridge_count, sampled_passing); }
+  }
   _CLK_REC(clk_init);
 
   // compute distance to randomly selecting nodes using JIT version
   _CLK_START();
-  const IndexT* const local_seed_ptr = seed_ptr ? seed_ptr + (num_seeds * query_id) : nullptr;
   // Get dataset_size directly from base descriptor
   IndexT dataset_size = smem_desc->size;
-  compute_distance_to_random_nodes_jit<IndexT, DistanceT, DataT>(result_indices_buffer,
-                                                                 result_distances_buffer,
-                                                                 smem_desc,
-                                                                 result_buffer_size,
-                                                                 num_distilation,
-                                                                 rand_xor_mask,
-                                                                 local_seed_ptr,
-                                                                 num_seeds,
-                                                                 local_visited_hashmap_ptr,
-                                                                 hash_bitlen,
-                                                                 (IndexT*)nullptr,
-                                                                 0,
-                                                                 0,
-                                                                 1,
-                                                                 graph_size);
+  if constexpr (kPassingTwoHop) {
+    if (local_seed_ptr == nullptr) {
+      device::compute_distance_to_random_passing_nodes_jit<IndexT, DistanceT, DataT>(
+        result_indices_buffer,
+        result_distances_buffer,
+        smem_desc,
+        result_buffer_size,
+        num_distilation,
+        rand_xor_mask,
+        local_visited_hashmap_ptr,
+        hash_bitlen,
+        static_cast<IndexT*>(nullptr),
+        0u,
+        query_id,
+        gridDim.y,
+        graph_size > 0 ? graph_size : dataset_size,
+        node_filter_words,
+        passes);
+    } else {
+      compute_distance_to_random_nodes_jit<IndexT, DistanceT, DataT>(result_indices_buffer,
+                                                                     result_distances_buffer,
+                                                                     smem_desc,
+                                                                     result_buffer_size,
+                                                                     num_distilation,
+                                                                     rand_xor_mask,
+                                                                     local_seed_ptr,
+                                                                     num_seeds,
+                                                                     local_visited_hashmap_ptr,
+                                                                     hash_bitlen,
+                                                                     (IndexT*)nullptr,
+                                                                     0,
+                                                                     0,
+                                                                     1,
+                                                                     graph_size);
+    }
+  } else {
+    compute_distance_to_random_nodes_jit<IndexT, DistanceT, DataT>(result_indices_buffer,
+                                                                   result_distances_buffer,
+                                                                   smem_desc,
+                                                                   result_buffer_size,
+                                                                   num_distilation,
+                                                                   rand_xor_mask,
+                                                                   local_seed_ptr,
+                                                                   num_seeds,
+                                                                   local_visited_hashmap_ptr,
+                                                                   hash_bitlen,
+                                                                   (IndexT*)nullptr,
+                                                                   0,
+                                                                   0,
+                                                                   1,
+                                                                   graph_size);
+  }
   __syncthreads();
+  if constexpr (kPassingTwoHop) {
+    if (count_from_bitset() && threadIdx.x == 0) {
+      const uint64_t num_rows = graph_size > 0 ? graph_size : smem_desc->size;
+      const uint64_t num_bits = two_hop_sample_rows(num_rows);
+      *bridge_count           = two_hop_bridge_count(
+        static_cast<float>(*bridge_count) / static_cast<float>(num_bits), graph_degree, kStones);
+    }
+  }
   _CLK_REC(clk_compute_1st_distance);
 
   std::uint32_t iter = 0;
@@ -186,13 +312,10 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     // The search ends after this sort. Filter the nodes that have not been used as parents (the
     // others have been filtered already) before the sort: the itopk list and the candidate list
     // have no node in common here, and the removed entries end up after all others.
-    if (iter + 1 == max_iteration) {
+    if (iter + 1 == max_iteration && may_hold_filtered_out()) {
       for (unsigned i = threadIdx.x; i < result_buffer_size; i += blockDim.x) {
         const auto node_id = result_indices_buffer[i];
-        if ((node_id & index_msb_1_mask) == 0 &&
-            !sample_filter<SourceIndexT>(query_id + query_id_offset,
-                                         to_source_index(node_id),
-                                         filter_payload.sample_filter_data())) {
+        if (node_id != invalid_index && (node_id & index_msb_1_mask) == 0 && !passes(node_id)) {
           result_distances_buffer[i] = utils::get_max_value<DistanceT>();
           result_indices_buffer[i]   = invalid_index;
           if (i < internal_topk) { *filter_flag = 1; }
@@ -306,41 +429,79 @@ RAFT_DEVICE_INLINE_FUNCTION void search_core(
     __syncthreads();
     // compute the norms between child nodes and query node using JIT version
     _CLK_START();
-    compute_distance_to_child_nodes_jit<IndexT, DistanceT, DataT>(
-      result_indices_buffer + internal_topk,
-      result_distances_buffer + internal_topk,
-      smem_desc,
-      knn_graph,
-      graph_degree,
-      local_visited_hashmap_ptr,
-      hash_bitlen,
-      (IndexT*)nullptr,
-      0u,
-      parent_list_buffer,
-      result_indices_buffer,
-      search_width);
+    if constexpr (kPassingTwoHop) {
+      if (threadIdx.x == 0) { result_position[0] = static_cast<int>(result_buffer_size); }
+      __syncthreads();
+      const uint32_t nearest_bridges =
+        (filter_payload.flags & kCagraFilterNearestBridges) != 0 ? *bridge_count : 0u;
+      const int stone_gate = static_cast<int>(
+        (filter_payload.flags & kCagraFilterStoneGateMask) >> kCagraFilterStoneGateShift);
+      for (uint32_t p = 0; p < search_width; p++) {
+        const IndexT parent_slot = parent_list_buffer[p];
+        if (parent_slot == invalid_index) { break; }
+        if (result_position[0] <= static_cast<int>(internal_topk)) { break; }
+        const IndexT parent_id = result_indices_buffer[parent_slot] & ~index_msb_1_mask;
+        device::expand_passing_children_jit<IndexT, DistanceT, DataT, kStones>(
+          result_indices_buffer,
+          smem_desc,
+          knn_graph,
+          graph_degree,
+          local_visited_hashmap_ptr,
+          hash_bitlen,
+          static_cast<IndexT*>(nullptr),
+          0u,
+          parent_id,
+          bridges,
+          result_position,
+          static_cast<int>(internal_topk),
+          node_filter_words,
+          passes,
+          nearest_bridges,
+          bridge_dist,
+          stone_state,
+          stone_gate);
+      }
+      device::finalize_passing_child_distances_jit<true>(result_indices_buffer,
+                                                         result_distances_buffer,
+                                                         smem_desc,
+                                                         result_position,
+                                                         static_cast<int>(internal_topk),
+                                                         static_cast<int>(result_buffer_size));
+      if (threadIdx.x == 0) { *filter_flag = 0; }
+    } else {
+      compute_distance_to_child_nodes_jit<IndexT, DistanceT, DataT>(
+        result_indices_buffer + internal_topk,
+        result_distances_buffer + internal_topk,
+        smem_desc,
+        knn_graph,
+        graph_degree,
+        local_visited_hashmap_ptr,
+        hash_bitlen,
+        (IndexT*)nullptr,
+        0u,
+        parent_list_buffer,
+        result_indices_buffer,
+        search_width);
+      if (threadIdx.x == 0) { *filter_flag = 0; }
+    }
     // Critical: __syncthreads() must be reached by ALL threads
     // If any thread is stuck in compute_distance_to_child_nodes_jit, this will hang
     __syncthreads();
     _CLK_REC(clk_compute_distance);
 
-    // Filtering - use extern sample_filter function
-    if (threadIdx.x == 0) { *filter_flag = 0; }
-    __syncthreads();
-
-    for (unsigned p = threadIdx.x; p < search_width; p += blockDim.x) {
-      if (parent_list_buffer[p] != invalid_index) {
-        const auto parent_id = result_indices_buffer[parent_list_buffer[p]] & ~index_msb_1_mask;
-        if (!sample_filter<SourceIndexT>(query_id + query_id_offset,
-                                         to_source_index(parent_id),
-                                         filter_payload.sample_filter_data())) {
-          result_distances_buffer[parent_list_buffer[p]] = utils::get_max_value<DistanceT>();
-          result_indices_buffer[parent_list_buffer[p]]   = invalid_index;
-          *filter_flag                                   = 1;
+    if (may_hold_filtered_out()) {
+      for (unsigned p = threadIdx.x; p < search_width; p += blockDim.x) {
+        if (parent_list_buffer[p] != invalid_index) {
+          const auto parent_id = result_indices_buffer[parent_list_buffer[p]] & ~index_msb_1_mask;
+          if (!passes(parent_id)) {
+            result_distances_buffer[parent_list_buffer[p]] = utils::get_max_value<DistanceT>();
+            result_indices_buffer[parent_list_buffer[p]]   = invalid_index;
+            *filter_flag                                   = 1;
+          }
         }
       }
+      __syncthreads();
     }
-    __syncthreads();
 
     iter++;
   }
@@ -416,7 +577,9 @@ template <bool TOPK_BY_BITONIC_SORT,
           typename DataT,
           typename IndexT,
           typename DistanceT,
-          typename SourceIndexT>
+          typename SourceIndexT,
+          bool kPassingTwoHop = false,
+          bool kStones        = false>
 __device__ void search_kernel_jit(
   uintptr_t result_indices_ptr,
   DistanceT* const result_distances_ptr,
@@ -451,7 +614,9 @@ __device__ void search_kernel_jit(
               DataT,
               IndexT,
               DistanceT,
-              SourceIndexT>(result_indices_ptr,
+              SourceIndexT,
+              kPassingTwoHop,
+              kStones>(result_indices_ptr,
                             result_distances_ptr,
                             top_k,
                             queries_ptr,
@@ -486,7 +651,9 @@ template <bool TOPK_BY_BITONIC_SORT,
           typename DataT,
           typename IndexT,
           typename DistanceT,
-          typename SourceIndexT>
+          typename SourceIndexT,
+          bool kPassingTwoHop = false,
+          bool kStones        = false>
 __device__ void search_single_cta_p_impl(
   worker_handle_t* worker_handles,
   job_desc_t<job_desc_traits<DataT, IndexT, DistanceT>>* job_descriptors,
@@ -561,7 +728,9 @@ __device__ void search_single_cta_p_impl(
                 DataT,
                 IndexT,
                 DistanceT,
-                SourceIndexT>(result_indices_ptr,
+                SourceIndexT,
+                kPassingTwoHop,
+                kStones>(result_indices_ptr,
                               result_distances_ptr,
                               top_k,
                               queries_ptr,
