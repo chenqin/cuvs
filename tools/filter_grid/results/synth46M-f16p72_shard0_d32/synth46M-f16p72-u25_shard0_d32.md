@@ -11,13 +11,35 @@
 - **`auto` cannot be combined with one filter per query**, so its results do not apply to that workload.
 - **Recall definition note.** `cuvs-bench` measures id-based recall summed over all queries without tie handling (`distinct_matches / min(k, gt_count)`), whereas `fsbench` averages per-query recall and also reports a tie-adjusted variant. `Recall_se` is the per-query standard error (`std / sqrt(N_queries)`).
 
-## Batch config: `b64` (batch=64, threads=1, stage=screen)
+## Batch config: `b1` (batch=1, threads=1, stage=finals)
 
 | Target | Arm | Best QPS | Interp QPS | Recall +/- SE | Eff itopk | Kernel | Mean Lat (ms) | Flags | Setting |
 |---|---|---|---|---|---|---|---|---|---|
-| 0.90 | auto | 338,900 | 339,273 | 0.9024 +/- 0.0027 | 40 | single_cta | 0.189 | - | itopk=40,sw=4,it=0,rs=2 |
-| 0.90 | auto_stock | 208,728 | 208,728 | 0.9550 +/- 0.0018 | 81 | multi_cta | 0.307 | - | itopk=81,sw=1,it=0,rs=1 |
-| 0.95 | auto | 214,508 | 214,996 | 0.9682 +/- 0.0014 | 256 | multi_cta | 0.298 | - | itopk=256,sw=1,it=0,rs=1 |
-| 0.95 | auto_stock | 208,728 | 208,728 | 0.9550 +/- 0.0018 | 81 | multi_cta | 0.307 | - | itopk=81,sw=1,it=0,rs=1 |
-| 0.99 | auto | 145,104 | 170,558 | 0.9930 +/- 0.0006 | 1024 | multi_cta | 0.441 | - | itopk=1024,sw=1,it=0,rs=1 |
-| 0.99 | auto_stock | 165,337 | 169,847 | 0.9938 +/- 0.0005 | 512 | multi_cta | 0.387 | - | itopk=512,sw=1,it=0,rs=1 |
+| 0.90 | auto | 6,192 | 6,192 | 0.9024 +/- 0.0027 | 40 | single_cta | 0.162 | - | itopk=40,sw=4,it=0,rs=2 |
+| 0.90 | auto_stock | 3,537 | 3,537 | 0.9940 +/- 0.0006 | 512 | single_cta | 0.283 | - | itopk=512,sw=1,it=0,rs=1 |
+| 0.95 | auto | 4,104 | 4,554 | 0.9678 +/- 0.0015 | 256 | multi_cta | 0.244 | - | itopk=256,sw=1,it=0,rs=1 |
+| 0.95 | auto_stock | 3,537 | 3,537 | 0.9940 +/- 0.0006 | 512 | single_cta | 0.283 | - | itopk=512,sw=1,it=0,rs=1 |
+| 0.99 | auto | 3,155 | 3,375 | 0.9930 +/- 0.0006 | 1024 | multi_cta | 0.317 | - | itopk=1024,sw=1,it=0,rs=1 |
+| 0.99 | auto_stock | 3,537 | 3,537 | 0.9940 +/- 0.0006 | 512 | single_cta | 0.283 | - | itopk=512,sw=1,it=0,rs=1 |
+
+## Batch config: `b64` (batch=64, threads=1, stage=finals)
+
+| Target | Arm | Best QPS | Interp QPS | Recall +/- SE | Eff itopk | Kernel | Mean Lat (ms) | Flags | Setting |
+|---|---|---|---|---|---|---|---|---|---|
+| 0.90 | auto | 370,813 | 370,813 | 0.9024 +/- 0.0027 | 40 | single_cta | 0.173 | - | itopk=40,sw=4,it=0,rs=2 |
+| 0.90 | auto_stock | 168,689 | 168,689 | 0.9938 +/- 0.0006 | 512 | multi_cta | 0.379 | - | itopk=512,sw=1,it=0,rs=1 |
+| 0.95 | auto | 220,990 | 254,746 | 0.9682 +/- 0.0014 | 256 | multi_cta | 0.290 | - | itopk=256,sw=1,it=0,rs=1 |
+| 0.95 | auto_stock | 168,689 | 168,689 | 0.9938 +/- 0.0006 | 512 | multi_cta | 0.379 | - | itopk=512,sw=1,it=0,rs=1 |
+| 0.99 | auto | 147,716 | 173,926 | 0.9929 +/- 0.0006 | 1024 | multi_cta | 0.433 | - | itopk=1024,sw=1,it=0,rs=1 |
+| 0.99 | auto_stock | 168,689 | 168,689 | 0.9938 +/- 0.0006 | 512 | multi_cta | 0.379 | - | itopk=512,sw=1,it=0,rs=1 |
+
+## Batch config: `b64x8` (batch=64, threads=8, stage=finals)
+
+| Target | Arm | Best QPS | Interp QPS | Recall +/- SE | Eff itopk | Kernel | Mean Lat (ms) | Flags | Setting |
+|---|---|---|---|---|---|---|---|---|---|
+| 0.90 | auto | 1,401,722 | 1,401,722 | 0.9024 +/- 0.0034 | 40 | single_cta | 0.526 | noisy(57.3%) | itopk=40,sw=4,it=0,rs=2 |
+| 0.90 | auto_stock | 295,607 | 295,607 | 0.9939 +/- 0.0007 | 512 | multi_cta | 2.006 | noisy(11.4%) | itopk=512,sw=1,it=0,rs=1 |
+| 0.95 | auto | 685,869 | 776,851 | 0.9682 +/- 0.0018 | 256 | multi_cta | 0.808 | noisy(13.6%) | itopk=256,sw=1,it=0,rs=1 |
+| 0.95 | auto_stock | 295,607 | 295,607 | 0.9939 +/- 0.0007 | 512 | multi_cta | 2.006 | noisy(11.4%) | itopk=512,sw=1,it=0,rs=1 |
+| 0.99 | auto | 277,334 | 340,122 | 0.9929 +/- 0.0008 | 1024 | multi_cta | 2.028 | noisy(11.1%) | itopk=1024,sw=1,it=0,rs=1 |
+| 0.99 | auto_stock | 295,607 | 295,607 | 0.9939 +/- 0.0007 | 512 | multi_cta | 2.006 | noisy(11.4%) | itopk=512,sw=1,it=0,rs=1 |

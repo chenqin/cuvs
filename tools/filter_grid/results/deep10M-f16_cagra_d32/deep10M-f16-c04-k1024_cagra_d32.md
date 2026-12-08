@@ -38,41 +38,41 @@
 | Target | Arm | Best QPS | Interp QPS | Recall +/- SE | Eff itopk | Kernel | Mean Lat (ms) | Flags | Setting |
 |---|---|---|---|---|---|---|---|---|---|
 | 0.90 | scoreall | 1,418 | 1,899 | 0.9454 +/- 0.0017 | 131072 | multi_cta | 45.147 | - | itopk=131072,sw=1,it=0,rs=1 |
-| 0.90 | scoreall_stock | not reached | - | 0.6714 +/- 0.0040 | 51200 | multi_cta | 10.972 | - | itopk=2048,sw=1,it=0,rs=1 |
-| 0.90 | twohop | 45,861 | 49,904 | 0.9647 +/- 0.0008 | 2048 | multi_cta | 1.396 | - | itopk=2048,sw=1,it=0,rs=2 |
-| 0.90 | twohop_stones | 43,175 | 49,155 | 0.9652 +/- 0.0007 | 2048 | multi_cta | 1.482 | - | itopk=2048,sw=1,it=0,rs=2,sg=4 |
-| 0.90 | auto | 45,428 | 49,581 | 0.9647 +/- 0.0008 | 2048 | multi_cta | 1.409 | - | itopk=2048,sw=1,it=0,rs=2 |
-| 0.90 | **ratio (twohop/scoreall)** | **32.35x** (range 32.10x..32.60x) | - | - | - | - | - | - | - |
-| 0.95 | scoreall | 1,192 | 1,348 | 0.9608 +/- 0.0014 | 131072 | multi_cta | 53.710 | - | itopk=131072,sw=1,it=64,rs=1 |
-| 0.95 | scoreall_stock | not reached | - | 0.6714 +/- 0.0040 | 51200 | multi_cta | 10.972 | - | itopk=2048,sw=1,it=0,rs=1 |
-| 0.95 | twohop | 45,861 | 46,777 | 0.9647 +/- 0.0008 | 2048 | multi_cta | 1.396 | - | itopk=2048,sw=1,it=0,rs=2 |
-| 0.95 | twohop_stones | 43,175 | 44,571 | 0.9652 +/- 0.0007 | 2048 | multi_cta | 1.482 | - | itopk=2048,sw=1,it=0,rs=2,sg=4 |
-| 0.95 | auto | 45,428 | 46,370 | 0.9647 +/- 0.0008 | 2048 | multi_cta | 1.409 | - | itopk=2048,sw=1,it=0,rs=2 |
-| 0.95 | **ratio (twohop/scoreall)** | **38.49x** (range 38.19x..38.78x) | - | - | - | - | - | - | - |
+| 0.90 | scoreall_stock | not reached | - | 0.6715 +/- 0.0040 | 51200 | multi_cta | 10.972 | - | itopk=2048,sw=1,it=0,rs=1 |
+| 0.90 | twohop | 45,509 | 49,746 | 0.9646 +/- 0.0008 | 2048 | multi_cta | 1.406 | - | itopk=2048,sw=1,it=0,rs=2 |
+| 0.90 | twohop_stones | 42,904 | 49,043 | 0.9652 +/- 0.0007 | 2048 | multi_cta | 1.492 | - | itopk=2048,sw=1,it=0,rs=2,sg=4 |
+| 0.90 | auto | 45,382 | 49,548 | 0.9647 +/- 0.0008 | 2048 | multi_cta | 1.410 | - | itopk=2048,sw=1,it=0,rs=2 |
+| 0.90 | **ratio (twohop/scoreall)** | **32.10x** (range 32.10x..32.60x) | - | - | - | - | - | - | - |
+| 0.95 | scoreall | 1,192 | 1,348 | 0.9608 +/- 0.0014 | 131072 | multi_cta | 53.711 | - | itopk=131072,sw=1,it=64,rs=1 |
+| 0.95 | scoreall_stock | not reached | - | 0.6715 +/- 0.0040 | 51200 | multi_cta | 10.972 | - | itopk=2048,sw=1,it=0,rs=1 |
+| 0.95 | twohop | 45,509 | 46,468 | 0.9646 +/- 0.0008 | 2048 | multi_cta | 1.406 | - | itopk=2048,sw=1,it=0,rs=2 |
+| 0.95 | twohop_stones | 42,904 | 44,339 | 0.9652 +/- 0.0007 | 2048 | multi_cta | 1.492 | - | itopk=2048,sw=1,it=0,rs=2,sg=4 |
+| 0.95 | auto | 45,382 | 46,326 | 0.9647 +/- 0.0008 | 2048 | multi_cta | 1.410 | - | itopk=2048,sw=1,it=0,rs=2 |
+| 0.95 | **ratio (twohop/scoreall)** | **38.19x** (range 38.18x..38.78x) | - | - | - | - | - | - | - |
 | 0.99 | scoreall | not reached | - | 0.9611 +/- 0.0014 | 131072 | multi_cta | 54.056 | - | itopk=131072,sw=1,it=64,rs=2 |
-| 0.99 | scoreall_stock | not reached | - | 0.6714 +/- 0.0040 | 51200 | multi_cta | 10.972 | - | itopk=2048,sw=1,it=0,rs=1 |
-| 0.99 | twohop | 27,777 | 29,513 | 0.9934 +/- 0.0002 | 4096 | multi_cta | 2.304 | - | itopk=4096,sw=1,it=0,rs=2 |
-| 0.99 | twohop_stones | 25,356 | 27,265 | 0.9937 +/- 0.0002 | 4096 | multi_cta | 2.524 | - | itopk=4096,sw=1,it=0,rs=2,sg=4 |
-| 0.99 | auto | 27,531 | 29,392 | 0.9934 +/- 0.0002 | 4096 | multi_cta | 2.325 | - | itopk=4096,sw=1,it=0,rs=2 |
+| 0.99 | scoreall_stock | not reached | - | 0.6715 +/- 0.0040 | 51200 | multi_cta | 10.972 | - | itopk=2048,sw=1,it=0,rs=1 |
+| 0.99 | twohop | 27,780 | 29,512 | 0.9934 +/- 0.0002 | 4096 | multi_cta | 2.304 | - | itopk=4096,sw=1,it=0,rs=2 |
+| 0.99 | twohop_stones | 25,365 | 27,278 | 0.9937 +/- 0.0002 | 4096 | multi_cta | 2.523 | - | itopk=4096,sw=1,it=0,rs=2,sg=4 |
+| 0.99 | auto | 27,520 | 29,384 | 0.9934 +/- 0.0002 | 4096 | multi_cta | 2.326 | - | itopk=4096,sw=1,it=0,rs=2 |
 
 ## Batch config: `b64x8` (batch=64, threads=8, stage=finals)
 
 | Target | Arm | Best QPS | Interp QPS | Recall +/- SE | Eff itopk | Kernel | Mean Lat (ms) | Flags | Setting |
 |---|---|---|---|---|---|---|---|---|---|
-| 0.90 | scoreall | 1,755 | 2,279 | 0.9452 +/- 0.0021 | 131072 | multi_cta | 359.701 | - | itopk=131072,sw=1,it=0,rs=1 |
-| 0.90 | scoreall_stock | not reached | - | 0.6709 +/- 0.0050 | 51200 | multi_cta | 85.770 | - | itopk=2048,sw=1,it=0,rs=1 |
-| 0.90 | twohop | 65,813 | 97,862 | 0.9649 +/- 0.0010 | 2048 | multi_cta | 7.836 | - | itopk=2048,sw=1,it=64,rs=2 |
-| 0.90 | twohop_stones | 59,040 | 89,086 | 0.9456 +/- 0.0014 | 2048 | multi_cta | 8.805 | tie | itopk=2048,sw=1,it=0,rs=1,sg=4 |
-| 0.90 | auto | 66,687 | 97,386 | 0.9647 +/- 0.0010 | 2048 | multi_cta | 7.798 | - | itopk=2048,sw=1,it=0,rs=2 |
-| 0.90 | **ratio (twohop/scoreall)** | **37.50x** (range 37.50x..37.50x) | - | - | - | - | - | - | - |
-| 0.95 | scoreall | 1,479 | 1,668 | 0.9607 +/- 0.0017 | 131072 | multi_cta | 427.207 | - | itopk=131072,sw=1,it=64,rs=1 |
-| 0.95 | scoreall_stock | not reached | - | 0.6709 +/- 0.0050 | 51200 | multi_cta | 85.770 | - | itopk=2048,sw=1,it=0,rs=1 |
-| 0.95 | twohop | 65,813 | 73,156 | 0.9649 +/- 0.0010 | 2048 | multi_cta | 7.836 | - | itopk=2048,sw=1,it=64,rs=2 |
-| 0.95 | twohop_stones | 58,853 | 59,000 | 0.9659 +/- 0.0009 | 2048 | multi_cta | 8.809 | - | itopk=2048,sw=1,it=64,rs=2,sg=4 |
-| 0.95 | auto | 66,687 | 73,651 | 0.9647 +/- 0.0010 | 2048 | multi_cta | 7.798 | - | itopk=2048,sw=1,it=0,rs=2 |
-| 0.95 | **ratio (twohop/scoreall)** | **44.50x** (range 44.50x..44.50x) | - | - | - | - | - | - | - |
-| 0.99 | scoreall | not reached | - | 0.9611 +/- 0.0017 | 131072 | multi_cta | 430.027 | - | itopk=131072,sw=1,it=64,rs=2 |
-| 0.99 | scoreall_stock | not reached | - | 0.6709 +/- 0.0050 | 51200 | multi_cta | 85.770 | - | itopk=2048,sw=1,it=0,rs=1 |
-| 0.99 | twohop | 34,267 | 34,295 | 0.9934 +/- 0.0003 | 4096 | multi_cta | 15.046 | - | itopk=4096,sw=1,it=64,rs=2 |
-| 0.99 | twohop_stones | 30,471 | 30,584 | 0.9936 +/- 0.0002 | 4096 | multi_cta | 17.020 | - | itopk=4096,sw=1,it=0,rs=2,sg=4 |
-| 0.99 | auto | 34,871 | 37,784 | 0.9934 +/- 0.0003 | 4096 | multi_cta | 15.108 | - | itopk=4096,sw=1,it=0,rs=2 |
+| 0.90 | scoreall | 1,753 | 2,278 | 0.9452 +/- 0.0021 | 131072 | multi_cta | 359.661 | noisy(4.4%) | itopk=131072,sw=1,it=0,rs=1 |
+| 0.90 | scoreall_stock | not reached | - | 0.6710 +/- 0.0050 | 51200 | multi_cta | 85.770 | noisy(18.1%) | itopk=2048,sw=1,it=0,rs=1 |
+| 0.90 | twohop | 65,944 | 97,702 | 0.9649 +/- 0.0010 | 2048 | multi_cta | 7.836 | - | itopk=2048,sw=1,it=64,rs=2 |
+| 0.90 | twohop_stones | 59,040 | 88,885 | 0.9456 +/- 0.0014 | 2048 | multi_cta | 8.805 | tie | itopk=2048,sw=1,it=0,rs=1,sg=4 |
+| 0.90 | auto | 66,687 | 97,222 | 0.9647 +/- 0.0010 | 2048 | multi_cta | 7.818 | - | itopk=2048,sw=1,it=0,rs=2 |
+| 0.90 | **ratio (twohop/scoreall)** | **37.62x** (range 37.50x..39.67x) | - | - | - | - | - | - | - |
+| 0.95 | scoreall | 1,474 | 1,666 | 0.9607 +/- 0.0017 | 131072 | multi_cta | 427.240 | noisy(5.8%) | itopk=131072,sw=1,it=64,rs=1 |
+| 0.95 | scoreall_stock | not reached | - | 0.6710 +/- 0.0050 | 51200 | multi_cta | 85.770 | noisy(18.1%) | itopk=2048,sw=1,it=0,rs=1 |
+| 0.95 | twohop | 65,944 | 73,225 | 0.9649 +/- 0.0010 | 2048 | multi_cta | 7.836 | - | itopk=2048,sw=1,it=64,rs=2 |
+| 0.95 | twohop_stones | 58,728 | 58,972 | 0.9659 +/- 0.0009 | 2048 | multi_cta | 8.817 | - | itopk=2048,sw=1,it=64,rs=2,sg=4 |
+| 0.95 | auto | 66,687 | 73,612 | 0.9647 +/- 0.0010 | 2048 | multi_cta | 7.818 | - | itopk=2048,sw=1,it=0,rs=2 |
+| 0.95 | **ratio (twohop/scoreall)** | **44.73x** (range 44.50x..47.74x) | - | - | - | - | - | - | - |
+| 0.99 | scoreall | not reached | - | 0.9611 +/- 0.0017 | 131072 | multi_cta | 430.032 | - | itopk=131072,sw=1,it=64,rs=2 |
+| 0.99 | scoreall_stock | not reached | - | 0.6710 +/- 0.0050 | 51200 | multi_cta | 85.770 | noisy(18.1%) | itopk=2048,sw=1,it=0,rs=1 |
+| 0.99 | twohop | 34,384 | 38,159 | 0.9934 +/- 0.0003 | 4096 | multi_cta | 15.032 | - | itopk=4096,sw=1,it=0,rs=2 |
+| 0.99 | twohop_stones | 30,257 | 30,331 | 0.9936 +/- 0.0002 | 4096 | multi_cta | 17.039 | - | itopk=4096,sw=1,it=0,rs=2,sg=4 |
+| 0.99 | auto | 34,871 | 37,759 | 0.9934 +/- 0.0003 | 4096 | multi_cta | 15.101 | - | itopk=4096,sw=1,it=0,rs=2 |

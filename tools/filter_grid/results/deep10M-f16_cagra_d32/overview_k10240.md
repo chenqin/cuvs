@@ -16,9 +16,18 @@
 | c01 | clustered | dataset | 1.000% | 0.90 | - | - | 11,663 | 10,816 | - |
 | c01 | clustered | dataset | 1.000% | 0.95 | - | - | 11,663 | 8,848 | - |
 | c01 | clustered | dataset | 1.000% | 0.99 | - | - | 11,663 | 8,848 | - |
+| c04 | clustered | dataset | 4.000% | 0.90 | - | - | 16,628 | 13,872 | - |
+| c04 | clustered | dataset | 4.000% | 0.95 | - | - | 16,628 | 13,352 | - |
+| c04 | clustered | dataset | 4.000% | 0.99 | - | - | 10,563 | 9,599 | - |
 | u01 | uniform | dataset | 1.002% | 0.90 | - | - | 16,641 | 5,276 | - |
 | u01 | uniform | dataset | 1.002% | 0.95 | - | - | 16,641 | 5,276 | - |
 | u01 | uniform | dataset | 1.002% | 0.99 | - | - | <0.99 (0.988) | 3,415 | - |
+| u04 | uniform | dataset | 4.000% | 0.90 | - | - | 21,071 | 10,352 | - |
+| u04 | uniform | dataset | 4.000% | 0.95 | - | - | 21,071 | 10,352 | - |
+| u04 | uniform | dataset | 4.000% | 0.99 | - | - | 12,847 | 6,213 | - |
+| u16 | uniform | dataset | 16.005% | 0.90 | - | - | 16,630 | 12,396 | - |
+| u16 | uniform | dataset | 16.005% | 0.95 | - | - | 16,630 | 12,396 | - |
+| u16 | uniform | dataset | 16.005% | 0.99 | - | - | 10,475 | 9,034 | - |
 
 ## Two-Hop vs Score-All Summary (`b64`)
 
@@ -27,9 +36,18 @@
 | c01 | clustered | dataset | 1.000% | 0.90 | - | - | 9,378 | 7,575 | - |
 | c01 | clustered | dataset | 1.000% | 0.95 | - | - | 9,378 | 6,933 | - |
 | c01 | clustered | dataset | 1.000% | 0.99 | - | - | 9,378 | 6,933 | - |
+| c04 | clustered | dataset | 4.000% | 0.90 | - | - | 13,272 | 12,058 | - |
+| c04 | clustered | dataset | 4.000% | 0.95 | - | - | 13,192 | 11,261 | - |
+| c04 | clustered | dataset | 4.000% | 0.99 | - | - | 8,188 | 7,406 | - |
 | u01 | uniform | dataset | 1.002% | 0.90 | - | - | 14,540 | 4,252 | - |
 | u01 | uniform | dataset | 1.002% | 0.95 | - | - | 14,540 | 4,252 | - |
 | u01 | uniform | dataset | 1.002% | 0.99 | - | - | <0.99 (0.988) | 2,645 | - |
+| u04 | uniform | dataset | 4.000% | 0.90 | - | - | 16,310 | 7,940 | - |
+| u04 | uniform | dataset | 4.000% | 0.95 | - | - | 16,310 | 7,940 | - |
+| u04 | uniform | dataset | 4.000% | 0.99 | - | - | 9,923 | 4,849 | - |
+| u16 | uniform | dataset | 16.005% | 0.90 | - | - | 13,097 | 11,604 | - |
+| u16 | uniform | dataset | 16.005% | 0.95 | - | - | 13,097 | 11,604 | - |
+| u16 | uniform | dataset | 16.005% | 0.99 | - | - | 8,071 | 7,126 | - |
 
 ## Two-Hop vs Score-All Summary (`b1`)
 
@@ -38,18 +56,29 @@
 | c01 | clustered | dataset | 1.000% | 0.90 | - | - | 1,258 | 1,155 | - |
 | c01 | clustered | dataset | 1.000% | 0.95 | - | - | 1,258 | 1,155 | - |
 | c01 | clustered | dataset | 1.000% | 0.99 | - | - | <0.99 (0.989) | 1,155 | - |
+| c04 | clustered | dataset | 4.000% | 0.90 | - | - | 1,862 | 1,922 | - |
+| c04 | clustered | dataset | 4.000% | 0.95 | - | - | 1,714 | 1,176 | - |
+| c04 | clustered | dataset | 4.000% | 0.99 | - | - | 1,154 | 1,176 | - |
 | u01 | uniform | dataset | 1.002% | 0.90 | - | - | 2,507 | 1,812 | - |
 | u01 | uniform | dataset | 1.002% | 0.95 | - | - | 2,507 | 1,812 | - |
 | u01 | uniform | dataset | 1.002% | 0.99 | - | - | <0.99 (0.988) | 571 | - |
+| u04 | uniform | dataset | 4.000% | 0.90 | - | - | 2,222 | 1,788 | - |
+| u04 | uniform | dataset | 4.000% | 0.95 | - | - | 2,222 | 1,788 | - |
+| u04 | uniform | dataset | 4.000% | 0.99 | - | - | 1,336 | 1,788 | - |
+| u16 | uniform | dataset | 16.005% | 0.90 | - | - | 1,907 | 1,925 | - |
+| u16 | uniform | dataset | 16.005% | 0.95 | - | - | 1,907 | 1,925 | - |
+| u16 | uniform | dataset | 16.005% | 0.99 | - | - | 1,222 | 1,216 | - |
 
 ## Uniform vs Clustered vs Mixed Side-by-Side (`b64x8`, recall >= 0.95)
 
 | Rate | Uniform TwoHop/SA | Clustered TwoHop/SA | Uniform Best TwoHop QPS | Clustered Best TwoHop QPS | Uniform SA QPS | Clustered SA QPS |
 |---|---|---|---|---|---|---|
 | 1% | - | - | 16,641 | 11,663 | - | - |
+| 4% | - | - | 21,071 | 16,628 | - | - |
 
 ## Uniform vs Clustered vs Mixed Side-by-Side (`b64`, recall >= 0.95)
 
 | Rate | Uniform TwoHop/SA | Clustered TwoHop/SA | Uniform Best TwoHop QPS | Clustered Best TwoHop QPS | Uniform SA QPS | Clustered SA QPS |
 |---|---|---|---|---|---|---|
 | 1% | - | - | 14,540 | 9,378 | - | - |
+| 4% | - | - | 16,310 | 13,192 | - | - |
