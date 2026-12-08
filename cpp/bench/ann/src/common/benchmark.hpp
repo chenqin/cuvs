@@ -179,7 +179,8 @@ void bench_search(::benchmark::State& state,
                   const configuration::index& index,
                   std::size_t search_param_ix,
                   std::shared_ptr<const dataset<T>> dataset,
-                  bool no_lap_sync)
+                  bool no_lap_sync,
+                  Mode metric_objective)
 {
   // NB: these two thread-local vars can be used within algo wrappers
   cuvs::bench::benchmark_thread_id = state.thread_index();
@@ -264,6 +265,15 @@ void bench_search(::benchmark::State& state,
     try {
       a->set_search_param(*search_param,
                           dataset->filter_bitset(current_algo_props->dataset_memory_type));
+      if (dataset->query_filters() != nullptr) {
+        a->set_query_filters(dataset->filter_bitset(MemoryType::kHostMmap),
+                             dataset->n_filters(),
+                             dataset->filter_words(),
+                             dataset->query_filters(),
+                             dataset->query_set_size(),
+                             dataset->filter_pass_counts().data(),
+                             dataset->base_n_rows());
+      }
     } catch (const std::exception& ex) {
       state.SkipWithError("An error occurred setting search parameters: " + std::string(ex.what()));
       return;
@@ -307,22 +317,35 @@ void bench_search(::benchmark::State& state,
     }
     // Initialize with algo, so that the timer.lap() object can sync with algo::get_sync_stream()
     cuda_timer gpu_timer{a};
+    const bool track_lap_percentiles = (metric_objective == Mode::kLatency);
+    std::vector<double> lap_ms;
     auto start = std::chrono::high_resolution_clock::now();
     {
       /* See the note above: GPU timing */
       [[maybe_unused]] auto gpu_all = gpu_timer.lap(no_lap_sync);
       for (auto _ : state) {
-        [[maybe_unused]] auto ntx_lap = nvtx.lap();
-        [[maybe_unused]] auto gpu_lap = gpu_timer.lap(!no_lap_sync);
-        try {
-          a->search(query_set + batch_offset * dataset->dim(),
-                    n_queries,
-                    k,
-                    neighbors_ptr + out_offset * k,
-                    distances_ptr + out_offset * k);
-        } catch (const std::exception& e) {
-          state.SkipWithError("Benchmark loop: " + std::string(e.what()));
-          break;
+        std::chrono::high_resolution_clock::time_point lap_t0;
+        if (track_lap_percentiles) { lap_t0 = std::chrono::high_resolution_clock::now(); }
+        {
+          [[maybe_unused]] auto ntx_lap = nvtx.lap();
+          [[maybe_unused]] auto gpu_lap = gpu_timer.lap(!no_lap_sync);
+          try {
+            a->set_batch_query_offset(static_cast<size_t>(batch_offset));
+            a->search(query_set + batch_offset * dataset->dim(),
+                      n_queries,
+                      k,
+                      neighbors_ptr + out_offset * k,
+                      distances_ptr + out_offset * k);
+          } catch (const std::exception& e) {
+            state.SkipWithError("Benchmark loop: " + std::string(e.what()));
+            break;
+          }
+        }
+        if (track_lap_percentiles) {
+          auto lap_t1 = std::chrono::high_resolution_clock::now();
+          lap_ms.push_back(
+            std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(lap_t1 - lap_t0)
+              .count());
         }
 
         // advance to the next batch
@@ -336,6 +359,18 @@ void bench_search(::benchmark::State& state,
     auto duration = std::chrono::duration_cast<std::chrono::duration<double>>(end - start).count();
     if (state.thread_index() == 0) { state.counters.insert({{"end_to_end", duration}}); }
     state.counters.insert({"Latency", {duration, benchmark::Counter::kAvgIterations}});
+    if (track_lap_percentiles && !lap_ms.empty()) {
+      std::sort(lap_ms.begin(), lap_ms.end());
+      auto percentile = [&](double q) -> double {
+        const double pos = q * static_cast<double>(lap_ms.size() - 1);
+        const auto lo    = static_cast<size_t>(pos);
+        const auto hi    = std::min(lo + 1, lap_ms.size() - 1);
+        const double w   = pos - static_cast<double>(lo);
+        return lap_ms[lo] * (1.0 - w) + lap_ms[hi] * w;
+      };
+      state.counters.insert({{"latency_p50_ms", percentile(0.50)},
+                             {"latency_p99_ms", percentile(0.99)}});
+    }
 
     if (gpu_timer.active()) {
       state.counters.insert({"GPU", {gpu_timer.total_time(), benchmark::Counter::kAvgIterations}});
@@ -384,6 +419,9 @@ void bench_search(::benchmark::State& state,
     recall_workers.reserve(num_helper_threads);
     std::vector<std::size_t> local_match_count(num_workers, 0);
     std::vector<std::size_t> local_total_count(num_workers, 0);
+    std::vector<double> local_r_sum(num_workers, 0.0);
+    std::vector<double> local_r_sum2(num_workers, 0.0);
+    std::vector<std::size_t> local_r_n(num_workers, 0);
 
     auto recall_range = [&](size_t start, size_t end, int tid) {
       for (size_t i_out_idx = start; i_out_idx < end; ++i_out_idx) {
@@ -391,6 +429,12 @@ void bench_search(::benchmark::State& state,
         auto [matching, total] = gt_maps->count_matches(orig_query_idx(i_out_idx), candidates, k);
         local_match_count[tid] += matching;
         local_total_count[tid] += total;
+        if (total > 0) {
+          const double r = static_cast<double>(matching) / static_cast<double>(total);
+          local_r_sum[tid] += r;
+          local_r_sum2[tid] += r * r;
+          local_r_n[tid] += 1;
+        }
       }
     };
 
@@ -407,17 +451,26 @@ void bench_search(::benchmark::State& state,
     for (auto& worker : recall_workers) {
       worker.join();
     }
-    match_count = std::accumulate(local_match_count.begin(), local_match_count.end(), size_t{0});
-    total_count = std::accumulate(local_total_count.begin(), local_total_count.end(), size_t{0});
+    match_count        = std::accumulate(local_match_count.begin(), local_match_count.end(), size_t{0});
+    total_count        = std::accumulate(local_total_count.begin(), local_total_count.end(), size_t{0});
+    const double r_sum = std::accumulate(local_r_sum.begin(), local_r_sum.end(), 0.0);
+    const double r_sum2 = std::accumulate(local_r_sum2.begin(), local_r_sum2.end(), 0.0);
+    const size_t r_n    = std::accumulate(local_r_n.begin(), local_r_n.end(), size_t{0});
 
-    double actual_recall = static_cast<double>(match_count) / static_cast<double>(total_count);
-    /* NOTE: recall in the throughput mode & filtering
-
-    When filtering is enabled, `total_count` may vary between individual threads, but we still take
-    the simple average across in-thread recalls. Strictly speaking, this is incorrect, but it's good
-    enough under assumption that the filtering is more-or-less uniform.
-    */
+    double actual_recall =
+      total_count == 0 ? 0.0 : static_cast<double>(match_count) / static_cast<double>(total_count);
+    double recall_se = 0.0;
+    if (r_n > 1) {
+      const double n_d = static_cast<double>(r_n);
+      const double var = std::max(0.0, (r_sum2 - (r_sum * r_sum) / n_d) / (n_d - 1.0));
+      recall_se        = std::sqrt(var / n_d);
+    }
     state.counters.insert({"Recall", {actual_recall, benchmark::Counter::kAvgThreads}});
+    state.counters.insert({"Recall_se", {recall_se, benchmark::Counter::kAvgThreads}});
+    if (state.thread_index() == 0) {
+      state.counters.insert(
+        {{"gt_short_queries", static_cast<double>(gt_maps->count_short_queries(k))}});
+    }
   }
 }
 
@@ -497,7 +550,7 @@ void register_search(std::shared_ptr<const dataset<T>> dataset,
       index.search_params[i].erase("override_suffix");
 
       auto* b = ::benchmark::RegisterBenchmark(
-                  index.name + suf, bench_search<T>, index, i, dataset, no_lap_sync)
+                  index.name + suf, bench_search<T>, index, i, dataset, no_lap_sync, metric_objective)
                   ->Unit(benchmark::kMillisecond)
                   /**
                    * The following are important for getting accuracy QPS measurements on both CPU
@@ -546,9 +599,34 @@ void dispatch_benchmark(std::string cmdline,
                                         query_file,
                                         dataset_conf.distance,
                                         gt_file,
-                                        search_mode ? dataset_conf.filtering_rate : std::nullopt);
+                                        search_mode ? dataset_conf.filtering_rate : std::nullopt,
+                                        dataset_conf.filter_seed,
+                                        search_mode ? dataset_conf.filter_file : std::nullopt,
+                                        dataset_conf.groundtruth_filtered,
+                                        search_mode ? dataset_conf.query_filter_file : std::nullopt);
   ::benchmark::AddCustomContext("dataset", dataset_conf.name);
   ::benchmark::AddCustomContext("distance", dataset_conf.distance);
+  if (search_mode) {
+    if (dataset_conf.filtering_rate.has_value()) {
+      ::benchmark::AddCustomContext("filtering_rate", std::to_string(*dataset_conf.filtering_rate));
+    }
+    if (dataset_conf.filter_seed.has_value()) {
+      ::benchmark::AddCustomContext("filter_seed", std::to_string(*dataset_conf.filter_seed));
+    }
+    if (dataset_conf.filter_file.has_value()) {
+      ::benchmark::AddCustomContext("filter_file", *dataset_conf.filter_file);
+    }
+    if (dataset_conf.query_filter_file.has_value()) {
+      ::benchmark::AddCustomContext("query_filter_file", *dataset_conf.query_filter_file);
+    }
+    if (dataset_conf.groundtruth_filtered) {
+      ::benchmark::AddCustomContext("groundtruth_filtered", "true");
+    }
+    if (dataset->filter_pass_count().has_value()) {
+      ::benchmark::AddCustomContext("filter_pass_count",
+                                    std::to_string(*dataset->filter_pass_count()));
+    }
+  }
   std::vector<configuration::index>& indices = conf.get_indices();
   if (build_mode) {
     if (file_exists(base_file)) {

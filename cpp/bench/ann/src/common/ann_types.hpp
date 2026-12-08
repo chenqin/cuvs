@@ -7,6 +7,7 @@
 
 #include "cuda_stub.hpp"  // cudaStream_t
 
+#include <cstdint>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -79,6 +80,22 @@ struct algo_property {
   // neighbors/distances should have same memory type as queries
   MemoryType query_memory_type;
 };
+
+inline auto count_bitset_passing_bits(const uint32_t* data, size_t n_rows) -> size_t
+{
+  if (data == nullptr || n_rows == 0) { return 0; }
+  const size_t full_words = n_rows / 32;
+  const size_t rem_bits   = n_rows % 32;
+  size_t count            = 0;
+  for (size_t i = 0; i < full_words; ++i) {
+    count += static_cast<size_t>(__builtin_popcount(data[i]));
+  }
+  if (rem_bits > 0) {
+    const uint32_t mask = (uint32_t{1} << rem_bits) - uint32_t{1};
+    count += static_cast<size_t>(__builtin_popcount(data[full_words] & mask));
+  }
+  return count;
+}
 
 class algo_base {
  public:
@@ -158,6 +175,18 @@ class algo : public algo_base {
   // The client code should call set_search_dataset() before searching,
   // and should not release dataset before searching is finished.
   virtual void set_search_dataset(const T* /*dataset*/, size_t /*nrow*/) {};
+
+  virtual void set_query_filters(const uint32_t* /*filters*/,
+                                 size_t /*n_filters*/,
+                                 size_t /*filter_words*/,
+                                 const uint32_t* /*query_filter_ids*/,
+                                 size_t /*n_queries*/,
+                                 const uint64_t* /*filter_pass_counts*/,
+                                 size_t /*base_n_rows*/)
+  {
+  }
+
+  virtual void set_batch_query_offset(size_t /*batch_offset*/) {}
 
   /**
    * Make a shallow copy of the algo wrapper that shares the resources and ensures thread-safe

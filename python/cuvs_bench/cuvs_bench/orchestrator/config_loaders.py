@@ -123,6 +123,13 @@ class DatasetConfig:
     distance: str = "euclidean"
     dims: Optional[int] = None
     subset_size: Optional[int] = None
+    dtype: Optional[str] = None
+    subset_first_row: Optional[int] = None
+    filtering_rate: Optional[float] = None
+    filter_seed: Optional[int] = None
+    filter_file: Optional[str] = None
+    groundtruth_filtered: Optional[bool] = None
+    query_filter_file: Optional[str] = None
 
 
 class ConfigLoader(ABC):
@@ -294,7 +301,14 @@ class ConfigLoader(ABC):
             ),
             distance=dataset_conf.get("distance", "euclidean"),
             dims=dataset_conf.get("dims"),
-            subset_size=subset_size,
+            subset_size=subset_size if subset_size is not None else dataset_conf.get("subset_size"),
+            dtype=dataset_conf.get("dtype"),
+            subset_first_row=dataset_conf.get("subset_first_row"),
+            filtering_rate=dataset_conf.get("filtering_rate"),
+            filter_seed=dataset_conf.get("filter_seed"),
+            filter_file=_resolve(dataset_conf.get("filter_file")),
+            groundtruth_filtered=dataset_conf.get("groundtruth_filtered"),
+            query_filter_file=_resolve(dataset_conf.get("query_filter_file")),
         )
 
     def load_yaml_file(self, file_path: str) -> dict:
@@ -421,12 +435,9 @@ class CppGBenchConfigLoader(ConfigLoader):
     def gpu_present(self) -> bool:
         """Check if GPU is available (cached)."""
         if self._gpu_present is None:
-            try:
-                import rmm  # noqa: F401
+            from ..backends.base import detect_gpu_available
 
-                self._gpu_present = True
-            except ImportError:
-                self._gpu_present = False
+            self._gpu_present = detect_gpu_available()
         return self._gpu_present
 
     def _discover_algo_groups(
@@ -539,6 +550,8 @@ class CppGBenchConfigLoader(ConfigLoader):
         count = kwargs.get("count", 10)
         batch_size = kwargs.get("batch_size", 10000)
         subset_size = kwargs.get("subset_size")
+        gbench_args = kwargs.get("gbench_args")
+        search_timeout = kwargs.get("search_timeout")
 
         executables_to_run = {}
 
@@ -623,6 +636,8 @@ class CppGBenchConfigLoader(ConfigLoader):
                     "dataset": data["dataset"],
                     "output_filename": file_name,
                     "algo": index_configs[0].algo if index_configs else "",
+                    **({"gbench_args": gbench_args} if gbench_args else {}),
+                    **({"search_timeout": search_timeout} if search_timeout is not None else {}),
                 },
             )
             benchmark_configs.append(config)

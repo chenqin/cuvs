@@ -44,6 +44,10 @@ class configuration {
     std::string dtype;
 
     std::optional<double> filtering_rate{std::nullopt};
+    std::optional<uint64_t> filter_seed{std::nullopt};
+    std::optional<std::string> filter_file{std::nullopt};
+    bool groundtruth_filtered{false};
+    std::optional<std::string> query_filter_file{std::nullopt};
   };
 
   [[nodiscard]] inline auto get_dataset_conf() const -> const dataset_conf&
@@ -86,8 +90,29 @@ class configuration {
     dataset_conf_.base_file  = combine_path(data_prefix, conf.at("base_file"));
     dataset_conf_.query_file = combine_path(data_prefix, conf.at("query_file"));
     dataset_conf_.distance   = conf.at("distance");
-    if (conf.contains("filtering_rate")) {
-      dataset_conf_.filtering_rate.emplace(conf.at("filtering_rate"));
+    if (conf.contains("filtering_rate") && !conf.at("filtering_rate").is_null()) {
+      dataset_conf_.filtering_rate.emplace(conf.at("filtering_rate").get<double>());
+    }
+    if (conf.contains("filter_seed") && !conf.at("filter_seed").is_null()) {
+      dataset_conf_.filter_seed.emplace(conf.at("filter_seed").get<uint64_t>());
+    }
+    if (conf.contains("filter_file") && !conf.at("filter_file").is_null()) {
+      dataset_conf_.filter_file = combine_path(data_prefix, conf.at("filter_file"));
+    }
+    if (conf.contains("groundtruth_filtered") && !conf.at("groundtruth_filtered").is_null()) {
+      dataset_conf_.groundtruth_filtered = conf.at("groundtruth_filtered").get<bool>();
+    }
+    if (conf.contains("query_filter_file") && !conf.at("query_filter_file").is_null()) {
+      dataset_conf_.query_filter_file = combine_path(data_prefix, conf.at("query_filter_file"));
+    }
+    if (dataset_conf_.filter_file.has_value() && dataset_conf_.filtering_rate.has_value()) {
+      throw std::invalid_argument("dataset: 'filtering_rate' and 'filter_file' are mutually exclusive");
+    }
+    if (dataset_conf_.filter_file.has_value() && dataset_conf_.filter_seed.has_value()) {
+      throw std::invalid_argument("dataset: 'filter_seed' cannot be combined with 'filter_file'");
+    }
+    if (dataset_conf_.query_filter_file.has_value() && !dataset_conf_.filter_file.has_value()) {
+      throw std::invalid_argument("dataset: 'query_filter_file' requires 'filter_file'");
     }
 
     if (conf.contains("groundtruth_neighbors_file")) {

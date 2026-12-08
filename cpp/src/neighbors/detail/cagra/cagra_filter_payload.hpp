@@ -52,9 +52,7 @@ struct cagra_device_payload_owner {
 
     ~state() noexcept
     {
-      if (device_payload != nullptr) {
-        RAFT_CUDA_TRY_NO_THROW(cudaFreeAsync(device_payload, stream));
-      }
+      if (device_payload != nullptr) { RAFT_CUDA_TRY_NO_THROW(cudaFree(device_payload)); }
       if (ready_event != nullptr) { RAFT_CUDA_TRY_NO_THROW(cudaEventDestroy(ready_event)); }
     }
 

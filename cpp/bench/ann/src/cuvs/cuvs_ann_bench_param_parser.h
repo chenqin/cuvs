@@ -5,6 +5,12 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cctype>
+#include <stdexcept>
+#include <string>
+#include <unordered_set>
+
 #undef WARP_SIZE
 #ifdef CUVS_ANN_BENCH_USE_CUVS_BRUTE_FORCE
 #include "cuvs_wrapper.h"
@@ -506,10 +512,59 @@ cuvs::bench::AllocatorType parse_allocator(std::string mem_type)
     mem_type.c_str());
 }
 
+template <typename Dummy, typename P = cuvs::neighbors::cagra::search_params>
+constexpr bool kHasCagraFilterExpansion = requires(P p) { p.filter_expansion; };
+
+template <typename Dummy, typename P = cuvs::neighbors::cagra::search_params>
+constexpr bool kHasCagraTwoHopBridges = requires(P p) { p.two_hop_bridges; };
+
+template <typename Dummy, typename P = cuvs::neighbors::cagra::search_params>
+constexpr bool kHasCagraTwoHopStoneGate = requires(P p) { p.two_hop_stone_gate; };
+
+template <typename Dummy, typename P = cuvs::neighbors::cagra::search_params>
+constexpr bool kHasCagraSelectTopk = requires(P p) { p.select_topk; };
+
 template <typename T, typename IdxT>
 void parse_search_param(const nlohmann::json& conf,
                         typename cuvs::bench::cuvs_cagra<T, IdxT>::search_param& param)
 {
+  static const std::unordered_set<std::string> kAllowedKeys = {
+    "itopk",
+    "search_width",
+    "max_iterations",
+    "persistent",
+    "persistent_lifetime",
+    "persistent_device_usage",
+    "thread_block_size",
+    "algo",
+    "graph_memory_type",
+    "internal_dataset_memory_type",
+    "refine_ratio",
+    "filter_expansion",
+    "two_hop_bridges",
+    "two_hop_stone_gate",
+    "num_random_samplings",
+    "filtering_rate",
+    "select_topk",
+    "label",
+    "dynamic_batching",
+    "dynamic_batching_max_batch_size",
+    "dynamic_batching_conservative_dispatch",
+    "dynamic_batching_dispatch_timeout_ms",
+    "dynamic_batching_n_queues",
+    "k",
+    "n_queries",
+    "dataset_memory_type",
+    "query_memory_type",
+    "override_suffix",
+    "merge_mode",
+  };
+  for (auto it = conf.begin(); it != conf.end(); ++it) {
+    if (kAllowedKeys.find(it.key()) == kAllowedKeys.end()) {
+      THROW("Unknown cuvs_cagra search parameter: '%s'", it.key().c_str());
+    }
+  }
+
   if (conf.contains("itopk")) { param.p.itopk_size = conf.at("itopk"); }
   if (conf.contains("search_width")) { param.p.search_width = conf.at("search_width"); }
   if (conf.contains("max_iterations")) { param.p.max_iterations = conf.at("max_iterations"); }
@@ -522,6 +577,77 @@ void parse_search_param(const nlohmann::json& conf,
   }
   if (conf.contains("thread_block_size")) {
     param.p.thread_block_size = conf.at("thread_block_size");
+  }
+  if (conf.contains("num_random_samplings")) {
+    param.p.num_random_samplings = conf.at("num_random_samplings");
+  }
+  if (conf.contains("filter_expansion")) {
+    std::string mode = conf.at("filter_expansion");
+    std::transform(mode.begin(), mode.end(), mode.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+    if constexpr (kHasCagraFilterExpansion<T>) {
+      auto& p_ref = param.p;
+      using mode_t = decltype(p_ref.filter_expansion);
+      if (mode == "score_all") {
+        p_ref.filter_expansion = static_cast<mode_t>(0);
+      } else if (mode == "passing_two_hop" || mode == "two_hop") {
+        p_ref.filter_expansion = static_cast<mode_t>(1);
+      } else if (mode == "auto") {
+        p_ref.filter_expansion = static_cast<mode_t>(100);
+      } else {
+        THROW("Invalid value for filter_expansion: '%s'", mode.c_str());
+      }
+    } else if (mode != "score_all") {
+      THROW("filter_expansion '%s' requires fork two-hop support", mode.c_str());
+    }
+  }
+  if (conf.contains("two_hop_bridges")) {
+    if constexpr (kHasCagraTwoHopBridges<T>) {
+      auto& p_ref = param.p;
+      if (conf.at("two_hop_bridges").is_string()) {
+        std::string s = conf.at("two_hop_bridges");
+        if (s == "every") {
+          p_ref.two_hop_bridges = ~uint32_t{0};
+        } else {
+          THROW("Invalid string value for two_hop_bridges: '%s'", s.c_str());
+        }
+      } else {
+        p_ref.two_hop_bridges = conf.at("two_hop_bridges");
+      }
+    } else {
+      THROW("two_hop_bridges requires fork two-hop support");
+    }
+  }
+  if (conf.contains("two_hop_stone_gate")) {
+    if constexpr (kHasCagraTwoHopStoneGate<T>) {
+      auto& p_ref = param.p;
+      p_ref.two_hop_stone_gate = conf.at("two_hop_stone_gate");
+    } else {
+      THROW("two_hop_stone_gate requires fork two-hop support");
+    }
+  }
+  if (conf.contains("select_topk")) {
+    const bool sel = conf.at("select_topk").get<bool>();
+    if constexpr (kHasCagraSelectTopk<T>) {
+      auto& p_ref       = param.p;
+      p_ref.select_topk = sel;
+    } else if (!sel) {
+      THROW("select_topk=false requires fork two-hop support");
+    }
+  }
+  if (conf.contains("filtering_rate")) {
+    if (conf.at("filtering_rate").is_string()) {
+      std::string s = conf.at("filtering_rate");
+      if (s == "known") {
+        param.known_filtering_rate = true;
+      } else {
+        THROW("Invalid string value for filtering_rate: '%s'", s.c_str());
+      }
+    } else {
+      param.known_filtering_rate = false;
+      param.p.filtering_rate     = conf.at("filtering_rate");
+    }
   }
   if (conf.contains("algo")) {
     if (conf.at("algo") == "single_cta") {

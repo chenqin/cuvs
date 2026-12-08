@@ -18,6 +18,7 @@
 #include <cuvs/neighbors/ivf_pq.hpp>
 #include <cuvs/neighbors/nn_descent.hpp>
 #include <cuvs/preprocessing/quantize/pq.hpp>
+#include <cuvs/selection/select_k.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/device_resources.hpp>
 #include <raft/core/logger.hpp>
@@ -29,10 +30,12 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <raft/util/integer_utils.hpp>
@@ -149,6 +152,7 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
 
   struct search_param : public search_param_base {
     cuvs::neighbors::cagra::search_params p;
+    bool known_filtering_rate = false;
     float refine_ratio;
     AllocatorType graph_mem   = AllocatorType::kDevice;
     AllocatorType dataset_mem = AllocatorType::kDevice;
@@ -192,6 +196,19 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
   void build(const T* dataset, size_t nrow) final;
 
   void set_search_param(const search_param_base& param, const void* filter_bitset) override;
+
+  void set_query_filters(const uint32_t* filters,
+                         size_t n_filters,
+                         size_t filter_words,
+                         const uint32_t* query_filter_ids,
+                         size_t n_queries,
+                         const uint64_t* filter_pass_counts,
+                         size_t base_n_rows) override;
+
+  void set_batch_query_offset(size_t batch_offset) override
+  {
+    current_batch_offset_ = batch_offset;
+  }
 
   void set_search_dataset(const T* dataset, size_t nrow) override;
 
@@ -265,6 +282,16 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
   bool dynamic_batching_conservative_dispatch_;
 
   std::shared_ptr<cuvs::neighbors::filtering::base_filter> filter_;
+  std::shared_ptr<rmm::device_uvector<uint32_t>> filter_bitset_dev_;
+  const void* last_host_bitset_{nullptr};
+  const void* last_counted_bitset_{nullptr};
+  float cached_known_filtering_rate_{-1.0f};
+  bool known_filtering_rate_{false};
+  std::shared_ptr<rmm::device_uvector<uint32_t>> query_filters_dev_;
+  std::shared_ptr<rmm::device_uvector<const uint32_t*>> query_bitset_ptrs_dev_;
+  std::shared_ptr<std::vector<float>> query_filtering_rates_;
+  const uint32_t* last_query_filters_host_{nullptr};
+  size_t current_batch_offset_{0};
   std::vector<std::shared_ptr<index_type>> sub_indices_;
   std::vector<std::shared_ptr<host_index_type>> sub_host_indices_;
   std::shared_ptr<std::vector<raft::device_matrix<T, int64_t, raft::row_major>>>
@@ -443,8 +470,51 @@ template <typename T, typename IdxT>
 void cuvs_cagra<T, IdxT>::set_search_param(const search_param_base& param,
                                            const void* filter_bitset)
 {
-  if (index_) { filter_ = make_cuvs_filter(filter_bitset, index_->size()); }
   auto sp = dynamic_cast<const search_param&>(param);
+  known_filtering_rate_ = sp.known_filtering_rate;
+
+  if (index_) {
+    const void* device_bitset = nullptr;
+    if (filter_bitset != nullptr) {
+      if (detail::is_device_accessible(filter_bitset)) {
+        device_bitset = filter_bitset;
+        if (sp.known_filtering_rate && last_counted_bitset_ != filter_bitset) {
+          const size_t n_words = raft::div_rounding_up_safe<size_t>(index_->size(), 32);
+          std::vector<uint32_t> host_bits(n_words);
+          raft::copy(host_bits.data(),
+                     reinterpret_cast<const uint32_t*>(filter_bitset),
+                     n_words,
+                     raft::resource::get_cuda_stream(handle_));
+          raft::resource::sync_stream(handle_);
+          const size_t pass = count_bitset_passing_bits(host_bits.data(), index_->size());
+          const double pf   = static_cast<double>(pass) / static_cast<double>(index_->size());
+          cached_known_filtering_rate_ = static_cast<float>(std::clamp(1.0 - pf, 0.0, 0.99999));
+          last_counted_bitset_         = filter_bitset;
+        }
+      } else {
+        const size_t n_words = raft::div_rounding_up_safe<size_t>(index_->size(), 32);
+        if (!filter_bitset_dev_ || last_host_bitset_ != filter_bitset) {
+          filter_bitset_dev_ = std::make_shared<rmm::device_uvector<uint32_t>>(
+            n_words, raft::resource::get_cuda_stream(handle_));
+          raft::copy(filter_bitset_dev_->data(),
+                     reinterpret_cast<const uint32_t*>(filter_bitset),
+                     n_words,
+                     raft::resource::get_cuda_stream(handle_));
+          raft::resource::sync_stream(handle_);
+          last_host_bitset_ = filter_bitset;
+        }
+        device_bitset = filter_bitset_dev_->data();
+        if (sp.known_filtering_rate && last_counted_bitset_ != filter_bitset) {
+          const size_t pass = count_bitset_passing_bits(
+            reinterpret_cast<const uint32_t*>(filter_bitset), index_->size());
+          const double pf = static_cast<double>(pass) / static_cast<double>(index_->size());
+          cached_known_filtering_rate_ = static_cast<float>(std::clamp(1.0 - pf, 0.0, 0.99999));
+          last_counted_bitset_         = filter_bitset;
+        }
+      }
+    }
+    filter_ = make_cuvs_filter(device_bitset, index_->size());
+  }
   bool needs_dynamic_batcher_update =
     (dynamic_batching_max_batch_size_ != sp.dynamic_batching_max_batch_size) ||
     (dynamic_batching_n_queues_ != sp.dynamic_batching_n_queues) ||
@@ -453,6 +523,9 @@ void cuvs_cagra<T, IdxT>::set_search_param(const search_param_base& param,
   dynamic_batching_n_queues_              = sp.dynamic_batching_n_queues;
   dynamic_batching_conservative_dispatch_ = sp.dynamic_batching_conservative_dispatch;
   search_params_                          = sp.p;
+  if (sp.known_filtering_rate && filter_bitset != nullptr) {
+    search_params_.filtering_rate = cached_known_filtering_rate_;
+  }
   refine_ratio_                           = sp.refine_ratio;
   if (sp.graph_mem != graph_mem_) {
     // Move graph to correct memory space
@@ -644,6 +717,58 @@ std::unique_ptr<algo<T>> cuvs_cagra<T, IdxT>::copy()
 }
 
 template <typename T, typename IdxT>
+void cuvs_cagra<T, IdxT>::set_query_filters(const uint32_t* filters,
+                                            size_t n_filters,
+                                            size_t filter_words,
+                                            const uint32_t* query_filter_ids,
+                                            size_t n_queries,
+                                            const uint64_t* filter_pass_counts,
+                                            size_t base_n_rows)
+{
+  if (filters == nullptr || query_filter_ids == nullptr || n_filters == 0 || n_queries == 0) {
+    return;
+  }
+  if (last_query_filters_host_ != filters) {
+    auto stream            = raft::resource::get_cuda_stream(handle_);
+    const size_t total_u32 = n_filters * filter_words;
+    query_filters_dev_     = std::make_shared<rmm::device_uvector<uint32_t>>(total_u32, stream);
+    raft::copy(query_filters_dev_->data(), filters, total_u32, stream);
+
+    std::vector<const uint32_t*> host_ptrs(n_queries);
+    auto rates = std::make_shared<std::vector<float>>(n_queries, 0.0f);
+    for (size_t q = 0; q < n_queries; ++q) {
+      const uint32_t fid = query_filter_ids[q];
+      if (fid == std::numeric_limits<uint32_t>::max()) {
+        host_ptrs[q] = nullptr;
+        (*rates)[q]  = 0.0f;
+      } else {
+        host_ptrs[q] = query_filters_dev_->data() + static_cast<size_t>(fid) * filter_words;
+        if (filter_pass_counts != nullptr && base_n_rows > 0) {
+          const double pf =
+            static_cast<double>(filter_pass_counts[fid]) / static_cast<double>(base_n_rows);
+          (*rates)[q] = static_cast<float>(std::clamp(1.0 - pf, 0.0, 0.99999));
+        }
+      }
+    }
+    query_bitset_ptrs_dev_ =
+      std::make_shared<rmm::device_uvector<const uint32_t*>>(n_queries, stream);
+    raft::copy(query_bitset_ptrs_dev_->data(), host_ptrs.data(), n_queries, stream);
+    raft::resource::sync_stream(handle_);
+    query_filtering_rates_   = std::move(rates);
+    last_query_filters_host_ = filters;
+  }
+  if (index_ && query_filters_dev_) {
+    filter_ = make_cuvs_filter(query_filters_dev_->data(), index_->size());
+  }
+}
+
+template <typename Dummy, typename P = cuvs::neighbors::cagra::search_params>
+constexpr bool kHasCagraQueryBitsets = requires(P p) {
+  p.query_bitsets;
+  p.filter_expansion;
+};
+
+template <typename T, typename IdxT>
 void cuvs_cagra<T, IdxT>::search_base(
   const T* queries, int batch_size, int k, algo_base::index_type* neighbors, float* distances) const
 {
@@ -655,6 +780,36 @@ void cuvs_cagra<T, IdxT>::search_base(
     raft::make_device_matrix_view<algo_base::index_type, int64_t>(neighbors, batch_size, k);
   auto distances_view = raft::make_device_matrix_view<float, int64_t>(distances, batch_size, k);
 
+  cuvs::neighbors::cagra::search_params active_sp = search_params_;
+  auto apply_query_bitsets = [&](auto& sp_ref) {
+    if constexpr (requires {
+                    sp_ref.query_bitsets;
+                    sp_ref.filter_expansion;
+                  }) {
+      if (query_bitset_ptrs_dev_ && query_bitset_ptrs_dev_->size() > 0) {
+        sp_ref.query_bitsets = query_bitset_ptrs_dev_->data() + current_batch_offset_;
+        if (known_filtering_rate_ && static_cast<int>(sp_ref.filter_expansion) != 1 &&
+            query_filtering_rates_ && !query_filtering_rates_->empty()) {
+          if (batch_size == 1) {
+            sp_ref.filtering_rate = (*query_filtering_rates_)[current_batch_offset_];
+          } else if (sp_ref.filtering_rate < 0.0f) {
+            double sum_rate = 0.0;
+            for (int b = 0; b < batch_size; ++b) {
+              sum_rate += (*query_filtering_rates_)[current_batch_offset_ + b];
+            }
+            sp_ref.filtering_rate =
+              static_cast<float>(sum_rate / static_cast<double>(batch_size));
+          }
+        }
+      }
+    } else {
+      if (query_bitset_ptrs_dev_ && query_bitset_ptrs_dev_->size() > 0) {
+        throw std::runtime_error("query_bitsets requires fork two-hop support");
+      }
+    }
+  };
+  apply_query_bitsets(active_sp);
+
   if (dynamic_batcher_) {
     cuvs::neighbors::dynamic_batching::search(handle_,
                                               dynamic_batcher_sp_,
@@ -664,12 +819,56 @@ void cuvs_cagra<T, IdxT>::search_base(
                                               distances_view);
   } else if (vpq_index_) {
     cuvs::neighbors::cagra::search(
-      handle_, search_params_, *vpq_index_, queries_view, neighbors_view, distances_view, *filter_);
+      handle_, active_sp, *vpq_index_, queries_view, neighbors_view, distances_view, *filter_);
   } else {
     if (index_params_.num_dataset_splits <= 1 ||
         index_params_.merge_type == CagraMergeType::kPhysical) {
-      cuvs::neighbors::cagra::search(
-        handle_, search_params_, *index_, queries_view, neighbors_view, distances_view, *filter_);
+      bool handled_no_topk = false;
+      if constexpr (requires(const cuvs::neighbors::cagra::search_params& sp_ref) {
+                      sp_ref.select_topk;
+                    }) {
+        if (!active_sp.select_topk) {
+          handled_no_topk = true;
+          const uint32_t W =
+            32u * std::max<uint32_t>(
+                    static_cast<uint32_t>(active_sp.search_width),
+                    raft::ceildiv<uint32_t>(static_cast<uint32_t>(active_sp.itopk_size), 32u));
+          if (static_cast<uint32_t>(k) > W) {
+            THROW("k (%d) exceeds select_topk=false result slots W (%u)", k, W);
+          }
+          if (static_cast<uint32_t>(k) == W) {
+            cuvs::neighbors::cagra::search(
+              handle_, active_sp, *index_, queries_view, neighbors_view, distances_view, *filter_);
+          } else {
+            auto stream = raft::resource::get_cuda_stream(handle_);
+            auto ws_mr  = raft::resource::get_workspace_resource_ref(handle_);
+            const size_t total_w = static_cast<size_t>(batch_size) * static_cast<size_t>(W);
+            rmm::device_uvector<algo_base::index_type> tmp_idx(total_w, stream, ws_mr);
+            rmm::device_uvector<float> tmp_dist(total_w, stream, ws_mr);
+            auto tmp_idx_v = raft::make_device_matrix_view<algo_base::index_type, int64_t>(
+              tmp_idx.data(), batch_size, W);
+            auto tmp_dist_v =
+              raft::make_device_matrix_view<float, int64_t>(tmp_dist.data(), batch_size, W);
+            cuvs::neighbors::cagra::search(
+              handle_, active_sp, *index_, queries_view, tmp_idx_v, tmp_dist_v, *filter_);
+            auto const_dist_v = raft::make_device_matrix_view<const float, int64_t>(
+              tmp_dist.data(), batch_size, W);
+            auto const_idx_v = raft::make_device_matrix_view<const algo_base::index_type, int64_t>(
+              tmp_idx.data(), batch_size, W);
+            cuvs::selection::select_k(handle_,
+                                      const_dist_v,
+                                      std::optional{const_idx_v},
+                                      distances_view,
+                                      neighbors_view,
+                                      metric_ != Metric::kInnerProduct,
+                                      false);
+          }
+        }
+      }
+      if (!handled_no_topk) {
+        cuvs::neighbors::cagra::search(
+          handle_, active_sp, *index_, queries_view, neighbors_view, distances_view, *filter_);
+      }
     } else {
       if (index_params_.merge_type == CagraMergeType::kLogical) {
         // TODO: index merge must happen outside of search, otherwise what are we benchmarking?
@@ -687,7 +886,7 @@ void cuvs_cagra<T, IdxT>::search_base(
         cuvs::neighbors::composite::composite_index<T, IdxT, algo_base::index_type> composite(
           cagra_indices);
         composite.search(
-          composite_handle, search_params_, queries_view, neighbors_view, distances_view);
+          composite_handle, active_sp, queries_view, neighbors_view, distances_view);
       }
     }
   }

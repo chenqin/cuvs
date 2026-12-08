@@ -441,3 +441,108 @@ class TestDatasetValidation:
 
         finally:
             temp_exec.unlink(missing_ok=True)
+
+
+class TestFilterHarnessEnhancements:
+    """Tests for list-of-blocks expansion, strict keys, and metadata forwarding."""
+
+    def test_expand_param_grid_list_of_blocks(self):
+        from cuvs_bench.backends._utils import expand_param_grid
+
+        blocks = [
+            {"algo": ["multi_cta"], "itopk": [64, 128]},
+            {"algo": ["single_cta"], "itopk": [32]},
+        ]
+        expanded = expand_param_grid(blocks)
+        assert expanded == [
+            {"algo": "multi_cta", "itopk": 64},
+            {"algo": "multi_cta", "itopk": 128},
+            {"algo": "single_cta", "itopk": 32},
+        ]
+
+    def test_cuvs_cagra_search_constraints_reject_unknown_and_large_single_cta(self):
+        from cuvs_bench.config.algos.constraints import cuvs_cagra_search
+
+        assert cuvs_cagra_search(
+            {"algo": "multi_cta", "itopk": 1024, "filter_expansion": "passing_two_hop"},
+            {},
+            k=10,
+            batch_size=64,
+        )
+        assert not cuvs_cagra_search(
+            {"algo": "single_cta", "itopk": 1024},
+            {},
+            k=10,
+            batch_size=64,
+        )
+        with pytest.raises(ValueError, match="Unknown cuvs_cagra search parameter"):
+            cuvs_cagra_search({"two_hop_bridge": 8}, {}, k=10, batch_size=64)
+
+    def test_dataset_json_config_forwards_filter_metadata(self):
+        dataset = Dataset(
+            name="filtered_ds",
+            training_vectors=np.empty((0, 0)),
+            query_vectors=np.empty((0, 0)),
+            base_file="base.f16bin",
+            query_file="queries.f16bin",
+            metadata={
+                "dtype": "half",
+                "filtering_rate": 0.9,
+                "filter_seed": 42,
+                "filter_file": "/tmp/f.u32bin",
+                "groundtruth_filtered": True,
+                "query_filter_file": "/tmp/qf.u32bin",
+            },
+        )
+        cfg = CppGoogleBenchmarkBackend._dataset_json_config(dataset)
+        assert cfg["dtype"] == "half"
+        assert cfg["filtering_rate"] == 0.9
+        assert cfg["filter_seed"] == 42
+        assert cfg["filter_file"] == "/tmp/f.u32bin"
+        assert cfg["groundtruth_filtered"] is True
+        assert cfg["query_filter_file"] == "/tmp/qf.u32bin"
+
+    def test_generate_filters_uniform_and_clustered(self):
+        from cuvs_bench.generate_filters.__main__ import (
+            convert_from_fsbench,
+            generate_clustered,
+            generate_uniform,
+            pack_bool_mask,
+            write_u32bin,
+        )
+        from cuvs_bench.generate_groundtruth.utils import write_bin
+
+        m1 = generate_uniform(1000, 0.1, seed=1234)
+        m2 = generate_uniform(1000, 0.1, seed=1234)
+        m3 = generate_uniform(1000, 0.1, seed=9999)
+        assert np.array_equal(m1, m2)
+        assert not np.array_equal(m1, m3)
+
+        packed = pack_bool_mask(m1)
+        assert packed.shape == (1, (1000 + 31) // 32)
+        assert packed.dtype == np.uint32
+        assert sum(int(x).bit_count() for x in packed[0].tolist()) == int(m1.sum())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base_path = Path(tmp) / "base.f16bin"
+            rng = np.random.default_rng(7)
+            vecs = rng.standard_normal((256, 8)).astype(np.float16)
+            write_bin(str(base_path), vecs)
+
+            cmask, seeds = generate_clustered(str(base_path), n_seeds=4, target_rate=0.25, seed=11)
+            assert seeds.shape == (4,)
+            assert int(cmask.sum()) == 64
+
+            raw_f = Path(tmp) / "filters.u32"
+            out_f = Path(tmp) / "filters.u32bin"
+            raw_qf = Path(tmp) / "qf.u32"
+            out_qf = Path(tmp) / "qf.u32bin"
+            packed_c = pack_bool_mask(cmask)
+            packed_c.tofile(raw_f)
+            np.array([0], dtype=np.uint32).tofile(raw_qf)
+            n_f, n_w = convert_from_fsbench(
+                str(raw_f), 256, str(out_f), str(raw_qf), str(out_qf)
+            )
+            assert (n_f, n_w) == (1, 8)
+            assert out_f.exists() and out_qf.exists()
+
