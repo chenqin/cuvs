@@ -18,6 +18,7 @@
 #include <cuvs/neighbors/ivf_pq.hpp>
 #include <cuvs/neighbors/nn_descent.hpp>
 #include <cuvs/preprocessing/quantize/pq.hpp>
+#include <cuvs/selection/select_k.hpp>
 #include <raft/core/device_mdspan.hpp>
 #include <raft/core/device_resources.hpp>
 #include <raft/core/logger.hpp>
@@ -822,8 +823,52 @@ void cuvs_cagra<T, IdxT>::search_base(
   } else {
     if (index_params_.num_dataset_splits <= 1 ||
         index_params_.merge_type == CagraMergeType::kPhysical) {
-      cuvs::neighbors::cagra::search(
-        handle_, active_sp, *index_, queries_view, neighbors_view, distances_view, *filter_);
+      bool handled_no_topk = false;
+      if constexpr (requires(const cuvs::neighbors::cagra::search_params& sp_ref) {
+                      sp_ref.select_topk;
+                    }) {
+        if (!active_sp.select_topk) {
+          handled_no_topk = true;
+          const uint32_t W =
+            32u * std::max<uint32_t>(
+                    static_cast<uint32_t>(active_sp.search_width),
+                    raft::ceildiv<uint32_t>(static_cast<uint32_t>(active_sp.itopk_size), 32u));
+          if (static_cast<uint32_t>(k) > W) {
+            THROW("k (%d) exceeds select_topk=false result slots W (%u)", k, W);
+          }
+          if (static_cast<uint32_t>(k) == W) {
+            cuvs::neighbors::cagra::search(
+              handle_, active_sp, *index_, queries_view, neighbors_view, distances_view, *filter_);
+          } else {
+            auto stream = raft::resource::get_cuda_stream(handle_);
+            auto ws_mr  = raft::resource::get_workspace_resource_ref(handle_);
+            const size_t total_w = static_cast<size_t>(batch_size) * static_cast<size_t>(W);
+            rmm::device_uvector<algo_base::index_type> tmp_idx(total_w, stream, ws_mr);
+            rmm::device_uvector<float> tmp_dist(total_w, stream, ws_mr);
+            auto tmp_idx_v = raft::make_device_matrix_view<algo_base::index_type, int64_t>(
+              tmp_idx.data(), batch_size, W);
+            auto tmp_dist_v =
+              raft::make_device_matrix_view<float, int64_t>(tmp_dist.data(), batch_size, W);
+            cuvs::neighbors::cagra::search(
+              handle_, active_sp, *index_, queries_view, tmp_idx_v, tmp_dist_v, *filter_);
+            auto const_dist_v = raft::make_device_matrix_view<const float, int64_t>(
+              tmp_dist.data(), batch_size, W);
+            auto const_idx_v = raft::make_device_matrix_view<const algo_base::index_type, int64_t>(
+              tmp_idx.data(), batch_size, W);
+            cuvs::selection::select_k(handle_,
+                                      const_dist_v,
+                                      std::optional{const_idx_v},
+                                      distances_view,
+                                      neighbors_view,
+                                      metric_ != Metric::kInnerProduct,
+                                      false);
+          }
+        }
+      }
+      if (!handled_no_topk) {
+        cuvs::neighbors::cagra::search(
+          handle_, active_sp, *index_, queries_view, neighbors_view, distances_view, *filter_);
+      }
     } else {
       if (index_params_.merge_type == CagraMergeType::kLogical) {
         // TODO: index merge must happen outside of search, otherwise what are we benchmarking?

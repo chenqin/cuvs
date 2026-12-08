@@ -132,7 +132,7 @@ def _parse_cell_meta(run_id: str, parent_name: str, dataset_full: str) -> Dict[s
     if "upstream" in run_id and idx_name == "cagra_d32":
         idx_name = "upstream_d32"
 
-    fid = rest
+    fid = re.sub(r"-k\d+$", "", rest)
     meta = FILTER_CATALOG.get(fid, {"shape": "unknown", "rate": None, "stage": 0, "seed": None, "queries": "dataset"})
     if meta["stage"] == 1:
         fsource = f"seed={meta['seed']}"
@@ -306,6 +306,7 @@ def load_all_runs(run_dirs: List[Path]) -> pd.DataFrame:
             if len(parts) < 6:
                 continue
             group = parts[1]
+            k_val = int(parts[2].lstrip("k")) if parts[2].startswith("k") else 10
             bs = int(parts[3].replace("bs", ""))
             threads = int(parts[4].replace("t", ""))
             raw_stage = parts[5]
@@ -362,6 +363,7 @@ def load_all_runs(run_dirs: List[Path]) -> pd.DataFrame:
                         "raw_stage": raw_stage,
                         "rep": rep,
                         "group": group,
+                        "k": k_val,
                         "arm": arm,
                         "canon_arm": _canonical_arm(arm),
                         "batch_size": bs,
@@ -504,6 +506,7 @@ def _collect_cell_winners(clean: pd.DataFrame) -> pd.DataFrame:
                             "batch_size": int(bs),
                             "threads": int(thr),
                             "stage": src_stage,
+                            "k": int(first["k"]),
                             "target": tgt,
                             "arm": arm,
                             "reached": res["reached"],
@@ -546,7 +549,7 @@ def _write_cell_reports(clean: pd.DataFrame, winners: pd.DataFrame, out_dir: Pat
         fdir.mkdir(parents=True, exist_ok=True)
 
         lines = [
-            f"# {first['dataset']} / {first['filter_id']} (`{first['index']}`, run=`{run_id}`)",
+            f"# {first['dataset']} / {first['filter_id']} (`{first['index']}`, k={int(first['k'])}, run=`{run_id}`)",
             "",
             f"- **Shape / Regime**: `{first['filter_shape']}` / `{first['query_regime']}` "
             f"(nominal pass={first['nominal_pass_rate']}, actual={first['actual_pass_rate']:.5f}, source=`{first['filter_source']}`)"
@@ -632,15 +635,15 @@ def _write_cell_reports(clean: pd.DataFrame, winners: pd.DataFrame, out_dir: Pat
 def _write_dataset_overviews(clean: pd.DataFrame, winners: pd.DataFrame, out_dir: Path) -> None:
     if winners.empty:
         return
-    # Group by (dataset, index, is_stage3) excluding upstream_spot & gate12
+    # Group by (dataset, index, k, is_stage3) excluding upstream_spot & gate12
     main_w = winners[(winners["stage"] != "upstream_spot") & (winners["stage"] != "gate12")].copy()
     main_clean = clean[(clean["stage"] != "upstream_spot") & (clean["stage"] != "gate12")].copy()
     main_w["is_s3"] = main_w["stage"] == "stage3"
 
-    for (ds, idx_name, is_s3), dw in main_w.groupby(["dataset", "index", "is_s3"]):
+    for (ds, idx_name, k_val, is_s3), dw in main_w.groupby(["dataset", "index", "k", "is_s3"]):
         sub_dir = out_dir / ("stage3_synth46M" if is_s3 else f"{ds}_{idx_name}")
         sub_dir.mkdir(parents=True, exist_ok=True)
-        title_suffix = "Stage 3 Per-Query" if is_s3 else f"`{idx_name}`"
+        title_suffix = f"Stage 3 Per-Query, k={int(k_val)}" if is_s3 else f"`{idx_name}`, k={int(k_val)}"
         lines = [
             f"# Overview: {ds} ({title_suffix})",
             "",
@@ -728,6 +731,7 @@ def _write_dataset_overviews(clean: pd.DataFrame, winners: pd.DataFrame, out_dir
         auto_sub = main_clean[
             (main_clean["dataset"] == ds)
             & (main_clean["index"] == idx_name)
+            & (main_clean["k"] == k_val)
             & ((main_clean["stage"] == "stage3") == is_s3)
             & (main_clean["canon_arm"] == "auto")
             & (~main_clean["primer"])
@@ -748,12 +752,45 @@ def _write_dataset_overviews(clean: pd.DataFrame, winners: pd.DataFrame, out_dir
                 )
             lines.append("")
 
-        ov_file = sub_dir / "overview.md"
+        ov_name = "overview.md" if int(k_val) == 10 else f"overview_k{int(k_val)}.md"
+        ov_file = sub_dir / ov_name
         ov_file.write_text("\n".join(lines))
         print(f"Wrote {ov_file}")
 
+    # k-sweep comparison across k = 10, 1024, 10240 (where available)
+    if len(main_w["k"].unique()) > 1:
+        ks_present = sorted(int(x) for x in main_w["k"].unique())
+        klines = [
+            f"# Filtered CAGRA k-Sweep Comparison (k={ks_present}, `recall >= 0.90` & `0.95`)",
+            "",
+            "> Note: cuVS `SCORE_ALL` (`cagra::search` default top-k selector `_cuann_find_topk`) supports up to `k = 1024`; `k = 10240` runs `PASSING_TWO_HOP` with `select_topk = false` (and `cuvs::selection::select_k` when `itopk > k`).",
+            "",
+            "| Dataset | Filter | Batch | k | Target | ScoreAll QPS | TwoHop QPS | TwoHop+Stones QPS | TwoHop/SA |",
+            "|---|---|---|---|---|---|---|---|---|",
+        ]
+        kw = main_w[(main_w["batch_cfg"].isin(["b64", "b64x8"])) & (main_w["target"].isin([0.90, 0.95]))]
+        for (ds, ix, fid, bcfg, k_v, tgt), sub in kw.groupby(["dataset", "index", "filter_id", "batch_cfg", "k", "target"]):
+            def _qk(arm):
+                r = sub[sub["arm"] == arm]
+                if r.empty:
+                    return "-"
+                rr = r.iloc[0]
+                return f"{rr['qps']:,.0f}" if rr["reached"] else f"<{tgt:.2f} ({rr['recall']:.3f})"
+            def _qkv(arm):
+                r = sub[(sub["arm"] == arm) & sub["reached"]]
+                return float(r.iloc[0]["qps"]) if not r.empty else None
+            sa = _qkv("scoreall")
+            bth = max([x for x in (_qkv("twohop"), _qkv("twohop_stones")) if x is not None], default=None)
+            rat = f"**{bth/sa:.2f}x**" if (sa and bth) else "-"
+            klines.append(
+                f"| {ds} ({ix}) | {fid} | {bcfg} | {int(k_v)} | {tgt:.2f} | {_qk('scoreall')} | {_qk('twohop')} | {_qk('twohop_stones')} | {rat} |"
+            )
+        kcomp = out_dir / "k_sweep_comparison.md"
+        kcomp.write_text("\n".join(klines))
+        print(f"Wrote {kcomp}")
+
     # Also deep10M d32 vs d64 comparison if both exist
-    d10_w = main_w[(main_w["dataset"] == "deep10M-f16") & (main_w["batch_cfg"].isin(["b64", "b64x8"])) & (main_w["target"] == 0.95)]
+    d10_w = main_w[(main_w["dataset"] == "deep10M-f16") & (main_w["k"] == 10) & (main_w["batch_cfg"].isin(["b64", "b64x8"])) & (main_w["target"] == 0.95)]
     if set(d10_w["index"].unique()) >= {"cagra_d32", "cagra_d64"}:
         lines = [
             "# deep10M-f16 Degree-32 vs Degree-64 Comparison (`recall >= 0.95`)",

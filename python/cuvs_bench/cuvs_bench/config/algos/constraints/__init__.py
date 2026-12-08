@@ -88,6 +88,7 @@ ALLOWED_CUVS_CAGRA_SEARCH_KEYS = frozenset(
         "two_hop_stone_gate",
         "num_random_samplings",
         "filtering_rate",
+        "select_topk",
         "label",
         "dynamic_batching",
         "dynamic_batching_max_batch_size",

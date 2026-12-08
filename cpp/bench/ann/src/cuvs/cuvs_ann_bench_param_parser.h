@@ -521,6 +521,9 @@ constexpr bool kHasCagraTwoHopBridges = requires(P p) { p.two_hop_bridges; };
 template <typename Dummy, typename P = cuvs::neighbors::cagra::search_params>
 constexpr bool kHasCagraTwoHopStoneGate = requires(P p) { p.two_hop_stone_gate; };
 
+template <typename Dummy, typename P = cuvs::neighbors::cagra::search_params>
+constexpr bool kHasCagraSelectTopk = requires(P p) { p.select_topk; };
+
 template <typename T, typename IdxT>
 void parse_search_param(const nlohmann::json& conf,
                         typename cuvs::bench::cuvs_cagra<T, IdxT>::search_param& param)
@@ -542,6 +545,7 @@ void parse_search_param(const nlohmann::json& conf,
     "two_hop_stone_gate",
     "num_random_samplings",
     "filtering_rate",
+    "select_topk",
     "label",
     "dynamic_batching",
     "dynamic_batching_max_batch_size",
@@ -621,6 +625,15 @@ void parse_search_param(const nlohmann::json& conf,
       p_ref.two_hop_stone_gate = conf.at("two_hop_stone_gate");
     } else {
       THROW("two_hop_stone_gate requires fork two-hop support");
+    }
+  }
+  if (conf.contains("select_topk")) {
+    const bool sel = conf.at("select_topk").get<bool>();
+    if constexpr (kHasCagraSelectTopk<T>) {
+      auto& p_ref       = param.p;
+      p_ref.select_topk = sel;
+    } else if (!sel) {
+      THROW("select_topk=false requires fork two-hop support");
     }
   }
   if (conf.contains("filtering_rate")) {

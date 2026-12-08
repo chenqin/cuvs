@@ -110,18 +110,20 @@ def _cagra_effective_itopk(sp: Dict[str, Any], pass_rate: float) -> float:
     return max(itopk, min(float(MAX_HASH_ENTRIES), itopk / denom))
 
 
-def _primer_for_case(sp: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+def _primer_for_case(sp: Dict[str, Any], k: int = 10) -> Tuple[str, Dict[str, Any]]:
     algo = sp.get("algo", "multi_cta")
     exp = sp.get("filter_expansion", "score_all")
     stone = 4.0 if float(sp.get("two_hop_stone_gate", 0.0) or 0.0) > 0.0 else 0.0
-    key = (algo, exp, stone > 0.0)
+    key = (algo, exp, stone > 0.0, sp.get("select_topk", True))
     p = {
         "algo": algo,
         "filter_expansion": exp,
-        "itopk": 32,
+        "itopk": max(32, k),
         "max_iterations": 2,
         "label": f"primer:{algo}:{exp}:s{int(stone)}",
     }
+    if "select_topk" in sp:
+        p["select_topk"] = sp["select_topk"]
     if exp == "passing_two_hop":
         p["two_hop_bridges"] = 0
         p["two_hop_stone_gate"] = stone
@@ -136,13 +138,13 @@ def _primer_for_case(sp: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
     return json.dumps(key), p
 
 
-def inject_primers(search_params: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def inject_primers(search_params: List[Dict[str, Any]], k: int = 10) -> List[Dict[str, Any]]:
     seen = {}
     primers = []
     for sp in search_params:
-        k, p = _primer_for_case(sp)
-        if k not in seen:
-            seen[k] = True
+        kk, p = _primer_for_case(sp, k=k)
+        if kk not in seen:
+            seen[kk] = True
             primers.append(p)
     return primers + list(search_params)
 
@@ -398,6 +400,7 @@ def run_cuvs_bench_case(
     exe_dir: str,
     out_copy: Path,
     timeout_s: Optional[float] = 1800.0,
+    k: int = 10,
 ) -> Path:
     cmd = [
         sys.executable, "-m", "cuvs_bench.run",
@@ -407,7 +410,7 @@ def run_cuvs_bench_case(
         "--configuration", str(algo_yaml),
         "--algorithms", "cuvs_cagra",
         "--groups", group,
-        "-k", "10",
+        "-k", str(k),
         "--batch-size", str(batch_size),
         "--search-mode", search_mode,
         "--search",
@@ -420,7 +423,7 @@ def run_cuvs_bench_case(
     if timeout_s is not None:
         cmd += ["--search-timeout", str(timeout_s)]
 
-    res_json = data_root / ds_name / "result" / "search" / f"cuvs_cagra,{group},k10,bs{batch_size}.json"
+    res_json = data_root / ds_name / "result" / "search" / f"cuvs_cagra,{group},k{k},bs{batch_size}.json"
     partial_json = res_json.with_suffix(".partial.json")
     t0 = time.perf_counter()
     p = subprocess.run(cmd, capture_output=True, text=True)
@@ -473,6 +476,10 @@ def _case_params_from_bench(b: Dict[str, Any]) -> Dict[str, Any]:
         sp["two_hop_stone_gate"] = float(b.get("two_hop_stone_gate", lbl.get("two_hop_stone_gate", 0.0)))
     if "filtering_rate" in b or "filtering_rate" in lbl:
         sp["filtering_rate"] = b.get("filtering_rate", lbl.get("filtering_rate"))
+    if "select_topk" in lbl:
+        sp["select_topk"] = bool(lbl["select_topk"])
+    elif "select_topk" in b:
+        sp["select_topk"] = bool(b["select_topk"])
     sp["label"] = lbl.get("label", "")
     return sp
 
