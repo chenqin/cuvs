@@ -11,6 +11,7 @@
 #include "device_memory_ops.hpp"
 #include "hashmap.hpp"
 #include "jit_lto_kernels/cagra_filter_payload.cuh"
+#include "jit_lto_kernels/search_multi_cta_entry_points.hpp"
 #include "search_multi_cta_kernel.cuh"
 #include "search_plan.cuh"
 #include "topk_for_cagra/topk.h"  // TODO replace with raft topk if possible
@@ -207,11 +208,31 @@ struct search
       // CTAs (= num_cta_per_query * max_queries) is small.
       cudaDeviceProp deviceProp = raft::resource::get_device_properties(res);
       RAFT_LOG_DEBUG("# multiProcessorCount: %d", deviceProp.multiProcessorCount);
-      while ((block_size < max_block_size) &&
-             (graph_degree * search_width * team_size >= block_size * 2) &&
-             (num_cta_per_query * max_queries <=
-              (1024 / (block_size * 2)) * deviceProp.multiProcessorCount)) {
-        block_size *= 2;
+      const bool is_two_hop = (filter_expansion == filter_expansion_mode::PASSING_TWO_HOP);
+      const uint32_t small_threads_per_sm =
+        multi_cta_search::kSmallBlockMaxThreads * multi_cta_search::kSmallBlockMinBlocksPerSm;
+      const bool small_residency_ok =
+        is_two_hop &&
+        static_cast<uint32_t>(deviceProp.maxThreadsPerMultiProcessor) >= small_threads_per_sm &&
+        deviceProp.maxThreadsPerMultiProcessor >= 2048;
+      // PASSING_TWO_HOP scans multiple bridge rows in the second hop, so thread blocks up to
+      // kSmallBlockMaxThreads (256) keep second-hop unroll at 1 without shrinking occupancy below
+      // the 6-block/SM small-kernel cap.
+      const uint32_t target_block_work =
+        is_two_hop ? std::max<uint32_t>(graph_degree * search_width * team_size,
+                                        multi_cta_search::kSmallBlockMaxThreads)
+                   : (graph_degree * search_width * team_size);
+      while ((block_size < max_block_size) && (target_block_work >= block_size * 2)) {
+        const uint32_t next_block = block_size * 2;
+        const uint32_t threads_per_sm =
+          (small_residency_ok && next_block <= multi_cta_search::kSmallBlockMaxThreads)
+            ? small_threads_per_sm
+            : 1024u;
+        if (num_cta_per_query * max_queries >
+            (threads_per_sm / next_block) * deviceProp.multiProcessorCount) {
+          break;
+        }
+        block_size = next_block;
       }
     }
     // Ranking the bridges (two_hop_min_block above): an automatic block size is raised to the

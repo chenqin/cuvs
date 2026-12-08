@@ -389,7 +389,13 @@ struct search_plan_impl : public search_plan_impl_base {
         // nodes that may be visited before the search is completed and the
         // maximum fill rate of the hash table.
         //
-        uint32_t max_visited_nodes = itopk_size + (search_width * graph_degree * max_iterations);
+        constexpr uint32_t kTwoHopExtraVisitedNodes = 128;
+        const uint32_t per_iter_nodes =
+          search_width * graph_degree +
+          (filter_expansion == filter_expansion_mode::PASSING_TWO_HOP
+             ? search_width * kTwoHopExtraVisitedNodes
+             : 0);
+        uint32_t max_visited_nodes = itopk_size + (per_iter_nodes * max_iterations);
         unsigned min_bitlen        = 11;         // 2K
         constexpr int64_t max_hash_bitlen = 20;  // 1M
         if (min_bitlen < hashmap_min_bitlen) { min_bitlen = hashmap_min_bitlen; }

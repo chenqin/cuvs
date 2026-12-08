@@ -2267,11 +2267,10 @@ TEST_F(CagraFilterTwoHopTest, EachTraversalRunsItsOwnKernel)
   }
 }
 
-// With algo = AUTO, PASSING_TWO_HOP and query_bitsets each select MULTI_CTA. max_queries is set
-// so that AUTO would otherwise select SINGLE_CTA (itopk_size <= 512 and max_queries >= twice the
-// number of SMs). SINGLE_CTA rejects query_bitsets, so the second search succeeding shows that
-// MULTI_CTA was selected. For the first search the evidence is indirect: SINGLE_CTA would search
-// with SCORE_ALL, which is not expected to reach the PASSING_TWO_HOP recall floor on this dataset.
+// With algo = AUTO (and persistent = false), PASSING_TWO_HOP and query_bitsets each select
+// MULTI_CTA. max_queries is set so that AUTO would otherwise select SINGLE_CTA (itopk_size <= 512
+// and max_queries >= twice the number of SMs). SINGLE_CTA rejects query_bitsets, so the second
+// search succeeding shows that MULTI_CTA was selected.
 TEST_F(CagraFilterTwoHopTest, AutoSelectsMultiCta)
 {
   auto params        = two_hop_params();
@@ -2288,18 +2287,130 @@ TEST_F(CagraFilterTwoHopTest, AutoSelectsMultiCta)
   EXPECT_GE(filtered_recall(search(params, 0), filter_of), min_recall_score_all);
 }
 
-// SINGLE_CTA and MULTI_KERNEL do not implement PASSING_TWO_HOP: the search logs a warning and uses
-// SCORE_ALL. Only the filter is checked here: every valid row returned must pass it.
+// MULTI_KERNEL does not implement PASSING_TWO_HOP: the search logs a warning and uses SCORE_ALL.
+// Only the filter is checked here: every valid row returned must pass it.
 TEST_F(CagraFilterTwoHopTest, OtherAlgorithmsReturnOnlyPassingRows)
 {
-  for (auto algo : {cagra::search_algo::SINGLE_CTA, cagra::search_algo::MULTI_KERNEL}) {
-    auto params           = two_hop_params();
-    params.algo           = algo;
-    params.max_iterations = 0;
-    for (auto row : search(params, 0)) {
-      // These algorithms do not all write invalid_row to a result slot that they could not fill.
-      if (row < n_rows) { EXPECT_TRUE(passes(0, row)) << "returned row " << row; }
-    }
+  auto params           = two_hop_params();
+  params.algo           = cagra::search_algo::MULTI_KERNEL;
+  params.max_iterations = 0;
+  for (auto row : search(params, 0)) {
+    // MULTI_KERNEL does not write invalid_row to a result slot that it could not fill.
+    if (row < n_rows) { EXPECT_TRUE(passes(0, row)) << "returned row " << row; }
+  }
+}
+
+// SINGLE_CTA implements PASSING_TWO_HOP across stepping-stone settings, bridge counts, search
+// widths, and thread block sizes, reaching the PASSING_TWO_HOP recall floor.
+TEST_F(CagraFilterTwoHopTest, SingleCtaTwoHopFindsFilteredNeighbors)
+{
+  auto score_all_params             = two_hop_params();
+  score_all_params.algo             = cagra::search_algo::SINGLE_CTA;
+  score_all_params.max_iterations   = 0;
+  score_all_params.filter_expansion = cagra::filter_expansion_mode::SCORE_ALL;
+  score_all_params.filtering_rate   = known_filtering_rate;
+  for (auto row : search(score_all_params, 0)) {
+    if (row < n_rows) { EXPECT_TRUE(passes(0, row)) << "returned row " << row; }
+  }
+
+  struct Case {
+    float stone_gate;
+    size_t search_width;
+    uint32_t bridges;
+    uint32_t block_size;
+  };
+  const Case cases[] = {
+    {-1.0f, 1, 0u, 0u},
+    {4.0f, 1, 0u, 0u},
+    {4.0f, 2, 8u, 0u},
+    {4.0f, 1, 64u, 0u},
+    {4.0f, 1, 0u, 64u},
+  };
+  for (const auto& c : cases) {
+    auto params                = two_hop_params();
+    params.algo                = cagra::search_algo::SINGLE_CTA;
+    params.max_iterations      = 0;
+    params.two_hop_stone_gate  = c.stone_gate;
+    params.search_width        = c.search_width;
+    params.two_hop_bridges     = c.bridges;
+    params.thread_block_size   = c.block_size;
+    EXPECT_GE(filtered_recall(search(params, 0), [](int64_t) { return 0; }), min_recall_two_hop)
+      << "stone_gate=" << c.stone_gate << " width=" << c.search_width
+      << " bridges=" << c.bridges << " block=" << c.block_size;
+  }
+}
+
+// Persistent SINGLE_CTA supports PASSING_TWO_HOP (both with explicit SINGLE_CTA and with AUTO +
+// persistent = true) and switches cleanly between SCORE_ALL, PASSING_TWO_HOP, and stepping stones.
+TEST_F(CagraFilterTwoHopTest, SingleCtaPersistentTwoHopFindsFilteredNeighbors)
+{
+  auto params_score_all              = two_hop_params();
+  params_score_all.algo              = cagra::search_algo::SINGLE_CTA;
+  params_score_all.persistent        = true;
+  params_score_all.max_iterations    = 0;
+  params_score_all.filter_expansion  = cagra::filter_expansion_mode::SCORE_ALL;
+  params_score_all.filtering_rate    = known_filtering_rate;
+  for (auto row : search(params_score_all, 0)) {
+    if (row < n_rows) { EXPECT_TRUE(passes(0, row)) << "returned row " << row; }
+  }
+
+  auto params_two_hop               = two_hop_params();
+  params_two_hop.algo               = cagra::search_algo::SINGLE_CTA;
+  params_two_hop.persistent         = true;
+  params_two_hop.max_iterations     = 0;
+  params_two_hop.two_hop_stone_gate = -1.0f;
+  EXPECT_GE(filtered_recall(search(params_two_hop, 0), [](int64_t) { return 0; }),
+            min_recall_two_hop);
+
+  auto params_auto_stones               = two_hop_params();
+  params_auto_stones.algo               = cagra::search_algo::AUTO;
+  params_auto_stones.persistent         = true;
+  params_auto_stones.max_iterations     = 0;
+  params_auto_stones.two_hop_stone_gate = 4.0f;
+  EXPECT_GE(filtered_recall(search(params_auto_stones, 0), [](int64_t) { return 0; }),
+            min_recall_two_hop);
+
+  auto params_width2               = params_auto_stones;
+  params_width2.algo               = cagra::search_algo::SINGLE_CTA;
+  params_width2.search_width       = 2;
+  EXPECT_GE(filtered_recall(search(params_width2, 0), [](int64_t) { return 0; }),
+            min_recall_two_hop);
+}
+
+// Random high-filtering rate (~0.1% pass rate): AUTO chooses SCORE_ALL, and explicit
+// PASSING_TWO_HOP (both 32-bit word bitset and non-word 8-bit bitset via passes()) finds passing
+// entry seeds across MULTI_CTA and SINGLE_CTA without returning any filtered-out row.
+TEST_F(CagraFilterTwoHopTest, RandomHighFilterChecksEntryAndAutoRoutesScoreAll)
+{
+  const int f = add_filter(uniform_filter_words(1, 0x999001u));
+
+  auto auto_params             = two_hop_params();
+  auto_params.algo             = cagra::search_algo::MULTI_CTA;
+  auto_params.filter_expansion = cagra::filter_expansion_mode::AUTO;
+  auto_params.max_iterations   = 0;
+  EXPECT_GE(filtered_recall(search(auto_params, f), [f](int64_t) { return f; }),
+            min_recall_score_all);
+
+  cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t> bytes_filter(
+    cuvs::core::bitset_view<uint32_t, int64_t>(bits[f].data_handle(), n_rows, 8));
+  for (auto algo : {cagra::search_algo::MULTI_CTA, cagra::search_algo::SINGLE_CTA}) {
+    auto params               = two_hop_params();
+    params.algo               = algo;
+    params.max_iterations     = 0;
+    params.two_hop_stone_gate = 4.0f;
+
+    auto verify = [&](cuvs::neighbors::filtering::base_filter const& flt) {
+      int64_t valid_count = 0;
+      for (auto row : search(params, flt)) {
+        if (row < n_rows) {
+          EXPECT_TRUE(passes(f, row)) << "returned failing row " << row;
+          valid_count++;
+        }
+      }
+      EXPECT_GT(valid_count, 0);
+    };
+    verify(filter(f));
+    verify(bytes_filter);
   }
 }
 

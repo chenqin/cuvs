@@ -249,7 +249,8 @@ inline uint32_t planned_two_hop_bridges(const search_params& params,
   }
   const float rate = params.filtering_rate;
   if (rate > 0.0f && rate < 1.0f &&
-      two_hop_bridge_count(1.0f - rate, graph_degree) < graph_degree) {
+      two_hop_bridge_count(1.0f - rate, graph_degree, params.two_hop_stone_gate > 0.0f) <
+        graph_degree) {
     return 0;
   }
   return kTwoHopEveryBridge;

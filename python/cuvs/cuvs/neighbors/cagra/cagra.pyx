@@ -742,10 +742,10 @@ cdef class SearchParams:
         exact search (cuvs.neighbors.brute_force.search with a bitset
         prefilter) for such filters.
 
-        passing_two_hop is implemented by the multi_cta algorithm only. It
-        selects multi_cta when algo is "auto", unless persistent is set.
-        The other algorithms ignore it and log a warning. The value has no
-        effect on a search without a filter.
+        passing_two_hop is implemented by both the multi_cta and single_cta
+        algorithms (including persistent search). It selects multi_cta when
+        algo is "auto", unless persistent is set. multi_kernel ignores it and
+        logs a warning. The value has no effect on a search without a filter.
 
     query_bitsets: int or CUDA array interface compliant array, optional
         Per-query filter bitsets for multi_cta search. Either the device
@@ -789,12 +789,14 @@ cdef class SearchParams:
         about E(b) = d*p + b*d*p*(1-p) rows that pass.
 
             - 0: automatic. Each query follows the multiple of 8 nearest to
-              (10.5 - d*p) / (d*p*(1-p)) bridges, at least 8 and at most d,
-              with p the share of set bits in up to 512 words of its bitset.
-              On an index with source indices, whose bitset is indexed by
-              source index, p is 1 - filtering_rate instead, one share for
-              all queries, and every bridge is followed when filtering_rate
-              is not given. 10.5 and 8 were fitted at graph degree 32.
+              (target - d*p) / (d*p*(1-p)) bridges, at least 8 and at most d,
+              with target = 6.0 when stepping stones are active
+              (two_hop_stone_gate > 0) and 10.5 otherwise, and p the share of
+              set bits in up to 512 words of its bitset. On an index with
+              source indices, whose bitset is indexed by source index, p is
+              1 - filtering_rate instead, one share for all queries, and every
+              bridge is followed when filtering_rate is not given. Constants
+              and the step of 8 were fitted at graph degree 32.
             - 1 to d - 1: that many bridges.
             - d or more: every bridge, in graph order.
 

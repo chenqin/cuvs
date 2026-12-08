@@ -677,12 +677,12 @@ public Builder withFilterExpansion(FilterExpansion filterExpansion)
 Sets how a filtered search traverses the graph (see
 `FilterExpansion`). Default: `FilterExpansion#SCORE_ALL`.
 
-`FilterExpansion#PASSING_TWO_HOP` is implemented by the
-MULTI_CTA algorithm only. It selects MULTI_CTA when the search algorithm
-is `SearchAlgo#AUTO`. The other algorithms ignore it and log a
-warning. `MultiPartitionCagraSearch` always uses
-`FilterExpansion#SCORE_ALL`. The value has no effect on a search
-without a prefilter.
+`FilterExpansion#PASSING_TWO_HOP` is implemented by both
+MULTI_CTA and SINGLE_CTA (including persistent search). It selects MULTI_CTA
+when the search algorithm is `SearchAlgo#AUTO` (unless persistent is set).
+MULTI_KERNEL ignores it and logs a warning. `MultiPartitionCagraSearch` always
+uses `FilterExpansion#SCORE_ALL`. The value has no effect on a search without a
+prefilter.
 
 **Parameters**
 

@@ -105,8 +105,9 @@ public class CagraSearchParams {
    * for the same recall. Use {@link #SCORE_ALL} or an exact search
    * ({@link BruteForceIndex} with a prefilter) for such filters.
    *
-   * <p>Only the MULTI_CTA search algorithm implements {@link #PASSING_TWO_HOP}.
-   * {@link MultiPartitionCagraSearch} always uses {@link #SCORE_ALL}.
+   * <p>Both MULTI_CTA and SINGLE_CTA (including persistent search) implement
+   * {@link #PASSING_TWO_HOP}. {@link MultiPartitionCagraSearch} always uses
+   * {@link #SCORE_ALL}.
    */
   public enum FilterExpansion {
     /**
@@ -607,10 +608,11 @@ public class CagraSearchParams {
      * Sets how a filtered search traverses the graph (see
      * {@link FilterExpansion}). Default: {@link FilterExpansion#SCORE_ALL}.
      *
-     * <p>{@link FilterExpansion#PASSING_TWO_HOP} is implemented by the
-     * MULTI_CTA algorithm only. It selects MULTI_CTA when the search algorithm
-     * is {@link SearchAlgo#AUTO}. The other algorithms ignore it and log a
-     * warning. {@link MultiPartitionCagraSearch} always uses
+     * <p>{@link FilterExpansion#PASSING_TWO_HOP} is implemented by both
+     * MULTI_CTA and SINGLE_CTA (including persistent search). It selects
+     * MULTI_CTA when the search algorithm is {@link SearchAlgo#AUTO} (unless
+     * persistent is set). MULTI_KERNEL ignores it and logs a warning.
+     * {@link MultiPartitionCagraSearch} always uses
      * {@link FilterExpansion#SCORE_ALL}. The value has no effect on a search
      * without a prefilter.
      *

@@ -19,6 +19,7 @@
 #include "sample_filter_utils.cuh"  // For CagraSampleFilterWithQueryIdOffset
 #include "search_multi_cta_resident_variant.hpp"
 #include "search_plan.cuh"          // For search_params
+#include "two_hop_filter_flags.cuh"
 #include "set_value_batch.cuh"      // For set_value_batch
 #include "shared_launcher_jit.hpp"  // For shared JIT helper functions
 #include <cuvs/distance/distance.hpp>
@@ -33,115 +34,6 @@
 #include <type_traits>
 
 namespace cuvs::neighbors::cagra::detail::multi_cta_search {
-
-// Host: set the kCagraFilter* flags of `payload` (see cagra_filter_payload.cuh) from the search
-// parameters and the type of the filter that `sample_filter` wraps:
-//   - kCagraFilterPassingTwoHop: `ps.filter_expansion` is PASSING_TWO_HOP, with any filter type.
-//   - kCagraFilterBitsetWords:   PASSING_TWO_HOP with a bitset_filter whose bitset is not null and
-//                                uses standard 32-bit packing, and no `ps.query_bitsets`.
-//   - kCagraFilterQueryBitsets:  `ps.query_bitsets` is given. It replaces `payload.filter_data`
-//                                and requires a bitset_filter that uses standard 32-bit packing.
-// With the default search parameters no flag is set, and the kernel filters with the linked
-// sample_filter only.
-template <typename SourceIndexT, typename SampleFilterT>
-void set_multi_cta_filter_flags(cagra_sample_filter<SourceIndexT>& payload,
-                                const SampleFilterT& sample_filter,
-                                const search_params& ps)
-{
-  if constexpr (requires {
-                  sample_filter.filter;
-                  sample_filter.offset;
-                }) {
-    using inner_t      = std::decay_t<decltype(sample_filter.filter)>;
-    const bool two_hop = ps.filter_expansion == filter_expansion_mode::PASSING_TWO_HOP;
-    if constexpr (is_bitset_filter<inner_t>::value) {
-      const auto view = sample_filter.filter.view();
-      // The kernel tests bit `i % 32` of word `i / 32`, which matches bitset_view::test() only
-      // for standard 32-bit packing (32-bit elements, original_nbits 0 or 32).
-      const bool standard_packing =
-        sizeof(*view.data()) == sizeof(uint32_t) &&
-        (view.get_original_nbits() == 0 || view.get_original_nbits() == 32);
-      if (ps.query_bitsets != nullptr) {
-        RAFT_EXPECTS(standard_packing,
-                     "search_params::query_bitsets requires a bitset_filter that uses standard "
-                     "32-bit packing");
-        payload.filter_data = const_cast<void*>(static_cast<const void*>(ps.query_bitsets));
-        payload.flags |= kCagraFilterQueryBitsets;
-      } else if (two_hop && standard_packing && payload.filter_data != nullptr &&
-                 view.data() != nullptr) {
-        payload.flags |= kCagraFilterBitsetWords;
-      }
-    } else {
-      RAFT_EXPECTS(ps.query_bitsets == nullptr,
-                   "search_params::query_bitsets requires a bitset_filter");
-    }
-    // The flag is set for every filter type, not only for bitsets: the search plan has already
-    // set itopk_size and sized the visited hash table and the shared memory from
-    // `ps.filter_expansion`, so the kernel has to run in the same mode.
-    if (two_hop) { payload.flags |= kCagraFilterPassingTwoHop; }
-  } else {
-    RAFT_EXPECTS(ps.query_bitsets == nullptr,
-                 "search_params::query_bitsets requires a bitset_filter");
-  }
-}
-
-// Host: set the kCagraFilterBridgeCount* flags of `payload` (see cagra_filter_payload.cuh) for a
-// PASSING_TWO_HOP search whose `ps.two_hop_bridges` is below the graph degree. The search plan has
-// then added the distances of the bridges and their number to the shared memory (see smem_size in
-// search_multi_cta.cuh). The number of bridges the search follows:
-//   - two_hop_bridges in [1, graph_degree): that number.
-//   - 0 with bitset words (kCagraFilterBitsetWords or kCagraFilterQueryBitsets) and no source
-//     indices: kCagraFilterBridgeCountFromBitset, the kernel computes it for each query from its
-//     bitset. With source indices the bitset is indexed by source index: its words do not give the
-//     share of the graph's nodes that pass, and it can have fewer bits than the graph has nodes.
-//   - 0 otherwise: two_hop_bridge_count() of 1 - ps.filtering_rate for a rate above 0.
-// Otherwise, or when the number reaches the graph degree, no flag is set and the search follows
-// every bridge.
-template <typename SourceIndexT>
-void set_two_hop_bridge_flags(cagra_sample_filter<SourceIndexT>& payload,
-                              const search_params& ps,
-                              uint32_t graph_degree,
-                              bool has_source_indices)
-{
-  if ((payload.flags & kCagraFilterPassingTwoHop) == 0 || ps.two_hop_bridges >= graph_degree) {
-    return;
-  }
-  if (ps.two_hop_bridges == 0 && !has_source_indices &&
-      (payload.flags & (kCagraFilterBitsetWords | kCagraFilterQueryBitsets)) != 0) {
-    payload.flags |= kCagraFilterBridgeCountFromBitset;
-    return;
-  }
-  uint32_t count = ps.two_hop_bridges;
-  if (count == 0) {
-    count = ps.filtering_rate > 0.0f && ps.filtering_rate < 1.0f
-              ? two_hop_bridge_count(1.0f - ps.filtering_rate, graph_degree)
-              : graph_degree;
-  }
-  constexpr uint32_t kMaxCount = kCagraFilterBridgeCountMask >> kCagraFilterBridgeCountShift;
-  if (count < graph_degree && count <= kMaxCount) {
-    payload.flags |= count << kCagraFilterBridgeCountShift;
-  }
-}
-
-// Host: set the kCagraFilterStoneGate bits of `payload` (see cagra_filter_payload.cuh) for a
-// PASSING_TWO_HOP search that follows only the nearest bridges (set_two_hop_bridge_flags), whose
-// thread block ranks them (at least `graph_degree` threads), and that has stepping stones
-// (`ps.two_hop_stone_gate` above 0; 0, automatic, adds none for now, and a negative gate none
-// ever). Returns the bytes of shared memory that the thread block needs for them, or 0.
-template <typename SourceIndexT>
-uint32_t set_two_hop_stone_flags(cagra_sample_filter<SourceIndexT>& payload,
-                                 const search_params& ps,
-                                 uint32_t graph_degree,
-                                 uint32_t block_size)
-{
-  if ((payload.flags & kCagraFilterPassingTwoHop) == 0 ||
-      (payload.flags & kCagraFilterNearestBridges) == 0 || block_size < graph_degree) {
-    return 0;
-  }
-  const uint32_t bits = two_hop_stone_gate_bits(ps.two_hop_stone_gate, graph_degree);
-  payload.flags |= bits;
-  return bits != 0 ? static_cast<uint32_t>(kTwoHopStoneStateWords * sizeof(int)) : 0u;
-}
 
 // Whether select_and_run() launches a small entry point (search_multi_cta_small_score_all,
 // search_multi_cta_small_two_hop or search_multi_cta_small_stones). It does for thread blocks of
@@ -190,7 +82,7 @@ void select_and_run(const dataset_descriptor_host<DataT, IndexT, DistanceT>& dat
                     cudaStream_t stream)
 {
   auto filter_payload = extract_cagra_sample_filter<SourceIndexT>(sample_filter, stream);
-  set_multi_cta_filter_flags(filter_payload, sample_filter, ps);
+  set_cagra_filter_flags(filter_payload, sample_filter, ps);
   set_two_hop_bridge_flags(
     filter_payload, ps, static_cast<uint32_t>(graph.extent(1)), source_indices_ptr != nullptr);
   // Stepping stones: their shared memory is added after the search plan chose the thread block

@@ -41,7 +41,9 @@ std::shared_ptr<rtcx::algorithm_launcher> build_single_cta_launcher(
   bool topk_by_bitonic_sort,
   bool bitonic_sort_and_merge_multi_warps,
   bool persistent,
-  std::unique_ptr<rtcx::udf_fatbin_fragment> sample_filter_udf_fragment)
+  std::unique_ptr<rtcx::udf_fatbin_fragment> sample_filter_udf_fragment,
+  bool two_hop,
+  bool stones)
 {
   single_cta_search::CagraSingleCtaSearchPlanner<DataTag,
                                                  IndexTag,
@@ -58,7 +60,9 @@ std::shared_ptr<rtcx::algorithm_launcher> build_single_cta_launcher(
             dataset_desc.is_vpq,
             dataset_desc.pq_bits,
             dataset_desc.pq_len,
-            persistent);
+            persistent,
+            two_hop,
+            stones);
 
   if constexpr (std::is_same_v<CodebookTag, tag_codebook_half>) {
     planner.add_setup_workspace_device_function(dataset_desc.team_size,
@@ -357,7 +361,9 @@ std::shared_ptr<rtcx::algorithm_launcher> make_cagra_single_cta_jit_launcher(
   bool topk_by_bitonic_sort,
   bool bitonic_sort_and_merge_multi_warps,
   bool persistent,
-  std::unique_ptr<rtcx::udf_fatbin_fragment> sample_filter_udf_fragment = nullptr)
+  std::unique_ptr<rtcx::udf_fatbin_fragment> sample_filter_udf_fragment = nullptr,
+  bool two_hop                                                          = false,
+  bool stones                                                           = false)
 {
   using DataTag   = decltype(get_data_type_tag<DataT>());
   using IndexTag  = decltype(get_index_type_tag<IndexT>());
@@ -382,7 +388,9 @@ std::shared_ptr<rtcx::algorithm_launcher> make_cagra_single_cta_jit_launcher(
       topk_by_bitonic_sort,
       bitonic_sort_and_merge_multi_warps,
       persistent,
-      std::move(sample_filter_udf_fragment));
+      std::move(sample_filter_udf_fragment),
+      two_hop,
+      stones);
   }
   using CodebookTag = codebook_tag_standard_t;
   if (dataset_desc.metric == cuvs::distance::DistanceType::BitwiseHamming) {
@@ -403,7 +411,9 @@ std::shared_ptr<rtcx::algorithm_launcher> make_cagra_single_cta_jit_launcher(
       topk_by_bitonic_sort,
       bitonic_sort_and_merge_multi_warps,
       persistent,
-      std::move(sample_filter_udf_fragment));
+      std::move(sample_filter_udf_fragment),
+      two_hop,
+      stones);
   }
   using QueryTag = query_type_tag_standard_t<DataTag, cuvs::distance::DistanceType::L2Expanded>;
   return cagra_jit_launcher_factory_detail::build_single_cta_launcher<DataTag,
@@ -421,7 +431,9 @@ std::shared_ptr<rtcx::algorithm_launcher> make_cagra_single_cta_jit_launcher(
     topk_by_bitonic_sort,
     bitonic_sort_and_merge_multi_warps,
     persistent,
-    std::move(sample_filter_udf_fragment));
+    std::move(sample_filter_udf_fragment),
+    two_hop,
+    stones);
 }
 
 /// Build a JIT rtcx::algorithm_launcher for multi-CTA CAGRA search.

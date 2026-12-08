@@ -11,9 +11,10 @@
 
 namespace cuvs::neighbors::cagra::detail {
 
-// Flags stored in cagra_sample_filter::flags. Only the single-partition MULTI_CTA launcher sets
-// them (see set_multi_cta_filter_flags, set_two_hop_bridge_flags and set_two_hop_stone_flags). For
-// every other kernel `flags` is 0 and the filter is evaluated by the linked sample_filter.
+// Flags stored in cagra_sample_filter::flags. The single-partition MULTI_CTA and SINGLE_CTA
+// launchers set them (see set_cagra_filter_flags, set_two_hop_bridge_flags and
+// set_two_hop_stone_flags). For every other kernel `flags` is 0 and the filter is evaluated by
+// the linked sample_filter.
 
 /// `search_params::filter_expansion` is PASSING_TWO_HOP.
 inline constexpr std::uint32_t kCagraFilterPassingTwoHop = 1u << 0;
@@ -77,20 +78,25 @@ inline std::uint32_t two_hop_stone_gate_bits(float gate, std::uint32_t graph_deg
 /// so that the thread blocks of a launch do similar work. Both constants were fitted at graph
 /// degree 32.
 inline constexpr float kTwoHopTargetReach        = 10.5f;
+inline constexpr float kTwoHopStoneTargetReach   = 6.0f;
 inline constexpr std::uint32_t kTwoHopBridgeStep = 8;
 
-/// The automatic number of bridges for the pass rate `pass_rate` (see kTwoHopTargetReach). A pass
-/// rate of 0, or one that is not a number, gives graph_degree.
+/// The automatic number of bridges for the pass rate `pass_rate` (see kTwoHopTargetReach). With
+/// stepping stones (`stones`), the walk advances through the nearest bridge too, so a lower target
+/// reach (kTwoHopStoneTargetReach) suffices. A pass rate of 0, or one that is not a number, gives
+/// graph_degree.
 __host__ __device__ inline std::uint32_t two_hop_bridge_count(float pass_rate,
-                                                              std::uint32_t graph_degree)
+                                                              std::uint32_t graph_degree,
+                                                              bool stones = false)
 {
   if (!(pass_rate > 0.0f)) { return graph_degree; }
-  const float first_hop  = static_cast<float>(graph_degree) * pass_rate;  // d p
-  const float per_bridge = first_hop * (1.0f - pass_rate);                // d p (1 - p)
-  std::uint32_t count    = kTwoHopBridgeStep;
-  if (per_bridge > 0.0f && first_hop < kTwoHopTargetReach) {
+  const float target_reach = stones ? kTwoHopStoneTargetReach : kTwoHopTargetReach;
+  const float first_hop    = static_cast<float>(graph_degree) * pass_rate;  // d p
+  const float per_bridge   = first_hop * (1.0f - pass_rate);                // d p (1 - p)
+  std::uint32_t count      = kTwoHopBridgeStep;
+  if (per_bridge > 0.0f && first_hop < target_reach) {
     // Steps of kTwoHopBridgeStep bridges, rounded to the nearest.
-    const float steps = floorf((kTwoHopTargetReach - first_hop) /
+    const float steps = floorf((target_reach - first_hop) /
                                  (per_bridge * static_cast<float>(kTwoHopBridgeStep)) +
                                0.5f);
     if (steps * static_cast<float>(kTwoHopBridgeStep) > static_cast<float>(count)) {
