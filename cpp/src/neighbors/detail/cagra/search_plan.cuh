@@ -6,6 +6,7 @@
 #pragma once
 
 #include "hashmap.hpp"
+#include "search_multi_cta_traversed_nodes.hpp"
 
 #include <cuda/stream>
 #include <cuvs/neighbors/common.hpp>
@@ -265,6 +266,15 @@ struct search_plan_impl : public search_plan_impl_base {
     team_size = dataset_desc.team_size;
   }
 
+  // Whether the search may insert stepping stones: PASSING_TWO_HOP with a stone gate above 0 that
+  // may follow fewer bridges than the graph degree (only a step that ranks its bridges offers a
+  // stone; see search_params::two_hop_stone_gate).
+  inline bool may_insert_stepping_stones() const
+  {
+    return filter_expansion == filter_expansion_mode::PASSING_TWO_HOP &&
+           two_hop_stone_gate > 0.0f && static_cast<int64_t>(two_hop_bridges) < graph_degree;
+  }
+
   // defines hash_bitlen, small_hash_bitlen, small_hash_reset interval, hash_size
   inline void calc_hashmap_params(raft::resources const& res)
   {
@@ -314,8 +324,9 @@ struct search_plan_impl : public search_plan_impl_base {
       // in each iteration is managed in a separate hash table, which is shared
       // among the CTAs.
       //
-      const auto max_traversed_nodes =
-        mc_num_cta_per_query * max((size_t)mc_itopk_size, max_iterations);
+      // The number of nodes to hold: see multi_cta_search::max_traversed_nodes.
+      const auto max_traversed_nodes = multi_cta_search::max_traversed_nodes(
+        mc_num_cta_per_query, mc_itopk_size, max_iterations, may_insert_stepping_stones());
       unsigned min_bitlen                  = 11;  // 2K
       constexpr int64_t max_hash_bitlen_mc = 25;  // 32M
       if (min_bitlen < hashmap_min_bitlen) { min_bitlen = hashmap_min_bitlen; }

@@ -10,6 +10,7 @@
 #include "../../../src/neighbors/detail/cagra/filter_expansion_choice.cuh"
 #include "../../../src/neighbors/detail/cagra/jit_lto_kernels/cagra_filter_payload.cuh"
 #include "../../../src/neighbors/detail/cagra/jit_lto_kernels/search_multi_cta_planner.hpp"
+#include "../../../src/neighbors/detail/cagra/search_multi_cta_traversed_nodes.hpp"
 #include "../../../src/neighbors/detail/cagra/search_multi_cta_waves.hpp"
 
 #include <cuvs/core/bitset.hpp>
@@ -1584,6 +1585,22 @@ TEST(CagraFilterTwoHopStones, GateUnits)
   EXPECT_EQ(units(4.0f, 32), 64u);
   EXPECT_EQ(units(1000.0f, 32), 33u * 16u);
   EXPECT_EQ(units(std::numeric_limits<float>::infinity(), 64), 65u * 16u);
+}
+
+// The traversed hash table of a MULTI_CTA search is sized for the nodes that the thread blocks of a
+// query register in it: the parents, one per iteration, and the results that are not parents.
+// Without stepping stones these overlap, as the parents stay in the result list, and the larger
+// of the two bounds it. With stones they add up: a stone is a parent that leaves the result list
+// after its expansion, and a walk that inserts stones has a parent in every iteration. At itopk
+// 2048 (64 thread blocks of 32 entries) and 25 iterations, that is 3648 nodes instead of 2048.
+TEST(CagraFilterTwoHopStones, TraversedTableHoldsParentsAndResults)
+{
+  using cuvs::neighbors::cagra::detail::multi_cta_search::max_traversed_nodes;
+  static_assert(max_traversed_nodes(64, 32, 25, false) == 64 * 32);
+  static_assert(max_traversed_nodes(64, 32, 25, true) == 64 * (32 + 25));
+  static_assert(max_traversed_nodes(4, 32, 40, false) == 4 * 40);
+  static_assert(max_traversed_nodes(4, 32, 40, true) == 4 * (32 + 40));
+  EXPECT_EQ(max_traversed_nodes(64, 32, 25, true), std::uint64_t{3648});
 }
 
 // Stepping stones carry the search across rows that are filtered out. No passing row of this graph
