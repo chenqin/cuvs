@@ -1587,10 +1587,10 @@ TEST(CagraFilterTwoHopStones, GateUnits)
   EXPECT_EQ(units(std::numeric_limits<float>::infinity(), 64), 65u * 16u);
 }
 
-// The traversed hash table of a MULTI_CTA search is sized for the nodes that the thread blocks of a
-// query register in it: the parents, one per iteration, and the results that are not parents.
+// The traversed hash table of a MULTI_CTA search is sized from the nodes that the thread blocks of
+// a query register in it: the parents, one per iteration, and the results that are not parents.
 // Without stepping stones these overlap, as the parents stay in the result list, and the larger
-// of the two bounds it. With stones they add up: a stone is a parent that leaves the result list
+// of the two is taken. With stones they add up: a stone is a parent that leaves the result list
 // after its expansion, and a walk that inserts stones has a parent in every iteration. At itopk
 // 2048 (64 thread blocks of 32 entries) and 25 iterations, that is 3648 nodes instead of 2048.
 TEST(CagraFilterTwoHopStones, TraversedTableHoldsParentsAndResults)
