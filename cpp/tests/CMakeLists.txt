@@ -1,7 +1,9 @@
 # =============================================================================
 # cmake-format: off
 # SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+# Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
 # cmake-format: on
 # =============================================================================
 

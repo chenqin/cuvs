@@ -1,3 +1,7 @@
+// SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+// Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
+
 package cagra
 
 // #include <cuvs/neighbors/cagra.h>
