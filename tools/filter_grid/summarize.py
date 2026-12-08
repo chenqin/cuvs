@@ -769,6 +769,12 @@ def _write_dataset_overviews(clean: pd.DataFrame, winners: pd.DataFrame, out_dir
             "|---|---|---|---|---|---|---|---|---|",
         ]
         kw = main_w[(main_w["batch_cfg"].isin(["b64", "b64x8"])) & (main_w["target"].isin([0.90, 0.95]))]
+        multi_k_pairs = {
+            (ds, ix, fid)
+            for (ds, ix, fid), grp in kw.groupby(["dataset", "index", "filter_id"])
+            if grp["k"].nunique() > 1
+        }
+        kw = kw[kw.apply(lambda r: (r["dataset"], r["index"], r["filter_id"]) in multi_k_pairs, axis=1)]
         for (ds, ix, fid, bcfg, k_v, tgt), sub in kw.groupby(["dataset", "index", "filter_id", "batch_cfg", "k", "target"]):
             def _qk(arm):
                 r = sub[sub["arm"] == arm]
