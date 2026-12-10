@@ -1146,29 +1146,7 @@ public class CagraIndexImpl implements CagraIndex {
    * Allocates the configured search parameters in the MemorySegment.
    */
   private MemorySegment segmentFromSearchParams(Arena arena, CagraSearchParams params) {
-    MemorySegment seg = cuvsCagraSearchParams.allocate(arena);
-    cuvsCagraSearchParams.max_queries(seg, params.getMaxQueries());
-    cuvsCagraSearchParams.itopk_size(seg, params.getITopKSize());
-    cuvsCagraSearchParams.max_iterations(seg, params.getMaxIterations());
-    if (params.getCagraSearchAlgo() != null) {
-      cuvsCagraSearchParams.algo(seg, params.getCagraSearchAlgo().value);
-    }
-    cuvsCagraSearchParams.team_size(seg, params.getTeamSize());
-    cuvsCagraSearchParams.search_width(seg, params.getSearchWidth());
-    cuvsCagraSearchParams.min_iterations(seg, params.getMinIterations());
-    cuvsCagraSearchParams.thread_block_size(seg, params.getThreadBlockSize());
-    if (params.getHashMapMode() != null) {
-      cuvsCagraSearchParams.hashmap_mode(seg, params.getHashMapMode().value);
-    }
-    cuvsCagraSearchParams.hashmap_max_fill_rate(seg, params.getHashMapMaxFillRate());
-    cuvsCagraSearchParams.num_random_samplings(seg, params.getNumRandomSamplings());
-    cuvsCagraSearchParams.rand_xor_mask(seg, params.getRandXORMask());
-    cuvsCagraSearchParams.filtering_rate(seg, params.getFilteringRate());
-    if (params.getFilterExpansion() != null) {
-      cuvsCagraSearchParams.filter_expansion(seg, params.getFilterExpansion().value);
-    }
-    cuvsCagraSearchParams.query_bitsets(seg, params.getQueryBitsets());
-    return seg;
+    return CuVSParamsHelper.buildCagraSearchParams(arena, params);
   }
 
   public static CagraIndex.Builder newBuilder(CuVSResources cuvsResources) {
