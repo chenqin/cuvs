@@ -256,8 +256,8 @@ class CagraFilterTwoHopTest : public ::testing::Test {
     return static_cast<double>(n) / static_cast<double>(n_queries * k);
   }
 
-  // The PASSING_TWO_HOP search of these tests, with the stepping-stone gate `stone_gate` (0, no
-  // stepping stones, unless a test sets it).
+  // The PASSING_TWO_HOP search of these tests, with the stepping-stone gate `stone_gate` (0, the
+  // default, unless a test sets it).
   cagra::search_params two_hop_params() const
   {
     cagra::search_params params;
@@ -376,8 +376,8 @@ class CagraFilterTwoHopSpreadTest : public CagraFilterTwoHopTest {
   CagraFilterTwoHopSpreadTest() : CagraFilterTwoHopTest(16, 1.0f) {}
 };
 
-// The core PASSING_TWO_HOP cases, run with stepping stones off (gate 0, the default) and on (gate
-// 4). The fixture's clustered filters give a parent node many passing neighbors, so gate 4 adds few
+// The core PASSING_TWO_HOP cases, run with stepping stones off (gate -1, never) and on (gate 4).
+// The fixture's clustered filters give a parent node many passing neighbors, so gate 4 adds few
 // stones there; the uniform filters of the bridge-count cases pass rows spread over the dataset,
 // where it adds stones in nearly every step that ranks the bridges. A search that follows every
 // bridge adds none.
@@ -1703,7 +1703,7 @@ TEST(CagraFilterTwoHopStones, StonesCrossRowsThatAreFilteredOut)
     ASSERT_EQ(std::count(found.begin(), found.end(), static_cast<uint32_t>(target)), 0);
   }
   for (bool select_topk : {true, false}) {
-    for (float gate : {0.0f, 4.0f}) {
+    for (float gate : {-1.0f, 4.0f}) {
       for (uint32_t max_iterations : {2u, 3u}) {
         const auto found = search(gate, max_iterations, select_topk);
         for (int64_t q = 0; q < n_q; q++) {
@@ -1728,21 +1728,32 @@ TEST(CagraFilterTwoHopStones, StonesCrossRowsThatAreFilteredOut)
 // SCORE_ALL search (which ignores the gate).
 TEST_F(CagraFilterTwoHopTest, NaNStoneGateIsRejected)
 {
+  // The search throws, and its message names the stepping-stone gate.
+  auto expect_rejected = [&](cagra::search_params const& params, const char* what) {
+    try {
+      search(params, 0);
+      ADD_FAILURE() << what << ": the search did not throw";
+    } catch (raft::exception const& e) {
+      EXPECT_NE(std::string(e.what()).find("two_hop_stone_gate"), std::string::npos)
+        << what << ": " << e.what();
+    }
+  };
   auto params               = two_hop_params();
   params.two_hop_stone_gate = std::numeric_limits<float>::quiet_NaN();
-  EXPECT_THROW(search(params, 0), raft::exception);
+  expect_rejected(params, "nearest bridges");
   params.two_hop_bridges = kTwoHopEveryBridge;
-  EXPECT_THROW(search(params, 0), raft::exception);
+  expect_rejected(params, "every bridge");
   params.filter_expansion = cagra::filter_expansion_mode::SCORE_ALL;
-  EXPECT_THROW(search(params, 0), raft::exception);
+  expect_rejected(params, "SCORE_ALL");
 }
 
 // A negative stepping-stone gate means no stepping stones: on a filter that passes 2% of the rows
 // uniformly, with the setting of StonesWithUniformFilterInEachEntryPoint, where a gate of 4 changes
-// the rows of a search that follows the nearest bridges, a negative gate returns the rows of gate 0
-// (automatic, which adds no stones yet), and so it does in a search that follows every bridge. A
-// SCORE_ALL search accepts a negative gate (its rows are not compared: with several thread blocks
-// per query they can differ from one call to the next).
+// the rows of a search that follows the nearest bridges, every negative gate returns the rows of
+// -1, and so it does in a search that follows every bridge. Gate 0 (automatic) currently adds no
+// stones either: this is the one check of that, and it changes when the automatic choice adds
+// stones. A SCORE_ALL search accepts a negative gate (its rows are not compared: with several
+// thread blocks per query they can differ from one call to the next).
 TEST_F(CagraFilterTwoHopTest, NegativeStoneGateAddsNoStones)
 {
   const int f              = add_filter(uniform_filter_words(20, 7));
@@ -1752,13 +1763,13 @@ TEST_F(CagraFilterTwoHopTest, NegativeStoneGateAddsNoStones)
   params.thread_block_size = 64;
   for (uint32_t bridges : {8u, kTwoHopEveryBridge}) {
     params.two_hop_bridges    = bridges;
-    params.two_hop_stone_gate = 0.0f;
+    params.two_hop_stone_gate = -1.0f;
     const auto without        = search(params, f);
-    for (float gate : {-1.0f, -std::numeric_limits<float>::infinity()}) {
-      params.two_hop_stone_gate = gate;
-      EXPECT_EQ(search(params, f), without) << "gate " << gate << ", bridges " << bridges;
-    }
+    params.two_hop_stone_gate = -std::numeric_limits<float>::infinity();
+    EXPECT_EQ(search(params, f), without) << "gate -inf, bridges " << bridges;
     if (bridges == 8u) {
+      params.two_hop_stone_gate = 0.0f;
+      EXPECT_EQ(search(params, f), without) << "gate 0 (automatic, no stones yet)";
       params.two_hop_stone_gate = 4.0f;
       EXPECT_NE(search(params, f), without);
     }
@@ -1825,7 +1836,7 @@ TEST_F(CagraFilterTwoHopTest, StonesWithUniformFilterInEachEntryPoint)
   for (auto [block, rows] : searches) {
     SCOPED_TRACE("thread_block_size " + std::to_string(block) + ", " + std::to_string(rows) +
                  " queries");
-    const auto without_stones = search_rows(0.0f, block, rows);
+    const auto without_stones = search_rows(-1.0f, block, rows);
     const auto with_stones    = search_rows(4.0f, block, rows);
     EXPECT_NE(with_stones, without_stones);
   }
@@ -1885,9 +1896,9 @@ TEST_P(CagraFilterTwoHopStoneGateTest, AutomaticBridgeCountFindsFilteredNeighbor
 
 INSTANTIATE_TEST_SUITE_P(StoneGate,
                          CagraFilterTwoHopStoneGateTest,
-                         ::testing::Values(0.0f, 4.0f),
+                         ::testing::Values(-1.0f, 4.0f),
                          [](::testing::TestParamInfo<float> const& info) {
-                           return info.param == 0.0f ? std::string("Off") : std::string("Four");
+                           return info.param < 0.0f ? std::string("Off") : std::string("Four");
                          });
 
 // The automatic number of bridges with one bitset per query: the filters of the queries pass
@@ -2147,7 +2158,8 @@ TEST_F(CagraFilterTwoHopTest, BridgeCountAtDegreeAboveAutomaticBlockSize)
   const int f = add_filter(uniform_filter_words(3, 101));
 
   // Every row returned must pass the filter.
-  auto search_batch = [&](uint32_t bridges, uint32_t block, float gate = 0.0f) {
+  // Gate -1 (never): no stepping stones, unless a gate is given.
+  auto search_batch = [&](uint32_t bridges, uint32_t block, float gate = -1.0f) {
     auto params               = two_hop_params();
     params.itopk_size         = 32;
     params.two_hop_bridges    = bridges;

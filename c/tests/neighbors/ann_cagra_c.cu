@@ -1272,10 +1272,10 @@ TEST(CagraC, TwoHopBridgesReachTheSearch)
 
 // two_hop_stone_gate reaches the search: cuvsCagraSearchParamsCreate sets 0 (automatic, which adds
 // no stepping stones yet), the search with stepping stones (4) returns other rows than the search
-// without them (0), each repeatably, a negative gate (never) returns the rows of 0, and a gate that
-// is not a number is rejected. A uniform 1% filter gives a parent node about 0.3 passing neighbors,
-// so the gate of 4 is open in nearly every step. Stones need the nearest bridges, which
-// two_hop_bridges = 8 selects: at this pass rate the automatic number follows every bridge.
+// without them (-1, never), each repeatably, and a gate that is not a number is rejected. A uniform
+// 1% filter gives a parent node about 0.3 passing neighbors, so the gate of 4 is open in nearly
+// every step. Stones need the nearest bridges, which two_hop_bridges = 8 selects: at this pass rate
+// the automatic number follows every bridge.
 TEST(CagraC, TwoHopStoneGateReachesTheSearch)
 {
   cuvsResources_t res;
@@ -1371,15 +1371,14 @@ TEST(CagraC, TwoHopStoneGateReachesTheSearch)
     return found;
   };
   const auto with_stones    = search(4.0f);
-  const auto without_stones = search(0.0f);
+  const auto without_stones = search(-1.0f);  // never: no stepping stones
   EXPECT_EQ(search(4.0f), with_stones);
-  EXPECT_EQ(search(0.0f), without_stones);
+  EXPECT_EQ(search(-1.0f), without_stones);
   EXPECT_NE(with_stones, without_stones);
   for (uint32_t row : with_stones) {
     EXPECT_TRUE(row == 0xffffffffu || (row < n_rows && ((words[row / 32] >> (row % 32)) & 1u)))
       << "returned row " << row;
   }
-  EXPECT_EQ(search(-1.0f), without_stones);
   EXPECT_NE(run(std::numeric_limits<float>::quiet_NaN()), CUVS_SUCCESS);
 
   free_tensor(queries_tensor);
