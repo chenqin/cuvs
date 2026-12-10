@@ -1,6 +1,8 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+ * Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
  */
 #pragma once
 
@@ -52,8 +54,17 @@ struct cagra_device_payload_owner {
 
     ~state() noexcept
     {
+      if (device_payload == nullptr && ready_event == nullptr) { return; }
+      int prev_device = -1;
+      bool switched   = false;
+      if (device >= 0 && cudaGetDevice(&prev_device) == cudaSuccess && prev_device != device) {
+        switched = (cudaSetDevice(device) == cudaSuccess);
+      }
+      // Use cudaFree rather than cudaFreeAsync because cached payloads live until process teardown,
+      // by which time the originating stream may already have been destroyed.
       if (device_payload != nullptr) { RAFT_CUDA_TRY_NO_THROW(cudaFree(device_payload)); }
       if (ready_event != nullptr) { RAFT_CUDA_TRY_NO_THROW(cudaEventDestroy(ready_event)); }
+      if (switched) { RAFT_CUDA_TRY_NO_THROW(cudaSetDevice(prev_device)); }
     }
 
     PayloadT* dev_ptr(cudaStream_t cuda_stream)
