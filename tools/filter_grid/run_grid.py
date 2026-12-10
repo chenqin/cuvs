@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+#
+# SPDX-FileCopyrightText: Copyright (c) 2026. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+#
 """Benchmark driver for fair cuvs-bench filtered CAGRA evaluation."""
 
 import argparse
@@ -87,7 +91,13 @@ def _host_cmd_prefix(use_container: bool, gpu: int, cpus: Optional[str] = None) 
         if cpus:
             env_prefix = ["taskset", "-c", cpus]
         return env_prefix
-    return ["/home/nvadmin/stcuvs/cuvsbench-filter/cbrun.sh", f"run_g{gpu}_{os.getpid()}", str(gpu)]
+    runner = os.environ.get("CUVS_BENCH_CONTAINER_RUNNER")
+    if not runner:
+        raise RuntimeError(
+            "Container mode requires CUVS_BENCH_CONTAINER_RUNNER to be set to the container "
+            "launcher script path (or pass --no-container to run directly on the host)."
+        )
+    return [runner, f"run_g{gpu}_{os.getpid()}", str(gpu)]
 
 
 def _cagra_effective_itopk(sp: Dict[str, Any], pass_rate: float) -> float:

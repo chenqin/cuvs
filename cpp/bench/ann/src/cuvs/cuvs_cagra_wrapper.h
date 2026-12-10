@@ -1,6 +1,8 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+ * Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
  */
 #pragma once
 
@@ -274,6 +276,9 @@ class cuvs_cagra : public algo<T>, public algo_gpu {
   std::shared_ptr<raft::device_matrix<T, int64_t, raft::row_major>> dataset_;
   std::shared_ptr<raft::device_matrix_view<const T, int64_t, raft::row_major>> input_dataset_v_;
 
+  // Kept alive alongside dynamic_batcher_, which stores a non-owning pointer to the filter.
+  // Declared before dynamic_batcher_ so destruction happens in reverse order.
+  std::shared_ptr<cuvs::neighbors::filtering::base_filter> dynamic_batcher_filter_;
   std::shared_ptr<cuvs::neighbors::dynamic_batching::index<T, algo_base::index_type>>
     dynamic_batcher_;
   cuvs::neighbors::dynamic_batching::search_params dynamic_batcher_sp_{};
@@ -592,7 +597,11 @@ void cuvs_cagra<T, IdxT>::set_search_param(const search_param_base& param,
   if (sp.dynamic_batching) {
     RAFT_EXPECTS(!index_params_.compression.has_value(),
                  "cagra: dynamic batching is not supported together with compression_* (CAGRA-Q).");
-    if (!dynamic_batcher_ || needs_dynamic_batcher_update) {
+    RAFT_EXPECTS(!query_bitset_ptrs_dev_ || query_bitset_ptrs_dev_->empty(),
+                 "cagra: dynamic batching is not supported together with per-query bitsets.");
+    if (!dynamic_batcher_ || needs_dynamic_batcher_update || dynamic_batcher_filter_ != filter_) {
+      dynamic_batcher_.reset();
+      dynamic_batcher_filter_ = filter_;
       dynamic_batcher_ =
         std::make_shared<cuvs::neighbors::dynamic_batching::index<T, algo_base::index_type>>(
           handle_,
@@ -604,11 +613,14 @@ void cuvs_cagra<T, IdxT>::set_search_param(const search_param_base& param,
             sp.dynamic_batching_conservative_dispatch},
           *index_,
           search_params_,
-          filter_.get());
+          dynamic_batcher_filter_.get());
     }
     dynamic_batcher_sp_.dispatch_timeout_ms = sp.dynamic_batching_dispatch_timeout_ms;
   } else {
-    if (dynamic_batcher_) { dynamic_batcher_.reset(); }
+    if (dynamic_batcher_) {
+      dynamic_batcher_.reset();
+      dynamic_batcher_filter_.reset();
+    }
   }
 
   detail::maybe_log_cagra_persistent_concurrency_hint(search_params_.persistent);
@@ -728,6 +740,8 @@ void cuvs_cagra<T, IdxT>::set_query_filters(const uint32_t* filters,
   if (filters == nullptr || query_filter_ids == nullptr || n_filters == 0 || n_queries == 0) {
     return;
   }
+  RAFT_EXPECTS(!dynamic_batcher_,
+               "cagra: dynamic batching is not supported together with per-query bitsets.");
   if (last_query_filters_host_ != filters) {
     auto stream            = raft::resource::get_cuda_stream(handle_);
     const size_t total_u32 = n_filters * filter_words;
@@ -788,11 +802,12 @@ void cuvs_cagra<T, IdxT>::search_base(
                   }) {
       if (query_bitset_ptrs_dev_ && query_bitset_ptrs_dev_->size() > 0) {
         sp_ref.query_bitsets = query_bitset_ptrs_dev_->data() + current_batch_offset_;
-        if (known_filtering_rate_ && static_cast<int>(sp_ref.filter_expansion) != 1 &&
+        if (known_filtering_rate_ &&
+            sp_ref.filter_expansion != decltype(sp_ref.filter_expansion)::PASSING_TWO_HOP &&
             query_filtering_rates_ && !query_filtering_rates_->empty()) {
           if (batch_size == 1) {
             sp_ref.filtering_rate = (*query_filtering_rates_)[current_batch_offset_];
-          } else if (sp_ref.filtering_rate < 0.0f) {
+          } else {
             double sum_rate = 0.0;
             for (int b = 0; b < batch_size; ++b) {
               sum_rate += (*query_filtering_rates_)[current_batch_offset_ + b];
@@ -811,6 +826,8 @@ void cuvs_cagra<T, IdxT>::search_base(
   apply_query_bitsets(active_sp);
 
   if (dynamic_batcher_) {
+    RAFT_EXPECTS(!query_bitset_ptrs_dev_ || query_bitset_ptrs_dev_->empty(),
+                 "cagra: dynamic batching is not supported together with per-query bitsets.");
     cuvs::neighbors::dynamic_batching::search(handle_,
                                               dynamic_batcher_sp_,
                                               *dynamic_batcher_,
