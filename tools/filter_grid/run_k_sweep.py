@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+#
+# SPDX-FileCopyrightText: Copyright (c) 2026. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+#
 """Run filtered CAGRA evaluation at large top-k (k=1024 and k=10240)."""
 
 import argparse

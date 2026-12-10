@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+#
+# SPDX-FileCopyrightText: Copyright (c) 2026. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+#
 """Run second-seed checks on deep10M and shared d5000 label bitsets on synth46M."""
 
 import json

@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 #
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
 #
 """Generate uniform, clustered, mixed, or fsbench-imported filter bitsets."""
 

@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+#
+# SPDX-FileCopyrightText: Copyright (c) 2026. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+#
 """Summarize cuvs-bench filtered CAGRA JSON runs into CSV, Pareto frontiers, and Markdown reports."""
 
 import argparse

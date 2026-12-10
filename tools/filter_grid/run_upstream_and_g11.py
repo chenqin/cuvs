@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026. All rights reserved.
+# SPDX-License-Identifier: LicenseRef-Proprietary
+
 import json, sys
 from pathlib import Path
 sys.path.insert(0, "/w/tools/filter_grid")
