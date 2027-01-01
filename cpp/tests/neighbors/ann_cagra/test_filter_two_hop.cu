@@ -10,6 +10,7 @@
 #include "../../../src/neighbors/detail/cagra/filter_expansion_choice.cuh"
 #include "../../../src/neighbors/detail/cagra/jit_lto_kernels/cagra_filter_payload.cuh"
 #include "../../../src/neighbors/detail/cagra/jit_lto_kernels/search_multi_cta_planner.hpp"
+#include "../../../src/neighbors/detail/cagra/search_multi_cta_small_launch.hpp"
 #include "../../../src/neighbors/detail/cagra/search_multi_cta_traversed_nodes.hpp"
 #include "../../../src/neighbors/detail/cagra/search_multi_cta_waves.hpp"
 
@@ -225,6 +226,35 @@ class CagraFilterTwoHopTest : public ::testing::Test {
   std::vector<uint32_t> search(cagra::search_params const& params, int f)
   {
     return search(params, filter(f));
+  }
+
+  // One search call per query, each under the filter filter_of(q): the bitset of the call's
+  // filter object, or with `pointers` (see query_pointers) search_params::query_bitsets.
+  template <typename FilterOf>
+  std::vector<uint32_t> search_one_query_per_call(
+    cagra::search_params params,
+    FilterOf filter_of,
+    const raft::device_vector<uintptr_t, int64_t>* pointers = nullptr)
+  {
+    auto neighbors = raft::make_device_matrix<uint32_t, int64_t>(res, n_queries, k);
+    auto distances = raft::make_device_matrix<float, int64_t>(res, n_queries, k);
+    for (int64_t q = 0; q < n_queries; q++) {
+      if (pointers != nullptr) { params.query_bitsets = as_query_bitsets(*pointers) + q; }
+      cagra::search(
+        res,
+        params,
+        *index,
+        raft::make_device_matrix_view<const float, int64_t>(
+          queries->data_handle() + q * n_dim, 1, n_dim),
+        raft::make_device_matrix_view<uint32_t, int64_t>(neighbors.data_handle() + q * k, 1, k),
+        raft::make_device_matrix_view<float, int64_t>(distances.data_handle() + q * k, 1, k),
+        filter(pointers != nullptr ? 0 : filter_of(q)));
+    }
+    std::vector<uint32_t> out(n_queries * k);
+    raft::copy(
+      out.data(), neighbors.data_handle(), out.size(), raft::resource::get_cuda_stream(res));
+    raft::resource::sync_stream(res);
+    return out;
   }
 
   // Expects every row returned for query q to pass filter f and to be returned once. Returns how
@@ -1038,6 +1068,32 @@ TEST_F(CagraFilterTwoHopAllSlotsSpreadTest, FullHashTableKeepsRowsUnique)
   EXPECT_GE(small.recall, min_recall_two_hop);
 }
 
+// With search_params::two_hop_low_latency and one query per launch, the table of that search has
+// room for the parent nodes that were pushed out of the lists of the thread blocks. 113 thread
+// blocks return 3,616 rows and have up to 32 parents each in 32 iterations. At a fill rate of 0.89
+// the plan gives a query 4,096 entries for the rows alone, and with the parameter 8,192 for rows
+// and parents, which a small launch then enlarges to 32,768: every slot is filled, and no row is
+// returned twice (check).
+TEST_F(CagraFilterTwoHopAllSlotsSpreadTest, LowLatencyTableHasRoomForEvictedParents)
+{
+  constexpr int64_t thread_blocks = 113, width = thread_blocks * 32;
+  if (thread_blocks > 2 * raft::resource::get_device_properties(res).multiProcessorCount) {
+    GTEST_SKIP() << "113 thread blocks are not a small launch on this GPU";
+  }
+  const int wide               = add_wide_filter();
+  auto filter_of               = [wide](int64_t) { return wide; };
+  auto params                  = all_slots_params(width);
+  params.hashmap_max_fill_rate = 0.89;
+  params.max_iterations        = 32;
+  params.max_queries           = 1;
+  const auto without           = check(search_slots(params, filter(wide), width), filter_of, 1000);
+  params.two_hop_low_latency   = true;
+  const auto with              = check(search_slots(params, filter(wide), width), filter_of, 1000);
+  EXPECT_LT(without.mean_filled, with.mean_filled);
+  EXPECT_EQ(with.mean_filled, static_cast<double>(width));
+  EXPECT_GE(with.recall, min_recall_two_hop);
+}
+
 // Filters that the kernel calls instead of reading bitset words, and AUTO when it selects
 // PASSING_TWO_HOP.
 TEST_F(CagraFilterTwoHopAllSlotsTest, OtherFiltersAndAuto)
@@ -1589,10 +1645,13 @@ TEST(CagraFilterTwoHopStones, GateUnits)
 
 // The traversed hash table of a MULTI_CTA search is sized from the nodes that the thread blocks of
 // a query register in it: the parents, one per iteration, and the results that are not parents.
-// Without stepping stones these overlap, as the parents stay in the result list, and the larger
-// of the two is taken. With stones they add up: a stone is a parent that leaves the result list
-// after its expansion, and a walk that inserts stones has a parent in every iteration. At itopk
-// 2048 (64 thread blocks of 32 entries) and 25 iterations, that is 3648 nodes instead of 2048.
+// By default the larger of the two is taken, as the parents usually stay in the result list. With
+// stepping stones, and in a small PASSING_TWO_HOP launch with search_params::two_hop_low_latency,
+// they add up: a stone leaves the result list after its expansion, and the nodes that a step brings
+// all pass the filter and replace the parents in it. At itopk 2048 (64 thread blocks of 32 entries)
+// and 25 iterations, that is 3648 nodes instead of 2048; at 128 thread blocks and 6 iterations,
+// 4864 instead of 4096, which is more than half of the 8192 entries that the smaller number
+// selects.
 TEST(CagraFilterTwoHopStones, TraversedTableHoldsParentsAndResults)
 {
   using cuvs::neighbors::cagra::detail::multi_cta_search::max_traversed_nodes;
@@ -1600,6 +1659,8 @@ TEST(CagraFilterTwoHopStones, TraversedTableHoldsParentsAndResults)
   static_assert(max_traversed_nodes(64, 32, 25, true) == 64 * (32 + 25));
   static_assert(max_traversed_nodes(4, 32, 40, false) == 4 * 40);
   static_assert(max_traversed_nodes(4, 32, 40, true) == 4 * (32 + 40));
+  static_assert(max_traversed_nodes(128, 32, 6, false) == 4096);
+  static_assert(max_traversed_nodes(128, 32, 6, true) == 4864);
   EXPECT_EQ(max_traversed_nodes(64, 32, 25, true), std::uint64_t{3648});
 }
 
@@ -2424,6 +2485,315 @@ TEST_F(CagraFilterTwoHopTest, RandomHighFilterChecksEntryAndAutoRoutesScoreAll)
     verify(filter(f));
     verify(bytes_filter);
   }
+}
+
+// search_params::two_hop_low_latency is off unless it is set.
+TEST(CagraFilterTwoHopSmallLaunch, LowLatencyIsOffByDefault)
+{
+  EXPECT_FALSE(cagra::search_params{}.two_hop_low_latency);
+}
+
+// The plan of a small launch with search_params::two_hop_low_latency
+// (search_multi_cta_small_launch.hpp), on a GPU with 148 multiprocessors: at most two thread blocks
+// per multiprocessor make a launch small.
+TEST(CagraFilterTwoHopSmallLaunch, LaunchesThatAreSmall)
+{
+  using namespace cuvs::neighbors::cagra::detail::multi_cta_search;
+  static_assert(small_launch_max_blocks(148) == 296);
+  // One query with itopk_size 256 (8 thread blocks), 8192 (256) and 9472 (296); 9504 is one more.
+  static_assert(is_small_launch(1, 8, 148));
+  static_assert(is_small_launch(1, 256, 148));
+  static_assert(is_small_launch(1, 296, 148));
+  static_assert(!is_small_launch(1, 297, 148));
+  // 64 queries: itopk_size 128 (256 thread blocks) is small, 256 (512) is not.
+  static_assert(is_small_launch(64, 4, 148));
+  static_assert(!is_small_launch(64, 8, 148));
+  static_assert(!is_small_launch(297, 1, 148));
+  static_assert(!is_small_launch(0, 8, 148));
+  static_assert(!is_small_launch(1, 0, 148));
+  // Fewer multiprocessors.
+  static_assert(is_small_launch(1, 8, 4));
+  static_assert(!is_small_launch(1, 9, 4));
+  static_assert(!is_small_launch(1, 1, 0));
+
+  // The team size: 16 for a small launch of rows of up to 256 dimensions, when it is automatic.
+  static_assert(kSmallLaunchTeamSize == 16 && kSmallLaunchTeamMaxDim == 256);
+  static_assert(small_launch_team_size(0, 0, 1, 8, 148, 72) == 16);
+  static_assert(small_launch_team_size(0, 0, 1, 8, 148, 256) == 16);
+  static_assert(small_launch_team_size(0, 0, 1, 8, 148, 257) == 0);
+  static_assert(small_launch_team_size(4, 0, 1, 8, 148, 72) == 4);
+  static_assert(small_launch_team_size(32, 0, 1, 8, 148, 72) == 32);
+  static_assert(small_launch_team_size(0, 0, 64, 8, 148, 72) == 0);
+  static_assert(small_launch_team_size(0, 0, 64, 4, 148, 72) == 16);
+  // Not for a given thread_block_size with fewer than 32 teams of that size.
+  static_assert(kSmallLaunchBlockSize == 512);
+  static_assert(small_launch_team_size(0, 1024, 1, 8, 148, 72) == 16);
+  static_assert(small_launch_team_size(0, 512, 1, 8, 148, 72) == 16);
+  static_assert(small_launch_team_size(0, 256, 1, 8, 148, 72) == 0);
+  static_assert(small_launch_team_size(0, 64, 1, 8, 148, 72) == 0);
+
+  // The traversed hash table of a query in a small launch has two more bits, as far as the tables
+  // of the launch stay within 2^18 entries. One query with 296 thread blocks and
+  // 7 iterations registers up to 296 * (32 + 7) = 11,544 nodes, for which the plan chooses 2^15
+  // entries at a fill rate of 0.5: the small launch gets 2^17.
+  static_assert(kSmallLaunchTableExtraBits == 2 && kSmallLaunchTableMaxBitlen == 18);
+  static_assert(small_launch_table_bitlen(15, 1) == 17);
+  static_assert(small_launch_table_bitlen(11, 1) == 13);
+  static_assert(small_launch_table_bitlen(17, 1) == 18);
+  static_assert(small_launch_table_bitlen(18, 1) == 18);
+  static_assert(small_launch_table_bitlen(20, 1) == 20);
+  // 37 queries of 8 thread blocks: 2^12 entries each are 151,552, 2^13 would be 303,104.
+  static_assert(small_launch_table_bitlen(11, 37) == 12);
+  static_assert(small_launch_table_bitlen(11, 64) == 12);
+  static_assert(small_launch_table_bitlen(11, 128) == 11);
+  static_assert(small_launch_table_bitlen(11, 296) == 11);
+  SUCCEED();
+}
+
+// More thread blocks for fewer iterations in a small launch with the automatic max_iterations. The
+// cases are one query of an index of 100 million rows on a GPU with 148 multiprocessors, where the
+// automatic max_iterations is 26 at itopk_size 256 and 25 from 512.
+TEST(CagraFilterTwoHopSmallLaunch, MoreThreadBlocksForFewerIterations)
+{
+  using namespace cuvs::neighbors::cagra::detail::multi_cta_search;
+  constexpr std::uint64_t rows = 100'000'000;
+  constexpr auto same          = [](launch_depth a, std::uint64_t ctas, std::uint64_t iterations) {
+    return a.num_cta_per_query == ctas && a.max_iterations == iterations;
+  };
+  static_assert(kSmallLaunchFixedExpansions == 1);
+  // itopk_size 256: 8 thread blocks become 37 times as many, and the 25 expansions of 26
+  // iterations become 1 + ceil(25 / sqrt(37)) = 6, which are 7 iterations.
+  static_assert(same(widen_small_launch(1, 8, 26, 148, rows, 32), 296, 7));
+  // itopk_size 64, 512, 1024, 1536, 2048 and 4096.
+  static_assert(same(widen_small_launch(1, 2, 32, 148, rows, 32), 296, 5));
+  static_assert(same(widen_small_launch(1, 16, 25, 148, rows, 32), 288, 8));
+  static_assert(same(widen_small_launch(1, 32, 25, 148, rows, 32), 288, 10));
+  static_assert(same(widen_small_launch(1, 48, 25, 148, rows, 32), 288, 12));
+  static_assert(same(widen_small_launch(1, 64, 25, 148, rows, 32), 256, 14));
+  static_assert(same(widen_small_launch(1, 128, 25, 148, rows, 32), 256, 19));
+  // Not twice as many thread blocks: unchanged.
+  static_assert(same(widen_small_launch(1, 149, 25, 148, rows, 32), 149, 25));
+  static_assert(same(widen_small_launch(1, 256, 25, 148, rows, 32), 256, 25));
+  static_assert(same(widen_small_launch(1, 1024, 25, 148, rows, 32), 1024, 25));
+  // Batches: 8 queries of itopk_size 256 get 4 times the thread blocks, 64 queries none; 64
+  // queries of itopk_size 64 get twice.
+  static_assert(same(widen_small_launch(8, 8, 26, 148, rows, 32), 32, 15));
+  static_assert(same(widen_small_launch(64, 8, 26, 148, rows, 32), 8, 26));
+  static_assert(same(widen_small_launch(64, 2, 32, 148, rows, 32), 4, 24));
+  static_assert(same(widen_small_launch(0, 8, 26, 148, rows, 32), 8, 26));
+  // A thread block per 1024 rows at most: 19 for 20,000 rows, none to add for 2,000.
+  static_assert(same(widen_small_launch(1, 2, 29, 148, 20'000, 32), 18, 12));
+  static_assert(same(widen_small_launch(1, 8, 26, 148, 20'000, 32), 16, 20));
+  static_assert(same(widen_small_launch(1, 2, 29, 148, 2'000, 32), 2, 29));
+  // Fewer multiprocessors, and iterations that are already few.
+  static_assert(same(widen_small_launch(1, 8, 26, 16, rows, 32), 32, 15));
+  static_assert(same(widen_small_launch(1, 8, 2, 148, rows, 32), 8, 2));
+  static_assert(same(widen_small_launch(1, 8, 3, 148, rows, 32), 8, 3));
+  static_assert(same(widen_small_launch(1, 8, 4, 148, rows, 32), 296, 3));
+  static_assert(same(widen_small_launch(1, 8, 1, 148, rows, 32), 8, 1));
+  static_assert(same(widen_small_launch(1, 8, 0, 148, rows, 32), 8, 0));
+  // Graph degrees above 32 follow the same rule. Below 32, the steps that a walk needs more than at
+  // 32 to reach any row are added: 2 at degree 16, whose automatic max_iterations is 28.
+  static_assert(kSmallLaunchFittedDegree == 32);
+  static_assert(steps_to_reach_rows(rows, 32) == 7 && steps_to_reach_rows(rows, 16) == 9);
+  static_assert(steps_to_reach_rows(1, 32) == 0 && steps_to_reach_rows(16, 32) == 1);
+  static_assert(steps_to_reach_rows(1024, 2) == 10 && steps_to_reach_rows(1024, 4) == 10);
+  static_assert(same(widen_small_launch(1, 8, 26, 148, rows, 64), 296, 7));
+  static_assert(same(widen_small_launch(1, 8, 28, 148, rows, 32), 296, 7));
+  static_assert(same(widen_small_launch(1, 8, 28, 148, rows, 16), 296, 9));
+  // The iterations never grow and the launch stays small.
+  for (std::uint64_t queries : {1, 2, 3, 8, 37, 64, 148, 296}) {
+    for (std::uint64_t ctas = 1; ctas <= 300; ctas++) {
+      for (std::uint64_t iterations : {0, 1, 2, 3, 17, 25, 26, 40, 200}) {
+        const auto wide = widen_small_launch(queries, ctas, iterations, 148, rows, 32);
+        ASSERT_LE(wide.max_iterations, iterations);
+        ASSERT_GE(wide.num_cta_per_query, ctas);
+        if (wide.num_cta_per_query != ctas) {
+          ASSERT_EQ(wide.num_cta_per_query % ctas, 0u);
+          ASSERT_GE(wide.num_cta_per_query, 2 * ctas);
+          ASSERT_TRUE(is_small_launch(queries, wide.num_cta_per_query, 148));
+          ASSERT_LT(wide.max_iterations, iterations);
+        } else {
+          ASSERT_EQ(wide.max_iterations, iterations);
+        }
+      }
+    }
+  }
+}
+
+// With search_params::two_hop_low_latency, one query per call is a small launch: 512-thread blocks,
+// teams of 16 threads and, with the automatic max_iterations, more thread blocks for fewer
+// iterations. Each query is searched under its own filter, given as the bitset of the call or
+// through query_bitsets, with the automatic and with a given max_iterations, team size and thread
+// block size.
+TEST_P(CagraFilterTwoHopStoneGateTest, OneQueryPerCallFindsFilteredNeighbors)
+{
+  auto filter_of = [](int64_t q) { return static_cast<int>(q % 2); };
+  auto pointers  = query_pointers(filter_of);
+  struct plan {
+    size_t itopk_size, max_iterations, team_size, thread_block_size;
+  };
+  for (auto const& p : {plan{64, 0, 0, 0},
+                        plan{32, 0, 0, 0},
+                        plan{256, 0, 0, 0},
+                        plan{256, 20, 0, 0},
+                        plan{256, 0, 4, 0},
+                        plan{256, 0, 0, 128},
+                        plan{256, 20, 8, 256}}) {
+    for (bool own_bitsets : {false, true}) {
+      SCOPED_TRACE("itopk_size " + std::to_string(p.itopk_size) + ", max_iterations " +
+                   std::to_string(p.max_iterations) + ", team_size " + std::to_string(p.team_size) +
+                   ", thread_block_size " + std::to_string(p.thread_block_size) +
+                   (own_bitsets ? ", query_bitsets" : ", bitset of the call"));
+      auto params                = two_hop_params();
+      params.two_hop_low_latency = true;
+      params.itopk_size          = p.itopk_size;
+      params.max_iterations      = p.max_iterations;
+      params.team_size           = p.team_size;
+      params.thread_block_size   = p.thread_block_size;
+      const auto found =
+        search_one_query_per_call(params, filter_of, own_bitsets ? &pointers : nullptr);
+      EXPECT_GE(filtered_recall(found, filter_of), min_recall_two_hop);
+    }
+  }
+}
+
+// With search_params::two_hop_low_latency and the automatic max_iterations, one query per call is
+// searched with more thread blocks than its itopk_size gives. One row in sixteen passes, spread
+// over the dataset, and the search has one thread block (itopk_size 32) and one random sampling: a
+// single list of 32 rows, which starts in few of the clusters of the fixture's graph and cannot
+// leave them, however long it walks (recall 0.11 in the runs this test was written with). With the
+// automatic max_iterations the call runs 19 thread blocks, one per 1,024 rows, and finds most of
+// the nearest rows (0.85), unlike the same call with the automatic number of iterations given,
+// which keeps the one thread block, as a given min_iterations and a given thread_block_size above
+// 512 do. A launch that is not small is planned as without two_hop_low_latency and returns the same
+// rows: a batch, and a call whose max_queries is that of a batch.
+TEST_F(CagraFilterTwoHopTest, OneQueryPerCallSearchesMoreThreadBlocks)
+{
+  const int f                 = add_filter(uniform_filter_words(62, 17));
+  auto filter_of              = [f](int64_t) { return f; };
+  auto params                 = two_hop_params();
+  params.itopk_size           = 32;
+  params.num_random_samplings = 1;
+  // The automatic max_iterations of one thread block: 16 + 16, 1 for k = 10 and 4 hops to reach
+  // any of the 20,000 rows.
+  constexpr size_t automatic_iterations = 37;
+
+  // Without two_hop_low_latency: one thread block and that number of iterations.
+  params.max_iterations = 0;
+  const auto by_default = search_one_query_per_call(params, filter_of);
+  params.max_iterations = automatic_iterations;
+  EXPECT_EQ(by_default, search_one_query_per_call(params, filter_of));
+  EXPECT_LT(filtered_recall(by_default, filter_of), 0.4);
+
+  auto recall_with = [&](size_t max_iterations) {
+    params.max_iterations = max_iterations;
+    return filtered_recall(search_one_query_per_call(params, filter_of), filter_of);
+  };
+  params.two_hop_low_latency = true;
+  const double wide          = recall_with(0);
+  const double narrow        = recall_with(automatic_iterations);
+  RecordProperty("recall_automatic", std::to_string(wide));
+  RecordProperty("recall_one_thread_block", std::to_string(narrow));
+  EXPECT_GE(wide, 0.7);
+  EXPECT_LT(narrow, 0.4);
+  params.min_iterations = automatic_iterations;
+  EXPECT_LT(recall_with(0), 0.4);
+  params.min_iterations    = 0;
+  params.thread_block_size = 1024;
+  EXPECT_LT(recall_with(0), 0.4);
+  params.thread_block_size = 0;
+
+  // Launches that are not small: the queries of the fixture repeated until there are more than two
+  // for each multiprocessor, with one thread block each, and one query per call with max_queries at
+  // that number, whose plan and buffers are those of the batch.
+  const int64_t batch =
+    2 * static_cast<int64_t>(raft::resource::get_device_properties(res).multiProcessorCount) +
+    n_queries;
+  params.max_queries          = batch;
+  params.max_iterations       = 0;
+  const auto planned_as_batch = search_one_query_per_call(params, filter_of);
+  params.two_hop_low_latency  = false;
+  EXPECT_EQ(planned_as_batch, search_one_query_per_call(params, filter_of));
+  params.max_queries = 0;
+  auto stream        = raft::resource::get_cuda_stream(res);
+  auto many_queries  = raft::make_device_matrix<float, int64_t>(res, batch, n_dim);
+  for (int64_t r = 0; r < batch; r += n_queries) {
+    raft::copy(many_queries.data_handle() + r * n_dim,
+               queries->data_handle(),
+               std::min(n_queries, batch - r) * n_dim,
+               stream);
+  }
+  auto search_batch = [&](bool low_latency) {
+    params.two_hop_low_latency = low_latency;
+    auto neighbors             = raft::make_device_matrix<uint32_t, int64_t>(res, batch, k);
+    auto distances             = raft::make_device_matrix<float, int64_t>(res, batch, k);
+    cagra::search(res,
+                  params,
+                  *index,
+                  raft::make_const_mdspan(many_queries.view()),
+                  neighbors.view(),
+                  distances.view(),
+                  filter(f));
+    std::vector<uint32_t> out(batch * k);
+    raft::copy(out.data(), neighbors.data_handle(), out.size(), stream);
+    raft::resource::sync_stream(res);
+    return out;
+  };
+  EXPECT_EQ(search_batch(true), search_batch(false));
+}
+
+// An itopk_size below k is an error with search_params::two_hop_low_latency as well, although the
+// plan multiplies the thread blocks of one query per call.
+TEST_F(CagraFilterTwoHopTest, LowLatencyNeedsItopkSizeForK)
+{
+  constexpr int64_t top_k = 64;
+  auto neighbors          = raft::make_device_matrix<uint32_t, int64_t>(res, 1, top_k);
+  auto distances          = raft::make_device_matrix<float, int64_t>(res, 1, top_k);
+  auto params             = two_hop_params();
+  params.max_iterations   = 0;
+  for (bool low_latency : {false, true}) {
+    params.two_hop_low_latency = low_latency;
+    auto search_one            = [&](size_t itopk_size) {
+      params.itopk_size = itopk_size;
+      cagra::search(
+        res,
+        params,
+        *index,
+        raft::make_device_matrix_view<const float, int64_t>(queries->data_handle(), 1, n_dim),
+        neighbors.view(),
+        distances.view(),
+        filter(0));
+    };
+    EXPECT_THROW(search_one(32), raft::logic_error) << low_latency;
+    EXPECT_NO_THROW(search_one(64)) << low_latency;
+  }
+}
+
+// The searches that search_params::two_hop_low_latency does not apply to return the same rows with
+// it: PASSING_TWO_HOP with SINGLE_CTA, SCORE_ALL, and a search without a filter. Each has one
+// thread block per query, whose rows do not change from one call to the next, and would be a small
+// launch.
+TEST_F(CagraFilterTwoHopTest, OtherSearchesIgnoreLowLatency)
+{
+  auto params        = two_hop_params();
+  params.itopk_size  = 32;
+  params.max_queries = 1;
+  auto expect_same   = [&](const char* what, auto const& sample_filter) {
+    params.two_hop_low_latency = false;
+    const auto without         = search(params, sample_filter);
+    params.two_hop_low_latency = true;
+    EXPECT_EQ(search(params, sample_filter), without) << what;
+  };
+  params.max_iterations = 0;
+  params.algo           = cagra::search_algo::SINGLE_CTA;
+  expect_same("SINGLE_CTA", filter(0));
+  params.algo             = cagra::search_algo::MULTI_CTA;
+  params.filter_expansion = cagra::filter_expansion_mode::SCORE_ALL;
+  params.filtering_rate   = 0.0f;  // keeps itopk_size 32, one thread block
+  expect_same("SCORE_ALL", filter(0));
+  params.filter_expansion = cagra::filter_expansion_mode::PASSING_TWO_HOP;
+  expect_same("no filter", cuvs::neighbors::filtering::none_sample_filter{});
 }
 
 // The launcher selects the resident variant of the small multi-CTA entry point only when it runs

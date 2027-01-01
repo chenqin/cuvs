@@ -13,6 +13,7 @@
 #include "jit_lto_kernels/cagra_filter_payload.cuh"
 #include "jit_lto_kernels/search_multi_cta_entry_points.hpp"
 #include "search_multi_cta_kernel.cuh"
+#include "search_multi_cta_small_launch.hpp"
 #include "search_plan.cuh"
 #include "topk_for_cagra/topk.h"  // TODO replace with raft topk if possible
 #include "utils.hpp"
@@ -233,6 +234,13 @@ struct search
           break;
         }
         block_size = next_block;
+      }
+
+      // With search_params::two_hop_low_latency, a small launch runs large thread blocks whatever
+      // the team size and the graph degree (see search_multi_cta_small_launch.hpp).
+      if (block_size < kSmallLaunchBlockSize &&
+          base_type::is_low_latency_launch(res, num_cta_per_query)) {
+        block_size = kSmallLaunchBlockSize;
       }
     }
     // Ranking the bridges (two_hop_min_block above): an automatic block size is raised to the

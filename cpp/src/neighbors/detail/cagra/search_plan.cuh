@@ -8,12 +8,14 @@
 #pragma once
 
 #include "hashmap.hpp"
+#include "search_multi_cta_small_launch.hpp"
 #include "search_multi_cta_traversed_nodes.hpp"
 
 #include <cuda/stream>
 #include <cuvs/neighbors/common.hpp>
 #include <neighbors/detail/cagra/compute_distance-ext.cuh>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_properties.hpp>
 // #include "topk_for_cagra/topk.h"
 
 #include <raft/core/device_mdspan.hpp>
@@ -178,7 +180,7 @@ struct search_plan_impl : public search_plan_impl_base {
       num_seeds(0),
       dataset_desc(dataset_desc)
   {
-    adjust_search_params();
+    adjust_search_params(res);
     check_params();
     calc_hashmap_params(res);
     if (!persistent) {  // Persistent kernel does not provide this functionality
@@ -202,7 +204,7 @@ struct search_plan_impl : public search_plan_impl_base {
     uint32_t topk,
     SAMPLE_FILTER_T sample_filter) {};
 
-  void adjust_search_params()
+  void adjust_search_params(raft::resources const& res)
   {
     // Increase itopk_size to compensate for the filtered-out nodes in the itopk list. Not needed
     // for PASSING_TWO_HOP, whose itopk list only holds nodes that pass the filter.
@@ -250,6 +252,39 @@ struct search_plan_impl : public search_plan_impl_base {
         num_reachable_nodes *= max((int64_t)2, graph_degree / 2);
         _max_iterations += 1;
       }
+      // A small launch, such as one query per call, leaves most multiprocessors idle, and its time
+      // is the number of iterations. With search_params::two_hop_low_latency it gets more thread
+      // blocks, through a larger itopk_size, and fewer iterations (widen_small_launch). The launch
+      // is taken to be max_queries queries, the batch size that the buffers of the plan are
+      // allocated for, so a caller that sets a large max_queries keeps buffers of the size it had.
+      // Not without a top-k selection, where the thread blocks are the columns of the output, not
+      // with a given min_iterations, which replaces the automatic number of iterations below, and
+      // not with a given thread_block_size above 512, of which a multiprocessor runs only one at a
+      // time. An itopk_size below k is not widened either: it stays an error (check()), as in a
+      // batch.
+      if (use_low_latency_plan() && select_topk && min_iterations == 0 &&
+          thread_block_size <= multi_cta_search::kSmallLaunchBlockSize) {
+        constexpr uint64_t mc_itopk_size = 32;
+        const uint64_t num_ctas =
+          std::max<uint64_t>(search_width, raft::ceildiv<uint64_t>(itopk_size, mc_itopk_size));
+        const auto wide = multi_cta_search::widen_small_launch(
+          max_queries,
+          num_ctas,
+          _max_iterations,
+          static_cast<uint32_t>(raft::resource::get_device_properties(res).multiProcessorCount),
+          static_cast<uint64_t>(dataset_size),
+          static_cast<uint64_t>(graph_degree));
+        if (wide.num_cta_per_query > num_ctas && num_ctas * mc_itopk_size >= topk) {
+          RAFT_LOG_DEBUG(
+            "# small launch: %lu thread blocks and %lu iterations instead of %lu and %u.",
+            static_cast<unsigned long>(wide.num_cta_per_query),
+            static_cast<unsigned long>(wide.max_iterations),
+            static_cast<unsigned long>(num_ctas),
+            _max_iterations);
+          itopk_size      = wide.num_cta_per_query * mc_itopk_size;
+          _max_iterations = static_cast<uint32_t>(wide.max_iterations);
+        }
+      }
     }
     if (max_iterations < min_iterations) { _max_iterations = min_iterations; }
     if (max_iterations < _max_iterations) {
@@ -266,6 +301,26 @@ struct search_plan_impl : public search_plan_impl_base {
       itopk_size = itopk32;
     }
     team_size = dataset_desc.team_size;
+  }
+
+  // Whether search_params::two_hop_low_latency applies to this search: only MULTI_CTA searches with
+  // PASSING_TWO_HOP have that plan (see search_multi_cta_small_launch.hpp).
+  inline bool use_low_latency_plan() const
+  {
+    return two_hop_low_latency && algo == search_algo::MULTI_CTA &&
+           filter_expansion == filter_expansion_mode::PASSING_TWO_HOP;
+  }
+
+  // Whether the launch, with `num_cta_per_query` thread blocks for each of max_queries queries, is
+  // a small one of such a search. All other launches are planned as without that parameter.
+  inline bool is_low_latency_launch(raft::resources const& res, uint64_t num_cta_per_query) const
+  {
+    return use_low_latency_plan() &&
+           multi_cta_search::is_small_launch(
+             max_queries,
+             num_cta_per_query,
+             static_cast<uint32_t>(
+               raft::resource::get_device_properties(res).multiProcessorCount));
   }
 
   // Whether the search may insert stepping stones: PASSING_TWO_HOP with a stone gate above 0 that
@@ -327,8 +382,12 @@ struct search_plan_impl : public search_plan_impl_base {
       // among the CTAs.
       //
       // The number of nodes to hold: see multi_cta_search::max_traversed_nodes.
+      const bool low_latency         = is_low_latency_launch(res, mc_num_cta_per_query);
       const auto max_traversed_nodes = multi_cta_search::max_traversed_nodes(
-        mc_num_cta_per_query, mc_itopk_size, max_iterations, may_insert_stepping_stones());
+        mc_num_cta_per_query,
+        mc_itopk_size,
+        max_iterations,
+        low_latency || may_insert_stepping_stones());
       unsigned min_bitlen                  = 11;  // 2K
       constexpr int64_t max_hash_bitlen_mc = 25;  // 32M
       if (min_bitlen < hashmap_min_bitlen) { min_bitlen = hashmap_min_bitlen; }
@@ -338,6 +397,11 @@ struct search_plan_impl : public search_plan_impl_base {
         hash_bitlen += 1;
       }
       RAFT_EXPECTS(hash_bitlen <= max_hash_bitlen_mc, "hash_bitlen cannot be largen than 25 (32M)");
+      // With the low-latency plan, a small launch gets a larger table (kSmallLaunchTableExtraBits).
+      if (low_latency) {
+        hash_bitlen = multi_cta_search::small_launch_table_bitlen(
+          static_cast<uint32_t>(hash_bitlen), max_queries);
+      }
     } else {
       while (hashmap_mode == hash_mode::AUTO || hashmap_mode == hash_mode::SMALL) {
         //

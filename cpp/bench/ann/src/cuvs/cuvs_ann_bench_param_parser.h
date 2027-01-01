@@ -524,6 +524,9 @@ template <typename Dummy, typename P = cuvs::neighbors::cagra::search_params>
 constexpr bool kHasCagraTwoHopStoneGate = requires(P p) { p.two_hop_stone_gate; };
 
 template <typename Dummy, typename P = cuvs::neighbors::cagra::search_params>
+constexpr bool kHasCagraTwoHopLowLatency = requires(P p) { p.two_hop_low_latency; };
+
+template <typename Dummy, typename P = cuvs::neighbors::cagra::search_params>
 constexpr bool kHasCagraSelectTopk = requires(P p) { p.select_topk; };
 
 template <typename T, typename IdxT>
@@ -534,10 +537,13 @@ void parse_search_param(const nlohmann::json& conf,
     "itopk",
     "search_width",
     "max_iterations",
+    "max_queries",
     "persistent",
     "persistent_lifetime",
     "persistent_device_usage",
     "thread_block_size",
+    "team_size",
+    "hashmap_min_bitlen",
     "algo",
     "graph_memory_type",
     "internal_dataset_memory_type",
@@ -545,6 +551,7 @@ void parse_search_param(const nlohmann::json& conf,
     "filter_expansion",
     "two_hop_bridges",
     "two_hop_stone_gate",
+    "two_hop_low_latency",
     "num_random_samplings",
     "filtering_rate",
     "select_topk",
@@ -570,6 +577,7 @@ void parse_search_param(const nlohmann::json& conf,
   if (conf.contains("itopk")) { param.p.itopk_size = conf.at("itopk"); }
   if (conf.contains("search_width")) { param.p.search_width = conf.at("search_width"); }
   if (conf.contains("max_iterations")) { param.p.max_iterations = conf.at("max_iterations"); }
+  if (conf.contains("max_queries")) { param.p.max_queries = conf.at("max_queries"); }
   if (conf.contains("persistent")) { param.p.persistent = conf.at("persistent"); }
   if (conf.contains("persistent_lifetime")) {
     param.p.persistent_lifetime = conf.at("persistent_lifetime");
@@ -579,6 +587,10 @@ void parse_search_param(const nlohmann::json& conf,
   }
   if (conf.contains("thread_block_size")) {
     param.p.thread_block_size = conf.at("thread_block_size");
+  }
+  if (conf.contains("team_size")) { param.p.team_size = conf.at("team_size"); }
+  if (conf.contains("hashmap_min_bitlen")) {
+    param.p.hashmap_min_bitlen = conf.at("hashmap_min_bitlen");
   }
   if (conf.contains("num_random_samplings")) {
     param.p.num_random_samplings = conf.at("num_random_samplings");
@@ -627,6 +639,15 @@ void parse_search_param(const nlohmann::json& conf,
       p_ref.two_hop_stone_gate = conf.at("two_hop_stone_gate");
     } else {
       THROW("two_hop_stone_gate requires fork two-hop support");
+    }
+  }
+  if (conf.contains("two_hop_low_latency")) {
+    const bool low_latency = conf.at("two_hop_low_latency").get<bool>();
+    if constexpr (kHasCagraTwoHopLowLatency<T>) {
+      auto& p_ref               = param.p;
+      p_ref.two_hop_low_latency = low_latency;
+    } else if (low_latency) {
+      THROW("two_hop_low_latency=true requires fork two-hop support");
     }
   }
   if (conf.contains("select_topk")) {

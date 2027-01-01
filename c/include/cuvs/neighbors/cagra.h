@@ -732,6 +732,40 @@ struct cuvsCagraSearchParams {
    * cuvs::neighbors::cagra::search_params::two_hop_stone_gate for the details.
    */
   float two_hop_stone_gate;
+
+  /**
+   * CUVS_CAGRA_FILTER_PASSING_TWO_HOP with MULTI_CTA: plan launches of few queries, such as one
+   * query per call, for latency. Default: false, which leaves the plan of every search as it is
+   * without this field.
+   *
+   * A launch is small when its thread blocks, `max(search_width, ceil(itopk_size / 32))` for each
+   * query of a batch (`max_queries`, or the queries of the call when that is 0), are at most two
+   * per multiprocessor of the GPU. The time of such a launch is set by the number of iterations,
+   * and most of the GPU is idle. With true, and with `max_iterations` and `min_iterations` at 0 and
+   * no `thread_block_size` above 512, it runs `m` times the thread blocks for about
+   * `2 + n / sqrt(m)` iterations instead of `n`, as if a larger `itopk_size` and a smaller
+   * `max_iterations` had been given. `m` is the largest number that keeps the launch small, with at
+   * most one thread block per 1,024 rows of the index. `itopk_size` remains the knob for recall.
+   * The launch also uses at least 512 threads per thread block when `thread_block_size` is 0, and
+   * 16 threads per distance for uncompressed rows of up to 256 dimensions when `team_size` is 0
+   * (not with a given `thread_block_size` below 512). A given `max_iterations`, `min_iterations`,
+   * `thread_block_size` or `team_size` is used as it is. Launches that are not small are planned as
+   * with false.
+   *
+   * Each small launch is planned as if it had the GPU to itself. With many single-query calls in
+   * flight at the same time, compare both values, or set `max_queries` to the number of queries in
+   * flight.
+   *
+   * cuvsCagraSearchParamsCreate leaves `algo` at SINGLE_CTA, which ignores this value: set `algo`
+   * to MULTI_CTA or AUTO.
+   *
+   * This field makes the struct larger. A program that makes a cuvsCagraSearchParams without
+   * cuvsCagraSearchParamsCreate must be compiled with this header and must zero the struct (for
+   * example with memset) before it sets the fields.
+   *
+   * See cuvs::neighbors::cagra::search_params::two_hop_low_latency for the details.
+   */
+  bool two_hop_low_latency;
 };
 
 typedef struct cuvsCagraSearchParams* cuvsCagraSearchParams_t;
@@ -744,6 +778,9 @@ typedef struct cuvsCagraSearchParams* cuvsCagraSearchParams_t;
 
 /** @brief Defined when cuvsCagraSearchParams has `two_hop_stone_gate`. */
 #define CUVS_CAGRA_HAS_TWO_HOP_STONE_GATE 1
+
+/** @brief Defined when cuvsCagraSearchParams has `two_hop_low_latency`. */
+#define CUVS_CAGRA_HAS_TWO_HOP_LOW_LATENCY 1
 
 /** `two_hop_bridges` value with which CUVS_CAGRA_FILTER_PASSING_TWO_HOP follows every bridge. */
 #define CUVS_CAGRA_TWO_HOP_EVERY_BRIDGE 0xFFFFFFFFu

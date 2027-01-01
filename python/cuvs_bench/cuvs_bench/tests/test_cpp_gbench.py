@@ -471,6 +471,33 @@ class TestFilterHarnessEnhancements:
             k=10,
             batch_size=64,
         )
+        assert cuvs_cagra_search(
+            {
+                "algo": "multi_cta",
+                "itopk": 256,
+                "filter_expansion": "passing_two_hop",
+                "two_hop_low_latency": True,
+                "max_queries": 4,
+            },
+            {},
+            k=10,
+            batch_size=1,
+        )
+        # The plan of that search, set by hand
+        assert cuvs_cagra_search(
+            {
+                "algo": "multi_cta",
+                "itopk": 9472,
+                "max_iterations": 7,
+                "thread_block_size": 512,
+                "team_size": 16,
+                "hashmap_min_bitlen": 17,
+                "filter_expansion": "passing_two_hop",
+            },
+            {},
+            k=10,
+            batch_size=1,
+        )
         assert not cuvs_cagra_search(
             {"algo": "single_cta", "itopk": 1024},
             {},

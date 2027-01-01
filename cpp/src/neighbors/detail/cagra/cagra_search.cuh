@@ -12,6 +12,7 @@
 #include "factory.cuh"
 #include "sample_filter_utils.cuh"
 #include "search_multi_cta.cuh"
+#include "search_multi_cta_small_launch.hpp"
 #include "search_plan.cuh"
 #include "search_single_cta.cuh"
 
@@ -19,6 +20,7 @@
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/host_mdspan.hpp>
 #include <raft/core/resource/cuda_stream.hpp>
+#include <raft/core/resource/device_properties.hpp>
 #include <raft/core/resources.hpp>
 #include <raft/util/cudart_utils.hpp>
 
@@ -259,6 +261,22 @@ void search_main(raft::resources const& res,
     const float* dataset_norms_ptr = nullptr;
     if (index.metric() == cuvs::distance::DistanceType::CosineExpanded) {
       dataset_norms_ptr = index.dataset_norms().value().data_handle();
+    }
+    if (params.two_hop_low_latency && params.algo == search_algo::MULTI_CTA &&
+        params.filter_expansion == filter_expansion_mode::PASSING_TWO_HOP) {
+      // With search_params::two_hop_low_latency, a small launch computes its distances with larger
+      // teams (see search_multi_cta_small_launch.hpp). The launch is the batch size of the plan:
+      // max_queries, or all queries when it is automatic (search_main_core). The thread blocks are
+      // those the plan will be given; when it widens the launch, the launch stays small.
+      constexpr uint64_t mc_itopk_size = 32;
+      params.team_size                 = multi_cta_search::small_launch_team_size(
+        static_cast<uint32_t>(params.team_size),
+        static_cast<uint32_t>(params.thread_block_size),
+        params.max_queries == 0 ? static_cast<uint64_t>(queries.extent(0)) : params.max_queries,
+        std::max<uint64_t>(params.search_width,
+                           raft::ceildiv<uint64_t>(params.itopk_size, mc_itopk_size)),
+        static_cast<uint32_t>(raft::resource::get_device_properties(res).multiProcessorCount),
+        static_cast<uint64_t>(row_dataset.dim()));
     }
     auto desc = dataset_descriptor_init_with_cache<T, graph_idx_type, DistanceT>(
       res, params, row_dataset, index.metric(), dataset_norms_ptr);
