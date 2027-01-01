@@ -1275,7 +1275,7 @@ TEST(CagraC, TwoHopBridgesReachTheSearch)
 // without them (-1, never), each repeatably, and a gate that is not a number is rejected. A uniform
 // 1% filter gives a parent node about 0.3 passing neighbors, so the gate of 4 is open in nearly
 // every step. Stones need the nearest bridges, which two_hop_bridges = 8 selects: at this pass rate
-// the automatic number follows every bridge.
+// the automatic number follows every bridge. two_hop_low_latency is checked on the same index.
 TEST(CagraC, TwoHopStoneGateReachesTheSearch)
 {
   cuvsResources_t res;
@@ -1353,6 +1353,7 @@ TEST(CagraC, TwoHopStoneGateReachesTheSearch)
   cuvsCagraSearchParams_t search_params;
   cuvsCagraSearchParamsCreate(&search_params);
   EXPECT_EQ(search_params->two_hop_stone_gate, 0.0f);
+  EXPECT_FALSE(search_params->two_hop_low_latency);
   search_params->algo             = MULTI_CTA;
   search_params->filter_expansion = CUVS_CAGRA_FILTER_PASSING_TWO_HOP;
   search_params->itopk_size       = 32;
@@ -1380,6 +1381,21 @@ TEST(CagraC, TwoHopStoneGateReachesTheSearch)
       << "returned row " << row;
   }
   EXPECT_NE(run(std::numeric_limits<float>::quiet_NaN()), CUVS_SUCCESS);
+
+  // two_hop_low_latency reaches the search as well. With one query per launch and the automatic
+  // max_iterations, the one thread block of itopk_size 32 becomes 9 (one per 1,024 rows) with fewer
+  // iterations, which find other rows.
+  search_params->max_queries    = 1;
+  search_params->max_iterations = 0;
+  const auto one_thread_block   = search(-1.0f);
+  EXPECT_EQ(search(-1.0f), one_thread_block);
+  search_params->two_hop_low_latency = true;
+  const auto more_thread_blocks      = search(-1.0f);
+  EXPECT_NE(more_thread_blocks, one_thread_block);
+  for (uint32_t row : more_thread_blocks) {
+    EXPECT_TRUE(row == 0xffffffffu || (row < n_rows && ((words[row / 32] >> (row % 32)) & 1u)))
+      << "returned row " << row;
+  }
 
   free_tensor(queries_tensor);
   free_tensor(neighbors_tensor);

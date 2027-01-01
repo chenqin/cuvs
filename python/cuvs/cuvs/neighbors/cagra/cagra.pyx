@@ -843,6 +843,32 @@ cdef class SearchParams:
         filters that pass about 4% of the rows; hence no stepping stones by
         default.
 
+    two_hop_low_latency: bool, default = False
+        With filter_expansion "passing_two_hop" and the multi_cta algorithm:
+        plan launches of few queries, such as one query per call, for latency.
+        False leaves the plan of every search as it is without this parameter.
+
+        A launch is small when its thread blocks, max(search_width,
+        ceil(itopk_size / 32)) for each query of a batch (max_queries, or the
+        queries of the call when that is 0), are at most two per multiprocessor
+        of the GPU. The time of such a launch is set by the number of
+        iterations, and most of the GPU is idle. With True, and with
+        max_iterations and min_iterations at 0 and no thread_block_size above
+        512, it runs m times the thread blocks for about 2 + n / sqrt(m)
+        iterations instead of n, as if a larger itopk_size and a smaller
+        max_iterations had been given. m is the largest number that keeps the
+        launch small, with at most one thread block per 1,024 rows of the
+        index. itopk_size remains the knob for recall. The launch also uses at
+        least 512 threads per thread block when thread_block_size is 0, and 16
+        threads per distance for uncompressed rows of up to 256 dimensions when
+        team_size is 0 (not with a given thread_block_size below 512). A given
+        max_iterations, min_iterations, thread_block_size or team_size is used
+        as it is. Launches that are not small are planned as with False.
+
+        Each small launch is planned as if it had the GPU to itself. With many
+        single-query calls in flight at the same time, compare both values, or
+        set max_queries to the number of queries in flight.
+
     """
 
     def __cinit__(self):
@@ -873,7 +899,8 @@ cdef class SearchParams:
                  filter_expansion="score_all",
                  query_bitsets=None,
                  two_hop_bridges=0,
-                 two_hop_stone_gate=0.0
+                 two_hop_stone_gate=0.0,
+                 two_hop_low_latency=False
                  ):
         self.params.max_queries = max_queries
         self.params.itopk_size = itopk_size
@@ -923,6 +950,7 @@ cdef class SearchParams:
             raise ValueError("`filter_expansion` value not supported.")
         self.params.two_hop_bridges = two_hop_bridges
         self.params.two_hop_stone_gate = two_hop_stone_gate
+        self.params.two_hop_low_latency = two_hop_low_latency
 
         if query_bitsets is not None:
             if hasattr(query_bitsets, "__cuda_array_interface__"):
@@ -946,7 +974,7 @@ cdef class SearchParams:
                         "num_random_samplings", "rand_xor_mask",
                         "filtering_rate", "filter_expansion",
                         "query_bitsets", "two_hop_bridges",
-                        "two_hop_stone_gate"]]
+                        "two_hop_stone_gate", "two_hop_low_latency"]]
         return "SearchParams(type=CAGRA, " + (", ".join(attr_str)) + ")"
 
     def get_handle(self):
@@ -1028,6 +1056,10 @@ cdef class SearchParams:
     @property
     def two_hop_stone_gate(self):
         return self.params.two_hop_stone_gate
+
+    @property
+    def two_hop_low_latency(self):
+        return self.params.two_hop_low_latency
 
 
 @auto_sync_resources

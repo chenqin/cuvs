@@ -157,7 +157,7 @@ struct search_params : cuvs::neighbors::search_params {
    */
   size_t itopk_size = 64;
 
-  /** Upper limit of search iterations. Auto select when 0.*/
+  /** Upper limit of search iterations. Auto select when 0 (see also `two_hop_low_latency`). */
   size_t max_iterations = 0;
 
   // In the following we list additional search parameters for fine tuning.
@@ -332,6 +332,55 @@ struct search_params : cuvs::neighbors::search_params {
    * expansion modes, MULTI_KERNEL, and multi-partition search otherwise ignore this value.
    */
   float two_hop_stone_gate = 0.0f;
+
+  /**
+   * PASSING_TWO_HOP (also when AUTO selects it) with MULTI_CTA: plan launches of few queries, such
+   * as one query per call, for latency. `false` (default) leaves the plan of every search as it is
+   * without this parameter.
+   *
+   * A thread block runs the iterations of its walk one after the other. The time of a launch with
+   * few thread blocks is therefore set by the number of iterations, and most of the GPU is idle.
+   * With `true`, such a small launch runs more thread blocks for fewer iterations. Launches that
+   * are not small are planned as with `false`.
+   *
+   * A launch is small when its thread blocks, `max(search_width, ceil(itopk_size / 32))` for each
+   * query of a batch, are at most two per multiprocessor of the GPU. A batch is `max_queries`
+   * queries, or the queries of the call when `max_queries` is 0. A small launch is planned as
+   * follows; a given `max_iterations`, `thread_block_size` or `team_size` is used as it is:
+   *
+   *   - `max_iterations` = 0: the search runs `m` times the thread blocks for about
+   *     `2 + n / sqrt(m)` iterations instead of `n`, as if a larger `itopk_size` and a smaller
+   *     `max_iterations` had been given. `m` is the largest number that keeps the launch small and
+   *     the thread blocks of a query at most one per 1,024 rows of the index. One query with
+   *     `itopk_size` 256, on an index of 50 million rows and a GPU with 148 multiprocessors, runs
+   *     296 thread blocks for 7 iterations instead of 8 for 26. With a graph degree below 32 a few
+   *     iterations are added, because a walk then needs more steps to come near the query.
+   *     `itopk_size` remains the knob for recall, and must still be at least k. Not with
+   *     `select_topk` = false, where the thread blocks are the columns of the output, not with a
+   *     given `min_iterations`, and not with a given `thread_block_size` above 512, because a
+   *     multiprocessor runs only one such thread block at a time.
+   *   - `thread_block_size` = 0: at least 512 threads.
+   *   - `team_size` = 0: 16 threads, for uncompressed rows of up to 256 dimensions. Not with a
+   *     given `thread_block_size` below 512.
+   *   - The table in which the thread blocks of a query record the nodes they have used gets more
+   *     entries, as far as the tables of the launch stay within 1 MiB.
+   *
+   * The number of iterations was fitted on one index of tens of millions of rows with graph degree
+   * 32 and k = 10, on one GPU model: compare recall with `false` and `true` on your own index.
+   *
+   * Each small launch is planned as if it had the GPU to itself. When many such calls are in flight
+   * at the same time, some of their thread blocks wait for others, which costs time and can cost
+   * recall: compare both values there, or set `max_queries` to the number of queries in flight,
+   * which plans each call as a batch of that size. A composite index, which searches its parts at
+   * the same time when the resources have a stream pool, is the same case.
+   *
+   * A small launch can run another kernel than larger launches, which the first such search of a
+   * process links. Run one search before the latency of a call matters.
+   *
+   * SCORE_ALL (also when AUTO selects it), SINGLE_CTA, MULTI_KERNEL, multi-partition search and
+   * searches without a filter ignore this value.
+   */
+  bool two_hop_low_latency = false;
 
   /**
    * Per-query filter bitsets for MULTI_CTA search. Not used when null (default).

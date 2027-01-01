@@ -346,6 +346,7 @@ def test_cagra_filter_search_params():
     assert search_params.query_bitsets == 0
     assert search_params.two_hop_bridges == 0
     assert search_params.two_hop_stone_gate == 0.0
+    assert search_params.two_hop_low_latency is False
 
     query_bitsets = cp.zeros(4, dtype=cp.uint64)
     search_params = cagra.SearchParams(
@@ -354,12 +355,15 @@ def test_cagra_filter_search_params():
         query_bitsets=query_bitsets,
         two_hop_bridges=8,
         two_hop_stone_gate=2.5,
+        two_hop_low_latency=True,
     )
     assert np.isclose(search_params.filtering_rate, 0.9)
     assert search_params.filter_expansion == "passing_two_hop"
     assert search_params.query_bitsets == query_bitsets.data.ptr
     assert search_params.two_hop_bridges == 8
     assert search_params.two_hop_stone_gate == 2.5
+    assert search_params.two_hop_low_latency is True
+    assert "two_hop_low_latency=True" in repr(search_params)
 
     # A negative gate means no stepping stones; it is passed on unchanged
     negative_gate_params = cagra.SearchParams(two_hop_stone_gate=-1.0)
