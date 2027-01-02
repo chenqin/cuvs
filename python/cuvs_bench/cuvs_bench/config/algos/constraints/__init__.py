@@ -4,6 +4,8 @@
 # SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
 # Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
 
+import numpy as np
+
 
 ###############################################################################
 #                                 Utilities                                   #
@@ -95,6 +97,7 @@ ALLOWED_CUVS_CAGRA_SEARCH_KEYS = frozenset(
         "num_random_samplings",
         "filtering_rate",
         "select_topk",
+        "min_k",
         "label",
         "dynamic_batching",
         "dynamic_batching_max_batch_size",
@@ -116,9 +119,35 @@ def cuvs_cagra_search(params, build_params, k, batch_size):
         )
     if params.get("algo") == "single_cta" and params.get("itopk", 0) > 512:
         return False
+    if params.get("min_k"):
+        # The search has refine_ratio * k result columns, which the benchmark
+        # calculates in single precision, and needs at least min_k. itopk has
+        # no part in it. The other searches reject min_k: those combinations
+        # are left out.
+        ratio = np.float32(params.get("refine_ratio", 1))
+        columns = max(k, int(ratio * np.float32(k)))
+        composite = (
+            build_params.get("num_dataset_splits", 1) > 1
+            and build_params.get("merge_type", "PHYSICAL") == "LOGICAL"
+        )
+        return (
+            params["min_k"] <= columns
+            and not composite
+            and params.get("algo", "auto") in ("auto", "multi_cta")
+            and params.get("select_topk", True)
+            and not params.get("persistent", False)
+            and not params.get("dynamic_batching", False)
+        )
     if "itopk" in params:
         return params["itopk"] >= k
     return True
+
+
+def cuvs_mg_cagra_search(params, build_params, k, batch_size):
+    # The search on several GPUs rejects min_k.
+    if params.get("min_k"):
+        return False
+    return cuvs_cagra_search(params, build_params, k, batch_size)
 
 
 def cuvs_ivf_sq_search(params, build_params, k, batch_size):

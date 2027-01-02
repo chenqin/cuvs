@@ -494,7 +494,8 @@ TEST(CagraQuantizedTraversal, FilteredSearch)
   }
 }
 
-// With select_topk = false, the result slots have the distances to the codes too.
+// With select_topk = false, the result slots have the distances to the codes too, and so have the
+// rows of a search with min_k.
 TEST(CagraQuantizedTraversal, AllSlotsHaveTheDistancesToTheCodes)
 {
   constexpr int64_t width = 1024;
@@ -509,14 +510,15 @@ TEST(CagraQuantizedTraversal, AllSlotsHaveTheDistancesToTheCodes)
     cuvs::core::bitset_view<uint32_t, int64_t>(bits.data_handle(), n_rows));
   auto neighbors = raft::make_device_matrix<uint32_t, int64_t>(f.res, n_queries, width);
   auto distances = raft::make_device_matrix<float, int64_t>(f.res, n_queries, width);
-  for (auto const& codes :
-       {f.fp8_codes(false), f.nvfp4_codes(), f.int8_codes(false, false, false)}) {
-    SCOPED_TRACE("codes " + std::to_string(static_cast<int>(codes.kind)));
+  auto run       = [&](host_codes const& codes, bool min_k) {
+    SCOPED_TRACE("codes " + std::to_string(static_cast<int>(codes.kind)) +
+                 (min_k ? ", min_k" : ""));
     const device_codes on_device(f.res, codes);
     auto params             = f.params(search_algo::MULTI_CTA);
     params.itopk_size       = width;
     params.filter_expansion = filter_expansion_mode::PASSING_TWO_HOP;
-    params.select_topk      = false;
+    params.select_topk      = min_k;
+    params.min_k            = min_k ? width : 0;
     on_device.select(params, codes);
     cagra::search(f.res,
                   params,
@@ -550,6 +552,11 @@ TEST(CagraQuantizedTraversal, AllSlotsHaveTheDistancesToTheCodes)
       }
     }
     f.expect_matches_codes(nearest, codes, passes);
+  };
+  for (auto const& codes :
+       {f.fp8_codes(false), f.nvfp4_codes(), f.int8_codes(false, false, false)}) {
+    run(codes, false);
+    run(codes, true);
   }
 }
 

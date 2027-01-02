@@ -962,7 +962,7 @@ In each iteration, a CAGRA search takes parent nodes from its internal top-k lis
 
 Both `MULTI_CTA` and `SINGLE_CTA` (including `persistent` search) implement `PASSING_TWO_HOP`:
 
-- When `algo` is `AUTO` and `persistent` is false, `PASSING_TWO_HOP` selects `MULTI_CTA` (because `MULTI_CTA` parallelizes parent expansions across CTAs and stays faster even at large batches). Explicit `SINGLE_CTA` and `AUTO` with `persistent = true` run `SINGLE_CTA` `PASSING_TWO_HOP`.
+- When `algo` is `AUTO` and `persistent` is false, `PASSING_TWO_HOP` selects `MULTI_CTA` (because `MULTI_CTA` parallelizes parent expansions across CTAs and stays faster even at large batches) or, with `min_k`, a scan if that is [estimated to be faster](#walks-or-a-scan). Explicit `SINGLE_CTA` and `AUTO` with `persistent = true` run `SINGLE_CTA` `PASSING_TWO_HOP`.
 - `MULTI_KERNEL` ignores `PASSING_TWO_HOP`: the search logs a warning and uses `SCORE_ALL`.
 - Search parameters created by `cuvsCagraSearchParamsCreate` have `algo` set to `SINGLE_CTA`, which now runs `PASSING_TWO_HOP` directly; in C, Rust, and Go, set `algo` to `MULTI_CTA` (or `AUTO`) for higher throughput at larger `itopk_size` or batch sizes. Python and Java default to `AUTO`.
 - Multi-partition search always uses `SCORE_ALL`.
@@ -970,7 +970,7 @@ Both `MULTI_CTA` and `SINGLE_CTA` (including `persistent` search) implement `PAS
 With `PASSING_TWO_HOP`:
 
 - The initial random seed nodes are vectors that pass the filter. Each seed node is the nearest of up to `num_random_samplings` random vectors that pass the filter, so a larger value gives seed nodes that are closer to the query.
-- `itopk_size` is not increased by the filtering rate, and the filtering rate of a bitset filter is not computed.
+- `itopk_size` is not increased by the filtering rate, and the filtering rate of a bitset filter is not computed, except with `min_k` and `algo` = `AUTO`.
 - The search is tuned with the same parameters as an unfiltered search (`itopk_size`, `search_width`, `max_iterations`) and with `num_random_samplings`.
 - `two_hop_low_latency` plans `MULTI_CTA` launches of few queries, such as one query per call, for latency. It is `false` by default, which leaves every plan as it is without the parameter. The time of a launch with few thread blocks is set by the number of iterations, which run one after the other, and most of the GPU is idle. A launch is small when its thread blocks, `max(search_width, ceil(itopk_size / 32))` for each query of a batch, are at most two per multiprocessor of the GPU; a batch is `max_queries` queries, or the queries of the call when `max_queries` is `0`. Launches that are not small are planned as with `false`. With `true`, a small launch changes as follows:
   - With the automatic `max_iterations`, it runs `m` times the thread blocks for about `2 + n / sqrt(m)` iterations instead of `n`, as if a larger `itopk_size` and a smaller `max_iterations` had been given. `m` is the largest number that keeps the launch small, with at most one thread block per 1,024 vectors of the index. One query with `itopk_size = 256`, on an index of 50 million vectors and a GPU with 148 multiprocessors, runs 296 thread blocks for 7 iterations instead of 8 for 26. With a graph degree below 32 a few iterations are added, because a walk then needs more steps to come near the query. `itopk_size` remains the knob for recall. This does not apply with a given `min_iterations`, with a `thread_block_size` above 512, or with `select_topk = false`, where the thread blocks are the output columns.
@@ -1221,6 +1221,87 @@ The example `examples/cpp/src/cagra_batched_dispatch_example.cu` serves searches
 ./CAGRA_BATCHED_DISPATCH_EXAMPLE --callers 16 --batch 128 --streams 2
 ```
 
+### Candidate generation with `min_k`
+
+A retrieval stage that passes hundreds to a million candidates per query to a later ranking model needs neither their order nor exactly the nearest ones. With `min_k` above `0`, a search with `algo` `AUTO` or `MULTI_CTA` generates such candidates without selecting anything: a query returns at least `min_k` rows near it, in any order. It works without a filter and with `PASSING_TWO_HOP`, in C++, C, and Python.
+
+Without `min_k`, each thread block of a search is a walk over the graph that returns the 32 nearest rows it has seen, and rows that it has scored besides those are lost. Large results then need many walks with many steps each. With `min_k`:
+
+- The walks of a query share a table of the rows that they have scored, and go on only to rows that are not in it.
+- A walk that has come near the query writes every row that it scores straight to the next free columns of the output. No walk waits for another, and no top-k selection or sort follows.
+- The query ends when its walks have written `min_k` rows.
+
+The number of columns of `neighbors` and `distances` is the most rows that a query returns. It must be at least `min_k`. Neither has a fixed upper limit, unlike the 1,024 neighbors of a top-k `MULTI_CTA` search. What bounds them in practice is the memory of the output (8 bytes per column and query, with 32-bit indices), the number of rows that pass the filter, and the 32 bits of `min_k`. The largest measured value is 1,000,000 rows per query.
+
+- The rows of a query are unique, all pass its filter, and are in no particular order. Their distances are the ones that the search computed.
+- A query has fewer than `min_k` rows only if the filter passes too few, if its walks find no more, which can happen when `min_k` is close to the number of rows that pass or when hardly any row passes, or if a given `max_iterations` ends its walks before. Columns beyond `min_k` take the rows of the last steps.
+- The rows are in the first columns. The columns after them are empty: index `4294967295` (`0xffffffff`), also in a 64-bit `neighbors` matrix, and the worst distance for the metric.
+- The rows are near the query, but those of walks are not the `min_k` nearest rows. To get the nearest ones of them in order, select over `distances`, for example with `cuvs::selection::select_k`. Empty columns come last in that order, except for a cosine query whose norm is zero: all of its columns have the same distance, so test the index after the selection too.
+
+```cpp
+cagra::search_params search_params;
+search_params.algo             = cagra::search_algo::AUTO;  // walks or a scan, see below
+search_params.filter_expansion = cagra::filter_expansion_mode::PASSING_TWO_HOP;
+search_params.min_k            = 10000;
+
+auto neighbors = raft::make_device_matrix<uint32_t, int64_t>(res, n_queries, 10000);
+auto distances = raft::make_device_matrix<float, int64_t>(res, n_queries, 10000);
+cagra::search(
+  res, search_params, index, queries, neighbors.view(), distances.view(), bitset_filter);
+```
+
+`itopk_size`, `two_hop_bridges`, `two_hop_stone_gate`, `two_hop_low_latency` and the `hashmap_*` parameters have no part in this search. The number of walks per query is planned for the least time of a batch on the GPU of the search: from its multiprocessors, the threads and registers of each, its memory bandwidth, and the size of a row. Few queries get many walks each, and many queries few. When several threads search at the same time with few queries each, it can help to set `max_queries` to the number of queries in flight: compare both. Leave it at `0` for calls that run one after another, as a call with fewer queries than its launch is planned for takes longer. `search_width` above `1` sets the number of walks per query: with fewer walks each of them writes more rows, so the rows of the query are nearer to it, and a call with few queries takes longer. `max_iterations` above `0` ends every walk after that many steps. The table of scored rows takes a bit per row of the index or, if that is less, 2 to 4 bytes per row that its walks are expected to score. In the smaller table rows share bits, and the walks pass over a few percent of the rows. A scan takes 4 bytes for each row that passes the filter, and buffers that grow with the L2 cache of the GPU: with 64 MB, up to about 65 MB for a few queries and 135 MB for 1,024, and more only with rows wider than 8 KB.
+
+The first search of a process that walks links its kernels, which can take a second or two. Searches with and without a filter have different ones. Run one search with `algo` = `MULTI_CTA` before the latency of a call matters: with `AUTO` it may be a scan, which links none of them. The first scan sets up cuBLAS, which takes up to 0.1 s.
+
+For large K with `PASSING_TWO_HOP`, if the caller can take unordered candidates, consider `min_k` at 10 to 30 times K instead of a top-K search. It avoids the top-K selection and can be faster at similar or better recall. Measure how many of the exact top K are in the returned rows on your own index.
+
+#### Walks or a scan
+
+The walks are the fastest way when `min_k` is a small part of the rows that pass the filter. A scan reads each of those rows once for up to 1,024 queries, and computes the distances as matrix products. Its time grows much less with `min_k`, so it is the faster way when many queries ask for more than a few percent of the rows that pass. For few queries, and most of all for a single one, the walks stay ahead for longer.
+
+With `algo` = `AUTO`, the search estimates the time of both on its GPU and takes the faster one:
+
+- A scan returns exactly `min_k` rows for each query, or all rows that pass if there are fewer. They are the nearest ones, except that a scan of many rows can miss some of those that are farthest from the query: it learns from a sample how far away the last one is. Of the nearest 1,000 of 5 million rows it missed about one in ten, and of the nearest 10,000 one or two in a hundred.
+- The distances of a scan come from the norms and the products of rows and queries, in 32-bit floats. With `L2Expanded`, they and the choice of the rows get less exact than those of walks when the rows are much farther from the origin than from each other. From about 100 times as far on, subtract the mean from rows and queries, or set `algo` to `MULTI_CTA`.
+- The estimate needs the fraction of the rows that pass the filter. A given `filtering_rate` tells it: the search then counts the rows that pass, and waits for the result, only if it expects to scan. Without one, it does so unless it expects to walk for less than about 0.1 ms, of which the count would be a large part. To tell, it expects that the [`expected_pass_rate`](#graph-degree-for-an-expected-pass-rate) of the index passes or, if the index has none, every row. So give `filtering_rate` for calls with few queries whose filters pass hardly any row.
+- A scan takes up to 1,024 queries at a time, whatever `max_queries` is. With a `max_queries` above the number of queries of the call, the estimates are for that many queries at the same time.
+- A search always walks with `algo` = `MULTI_CTA`, with a `search_width` above `1`, with a given `max_iterations`, with `query_bitsets` or `traversal` codes, with a filter other than a bitset with standard 32-bit packing, on compressed rows, with a metric other than `L2Expanded`, `InnerProduct` and `CosineExpanded`, and on a GPU that does not report its memory bandwidth, unless the queries want every row that passes.
+
+Any other search fails when `min_k` is not `0`: with `SCORE_ALL` and a filter, with another `algo` or with `persistent`, with `select_topk = false`, and multi-partition, multi-GPU, tiered-index and composite-index search, dynamic batching, and the searches of an iterative index build and of k-means (`use_ann_for_assignment`).
+
+### Graph degree for an expected pass rate
+
+The graph degree that serves candidate generation with a filter best depends on how many rows pass the filter. When you build the index, state the fraction of the rows that you expect the filters to pass, and the library picks the graph degree for it:
+
+```cpp
+cagra::index_params index_params;
+index_params.expected_pass_rate = 0.05f;  // the filters pass about 5% of the rows
+auto index = cagra::build(res, index_params, dataset);
+
+index.graph_degree();        // the degree that the library picked
+index.expected_pass_rate();  // 0.05
+```
+
+`expected_pass_rate` is in `(0, 1]`, and has the same name in C and in Python. The default, `0`, means that it is not given: every degree is then used as it is.
+
+| Expected pass rate | `graph_degree` | `intermediate_graph_degree` |
+| --- | --- | --- |
+| from `0.03` | `32` | `64` |
+| from `0.01` to below `0.03` | `48` | `96` |
+| below `0.01` | `64` | `128` |
+
+A walk on a graph with a smaller degree reads and scores fewer neighbors for each row that it returns, so the search takes less time and the graph less memory. The rows that it returns are farther from the query, the more so the fewer rows pass the filter. Measured on one GPU with 5 million rows of 256 dimensions, filters that pass 4% and 10% of them, and `min_k` of 1,000 and 10,000, searches took 10% to 30% less time with degree 32 than with 48, and 13% to 34% less than with 64. The order of the degrees was the same for every `min_k` from 1,000 to 100,000.
+
+- The library picks only the degrees that still have their default values. A `graph_degree` of `64` becomes the degree for the pass rate, and an `intermediate_graph_degree` of `128` becomes twice that degree.
+- Degrees that you give are kept. If you give `graph_degree`, an `intermediate_graph_degree` of `128` is kept as well.
+- A `64` or `128` that you give cannot be told from the default, and is replaced too. To build with exactly these degrees, leave `expected_pass_rate` at `0`. In C++, `index.update_expected_pass_rate` can store the pass rate after the build.
+- The index keeps the pass rate when you attach a dataset, when you extend it, and in its file. A file without a pass rate loads with `0`.
+- A merge picks the degrees in the same way, and the merged index keeps the pass rate. If the index parameters of the merge give no pass rate but every input index has one, the lowest of these counts as given. A `graph_degree` of `64` then becomes the graph degree of the input indexes, if that is the same for all of them.
+- A multi-GPU index gets the degrees, but does not remember the pass rate, as its searches do not support `min_k`.
+- A search with `min_k` and `algo` = `AUTO` takes the pass rate of the index to tell whether it is worth counting the rows that pass its filter (see [Walks or a scan](#walks-or-a-scan)).
+- The index supports every other filter and search too, but its degree is not picked for them.
+
 ### Bitset filters from postings lists
 
 When the attributes a filter reads are kept as postings lists (for each value, the rows that hold it), `cuvs::core::postings::evaluate` (`cuvsPostingsEvaluate` in C) builds the filter's bitset on the GPU from the lists, without reading the attribute of every row. A filter is a postfix program: each leaf is the union of runs of a list (the rows of one value, or of a range of values, which are adjacent in the list), optionally complemented and then less the rows of one more run; `AND`, `OR`, `NOT`, `ALL` and `NONE` combine them. The work is proportional to the rows the leaves name plus one pass over the bitset per step, so a filter that names a few thousand rows of a 46-million-row index is built in tens of microseconds. The caller plans the program from its sorted values: a leaf that names most rows of a single-valued attribute is cheaper as the complement of the other values' runs, and a negated comparison that must not pass rows whose value is NULL excludes the NULL value's run.
@@ -1248,7 +1329,7 @@ For searches whose filters pass a small part of the rows, and whose passing rows
 Building:
 
 - Build from FP16 rows: the distance computations read half the memory that FP32 rows need.
-- `graph_degree = 32` and `intermediate_graph_degree = 64` are a good start for `PASSING_TWO_HOP`: about 1,000 rows are then within two hops of each row. A filter that passes fewer than about one row in `graph_degree * graph_degree` leaves the search at its initial random seed nodes.
+- `graph_degree = 32` and `intermediate_graph_degree = 64` are a good start for `PASSING_TWO_HOP`: about 1,000 rows are then within two hops of each row. A filter that passes fewer than about one row in `graph_degree * graph_degree` leaves the search at its initial random seed nodes. For candidate generation with `min_k`, the library can pick both degrees: see [Graph degree for an expected pass rate](#graph-degree-for-an-expected-pass-rate).
 - Memory per row on the device: the FP16 rows take 2 bytes a padded dimension; the graph takes 4 bytes a neighbor (128 bytes at degree 32).
 - Search with queries whose row stride equals the dimension (a pitch view of padded rows works). With any other stride the search runs one launch per query.
 
@@ -1316,10 +1397,11 @@ If `search_params::filtering_rate` is negative, CAGRA uses `udf_filter::filterin
 | `graph_build_params` | `std::monostate` | Parameters for the initial graph builder. The default lets NVIDIA cuVS choose a heuristic; explicit options include IVF-PQ, NN-Descent, ACE, and iterative-search graph build parameters. |
 | `guarantee_connectivity` | `False` | Uses a degree-constrained minimum spanning tree to guarantee the initial kNN graph is connected. This can improve recall on some datasets. |
 | `attach_dataset_on_build` | `True` | Keeps the dataset attached to the index after build. Set to `False` when serializing or converting to another graph format right after build. |
+| `expected_pass_rate` | `0` | Fraction of the rows that the filters of later searches are expected to pass, in `(0, 1]`. With it, the library picks the values of `graph_degree` and `intermediate_graph_degree` that are at their defaults. `0` means that it is not given. C++, C, and Python; the Rust, Go and Java bindings use `0`. See [Graph degree for an expected pass rate](#graph-degree-for-an-expected-pass-rate). |
 
 ### Merge parameters
 
-CAGRA can physically merge multiple indexes by either rebuilding the graph over the combined dataset or using Fastener to construct cross-index graph edges. Start with `algo = AUTO`. It selects Fastener when the input indexes and parameters pass its preflight checks, and otherwise preserves the existing rebuild behavior. Use `FASTENER` only when an unsupported configuration or allocation failure should be reported instead of falling back to a rebuild.
+CAGRA can physically merge multiple indexes by either rebuilding the graph over the combined dataset or using Fastener to construct cross-index graph edges. Start with `algo = AUTO`. It selects Fastener when the input indexes and parameters pass its preflight checks, and otherwise preserves the existing rebuild behavior. It also rebuilds if Fastener fails, for lack of device memory or because the input indexes have too low a graph degree for `graph_degree`. Use `FASTENER` only when an unsupported configuration or allocation failure should be reported instead of falling back to a rebuild.
 
 The default values are the recommended starting point, chosen to be fast while reducing recall by less than 1% on a set of test datasets relative to rebuilding. Fastener is built around recursively partitioning the combined dataset and spilling points to their top `fanout` partitions at each level: `root_fanout` controls the first level, `lower_fanout` controls later levels, and `levels` controls the number of partitioning levels. The other parameters control how many ways a partition is split at each level (`leader_fraction`/`max_leaders`), the maximum size of the partitions (`leaf_size`) which are then queried for `leaf_degree` intra-partition near neighbors.
 
@@ -1374,6 +1456,7 @@ The product of that value and `leaf_degree` must not exceed `255`. Fanouts must 
 | `two_hop_bridges` | `0` | `PASSING_TWO_HOP` only. How many bridges (filtered-out neighbors of a parent node) the search follows, nearest to the query first. `0` chooses the count per query from the share of rows that pass the filter; the graph degree or more follows every bridge, the traversal before this parameter. C++, C, and Python. See [Filter expansion](#filter-expansion). |
 | `two_hop_stone_gate` | `0` | `PASSING_TWO_HOP` only. Stepping stones: while the mean number of passing neighbors per parent node of a thread block is below this value, a step that follows the nearest bridges also puts the nearest one into the internal top-k list, where it can become a parent node; stones are never returned. `0` (automatic) adds none for now, a negative value none ever. A value such as `4` helps filters whose passing rows are scattered (a few percent of the rows spread uniformly) and costs time on clustered filters. C++, C, and Python; the Rust, Go and Java bindings use `0`. See [Filter expansion](#filter-expansion). |
 | `two_hop_low_latency` | `false` | `PASSING_TWO_HOP` with `MULTI_CTA` only. Plans launches of few queries, such as one query per call, for latency: more thread blocks for fewer iterations when `max_iterations` is `0`. `false` leaves every plan as it is without the parameter. C++, C, and Python; the Rust, Go and Java bindings use `false`. See [Filter expansion](#filter-expansion). |
+| `min_k` | `0` | `AUTO` or `MULTI_CTA` only, without a filter or with `PASSING_TWO_HOP`. Above `0`, a query returns at least this many rows near it, unordered and without a top-k selection, instead of the `k` nearest. `AUTO` scans the rows that pass the filter when it estimates that to be faster. C++, C, and Python; the Rust, Go and Java bindings use `0`. See [Candidate generation with `min_k`](#candidate-generation-with-min_k). |
 | `query_bitsets` | `nullptr` | Device array with one bitset pointer per query, for `MULTI_CTA` searches whose queries have different bitset filters. See [One bitset per query](#one-bitset-per-query). |
 | `select_topk` | `true` | C++ only. With `false`, a filtered `PASSING_TWO_HOP` search returns all of its result slots, unsorted, instead of the `k` nearest. See [All candidates without a top-k selection](#all-candidates-without-a-top-k-selection). |
 

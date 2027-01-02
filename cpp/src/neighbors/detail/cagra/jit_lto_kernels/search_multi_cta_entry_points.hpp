@@ -52,6 +52,27 @@ constexpr std::string_view multi_cta_entry_point(bool small, bool two_hop, bool 
   return kMultiCtaEntryPoints[(two_hop ? (stones ? 4 : 2) : 0) + (small ? 1 : 0)];
 }
 
+/// The kernel entry points of the multi-CTA search with search_params::min_k
+/// (search_multi_cta_min_k_kernel.cu.in), one for each traversal. They have a fragment of their
+/// own, and serve thread blocks of every size.
+inline constexpr std::array<std::string_view, 2> kMinKEntryPoints{
+  "search_multi_cta_min_k_score_all", "search_multi_cta_min_k_two_hop"};
+static_assert(
+  no_name_contains_another(kMinKEntryPoints),
+  "-kernels-used=<entry point> would also keep the entry points whose names contain it");
+
+/// The entry point for a search with min_k: with PASSING_TWO_HOP, or without a filter.
+constexpr std::string_view min_k_entry_point(bool two_hop)
+{
+  return kMinKEntryPoints[two_hop ? 1 : 0];
+}
+
+/// The register caps that these entry points are linked with. With 96 registers a thread has all
+/// its values in registers, with 64 twice as many thread blocks of 256 threads run at the same time
+/// on a multiprocessor with 65,536 registers. Fewer make a walk so much slower that more of them do
+/// not make up for it. The plan chooses the cap for each launch (search_multi_cta_min_k.hpp).
+inline constexpr std::array<std::uint32_t, 2> kMinKRegisters{96, 64};
+
 /// Maximum thread block size of the small multi-CTA entry points: the block size their default
 /// register cap is chosen for, and the largest thread block size for which the launcher selects
 /// them.

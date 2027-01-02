@@ -81,6 +81,7 @@ CAGRA uses a graph-based index, which creates an intermediate, approximate kNN g
 | --- | --- | --- | --- | --- | --- |
 | `graph_degree` | `build` | N | Positive integer >0 | 64 | Degree of the final kNN graph index. |
 | `intermediate_graph_degree` | `build` | N | Positive integer >0 | 128 | Degree of the intermediate kNN graph before the CAGRA graph is optimized |
+| `expected_pass_rate` | `build` | N | Float in `[0, 1]` | 0 | Fraction of the rows that the filters of later searches are expected to pass. Above 0, the build chooses the degrees that are still at their default values for this rate. See [CAGRA](/user-guide/api-guides/indexing-guide/cagra) for the degrees. |
 | `graph_build_algo` | `build` | `N` | [`IVF_PQ`, `NN_DESCENT`, `ACE`] | `IVF_PQ` | Algorithm to use for building the initial kNN graph, from which CAGRA will optimize into the navigable CAGRA graph |
 | `dataset_memory_type` | `build` | N | [`device`, `host`, `mmap`] | `mmap` | Where should the dataset reside? |
 | `npartitions` | `build` | N | Positive integer >0 | 1 | The number of partitions to use for the ACE build. Small values might improve recall but potentially degrade performance and increase memory usage. Partitions should not be too small to prevent issues in KNN graph construction. The partition size is on average 2 * (n_rows / npartitions) * dim * sizeof(T). 2 is because of the core and augmented vectors. Please account for imbalance in the partition sizes (up to 3x in our tests). |
@@ -91,6 +92,7 @@ CAGRA uses a graph-based index, which creates an intermediate, approximate kNN g
 | `itopk` | `search` | N | Positive integer >0 | 64 | Number of intermediate search results retained during the search. Higher values improve search accuracy at the cost of speed |
 | `search_width` | `search` | N | Positive integer >0 | 1 | Number of graph nodes to select as the starting point for the search in each iteration. |
 | `max_iterations` | `search` | N | Positive integer >=0 | 0 | Upper limit of search iterations. Auto select when 0 |
+| `min_k` | `search` | N | Positive integer >=0 | 0 | Candidate generation: each query returns at least this many rows near it, in no order, instead of the `k` nearest. At most `k`, or `refine_ratio` times `k` with a refinement. With a filter, also set `filter_expansion` to `passing_two_hop`. With `auto`, the search chooses between walks over the graph and a scan of all rows that pass the filter. Off when 0. |
 | `algo` | `search` | N | [`auto`, `single_cta`, `multi_cta`, `multi_kernel`] | `auto` | Algorithm to use for search. It's usually best to leave this to `auto`. |
 | `persistent` | `search` | N | Boolean | `false` | Enables the persistent CAGRA search kernel for high-throughput search with many concurrent client threads. Persistent search currently requires `single_cta`; `auto` selects it when persistent mode is enabled. |
 | `persistent_lifetime` | `search` | N | Positive float >0 | 2 | Seconds the persistent kernel waits for additional work before stopping. Increase this if searches arrive with gaps between batches. |

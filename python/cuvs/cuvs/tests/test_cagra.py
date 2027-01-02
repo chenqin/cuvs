@@ -290,6 +290,149 @@ def test_cagra_filter_expansion_two_hop(
     assert recall > 0.9
 
 
+@pytest.mark.parametrize("filtered", [False, True])
+def test_cagra_min_k(
+    filtered, n_rows=10000, n_cols=10, n_queries=100, min_k=1000, k=1200
+):
+    dataset = generate_data((n_rows, n_cols), np.float32)
+    queries = generate_data((n_queries, n_cols), np.float32)
+    mask = np.ones(n_rows, dtype=bool)
+    search_filter = None
+    if filtered:
+        mask = np.random.random_sample(n_rows) < 0.5
+        search_filter = filters.from_bitset(device_ndarray(pack_bitset(mask)))
+
+    index = cagra.build(cagra.IndexParams(), device_ndarray(dataset))
+
+    search_params = cagra.SearchParams(
+        filter_expansion="passing_two_hop", min_k=min_k
+    )
+    distances, neighbors = cagra.search(
+        search_params, index, device_ndarray(queries), k, filter=search_filter
+    )
+    distances = distances.copy_to_host()
+    neighbors = neighbors.copy_to_host()
+
+    # At least min_k rows, in no particular order, and then the empty columns
+    nearest = np.zeros((n_queries, 10), dtype=neighbors.dtype)
+    for i in range(n_queries):
+        n_found = np.count_nonzero(neighbors[i] != np.iinfo(np.uint32).max)
+        rows = neighbors[i][:n_found]
+        assert n_found >= min_k
+        assert np.all(neighbors[i][n_found:] == np.iinfo(np.uint32).max)
+        assert len(np.unique(rows)) == n_found
+        assert np.all(mask[rows])
+        exact = ((dataset[rows] - queries[i]) ** 2).sum(axis=1)
+        assert np.allclose(distances[i][:n_found], exact, rtol=1e-3, atol=1e-4)
+        nearest[i] = rows[np.argsort(distances[i][:n_found])[:10]]
+    # They hold the nearest rows
+    masks = [mask] * n_queries
+    assert calc_filtered_recall(dataset, queries, nearest, masks) > 0.9
+
+    # min_k cannot be larger than the number of result columns
+    with pytest.raises(Exception, match="min_k"):
+        cagra.search(search_params, index, device_ndarray(queries), min_k - 1)
+
+
+def test_cagra_min_k_all_passing_rows(
+    n_rows=10000, n_cols=10, n_queries=100, n_passing=1000
+):
+    # Walks are not sure to find the last of the rows that pass the filter,
+    # so the search scans these rows
+    dataset = generate_data((n_rows, n_cols), np.float32)
+    queries = generate_data((n_queries, n_cols), np.float32)
+    passing = np.sort(np.random.permutation(n_rows)[:n_passing])
+    mask = np.zeros(n_rows, dtype=bool)
+    mask[passing] = True
+
+    index = cagra.build(cagra.IndexParams(), device_ndarray(dataset))
+
+    search_params = cagra.SearchParams(
+        filter_expansion="passing_two_hop",
+        filtering_rate=1 - n_passing / n_rows,
+        min_k=n_passing,
+    )
+    _, neighbors = cagra.search(
+        search_params,
+        index,
+        device_ndarray(queries),
+        n_passing + 10,
+        filter=filters.from_bitset(device_ndarray(pack_bitset(mask))),
+    )
+    for row in neighbors.copy_to_host():
+        assert np.array_equal(np.sort(row[:n_passing]), passing)
+        assert np.all(row[n_passing:] == np.iinfo(np.uint32).max)
+
+
+@pytest.mark.parametrize("build_algo", ["ivf_pq", "nn_descent"])
+def test_cagra_expected_pass_rate(
+    build_algo, tmp_path, n_rows=10000, n_cols=10, n_queries=100, pass_rate=0.2
+):
+    dataset = generate_data((n_rows, n_cols), np.float32)
+    build_params = cagra.IndexParams(
+        build_algo=build_algo, expected_pass_rate=pass_rate
+    )
+    assert np.isclose(build_params.expected_pass_rate, pass_rate)
+    index = cagra.build(build_params, device_ndarray(dataset))
+    assert np.isclose(index.expected_pass_rate, pass_rate)
+
+    # The file keeps the rate, and the dataset before it is read as usual
+    filename = str(tmp_path / "index.bin")
+    cagra.save(filename, index)
+    loaded = cagra.Index()
+    cagra.load(loaded, filename, out_dataset=cagra.Dataset())
+    assert np.isclose(loaded.expected_pass_rate, pass_rate)
+    assert loaded.graph_degree == index.graph_degree
+
+    # A search with min_k and a filter that passes about the expected rate
+    min_k, k = 200, 300
+    mask = np.random.random_sample(n_rows) < pass_rate
+    _, neighbors = cagra.search(
+        cagra.SearchParams(filter_expansion="passing_two_hop", min_k=min_k),
+        loaded,
+        device_ndarray(generate_data((n_queries, n_cols), np.float32)),
+        k,
+        filter=filters.from_bitset(device_ndarray(pack_bitset(mask))),
+    )
+    for row in neighbors.copy_to_host():
+        found = row[row < n_rows]
+        assert len(found) >= min_k
+        assert len(np.unique(found)) == len(found)
+        assert np.all(mask[found])
+
+
+def test_cagra_expected_pass_rate_degrees(n_rows=1000, n_cols=10):
+    dataset = device_ndarray(generate_data((n_rows, n_cols), np.float32))
+
+    def build(**params):
+        build_params = cagra.IndexParams(build_algo="nn_descent", **params)
+        return cagra.build(build_params, dataset)
+
+    # Without a rate, the degree is the default
+    assert cagra.IndexParams().expected_pass_rate == 0
+    index = build()
+    assert index.expected_pass_rate == 0
+    assert index.graph_degree == 64
+
+    # The rate chooses the degree. A filter that passes every row and one
+    # that passes hardly any do not need the same
+    assert (
+        build(expected_pass_rate=1.0).graph_degree
+        != build(expected_pass_rate=0.0001).graph_degree
+    )
+
+    # A given degree is kept, and so is the rate
+    index = build(
+        graph_degree=20, intermediate_graph_degree=40, expected_pass_rate=0.5
+    )
+    assert index.graph_degree == 20
+    assert index.expected_pass_rate == 0.5
+
+    for not_a_rate in [-0.1, 1.1, float("nan")]:
+        with pytest.raises(Exception, match="expected_pass_rate"):
+            build(expected_pass_rate=not_a_rate)
+
+
 @pytest.mark.parametrize(
     "filter_expansion, filtering_rate",
     [("score_all", 0.5), ("passing_two_hop", None)],
@@ -347,6 +490,7 @@ def test_cagra_filter_search_params():
     assert search_params.two_hop_bridges == 0
     assert search_params.two_hop_stone_gate == 0.0
     assert search_params.two_hop_low_latency is False
+    assert search_params.min_k == 0
 
     query_bitsets = cp.zeros(4, dtype=cp.uint64)
     search_params = cagra.SearchParams(
@@ -356,6 +500,7 @@ def test_cagra_filter_search_params():
         two_hop_bridges=8,
         two_hop_stone_gate=2.5,
         two_hop_low_latency=True,
+        min_k=100,
     )
     assert np.isclose(search_params.filtering_rate, 0.9)
     assert search_params.filter_expansion == "passing_two_hop"
@@ -364,6 +509,8 @@ def test_cagra_filter_search_params():
     assert search_params.two_hop_stone_gate == 2.5
     assert search_params.two_hop_low_latency is True
     assert "two_hop_low_latency=True" in repr(search_params)
+    assert search_params.min_k == 100
+    assert "min_k=100" in repr(search_params)
 
     # A negative gate means no stepping stones; it is passed on unchanged
     negative_gate_params = cagra.SearchParams(two_hop_stone_gate=-1.0)

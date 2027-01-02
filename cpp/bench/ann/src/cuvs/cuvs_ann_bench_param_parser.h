@@ -358,6 +358,20 @@ void parse_build_param(const nlohmann::json& conf, cuvs::neighbors::cagra::index
     params.variable_graph_degree_fraction = conf.at("variable_graph_degree_fraction");
   }
 
+  if (conf.contains("expected_pass_rate")) {
+    // The build chooses the degrees that are still at their defaults. The lambda deduces the type
+    // of the params, so that this also compiles with headers whose params lack the field.
+    const float expected_pass_rate = conf.at("expected_pass_rate").get<float>();
+    auto set_expected_pass_rate    = [&](auto& p_ref) {
+      if constexpr (requires { p_ref.expected_pass_rate; }) {
+        p_ref.expected_pass_rate = expected_pass_rate;
+      } else if (expected_pass_rate > 0) {
+        THROW("expected_pass_rate requires fork expected_pass_rate support");
+      }
+    };
+    set_expected_pass_rate(params);
+  }
+
   // Extract build-algo-specific parameters
   nlohmann::json ivf_pq_build_conf  = collect_conf_with_prefix(conf, "ivf_pq_build_");
   nlohmann::json ivf_pq_search_conf = collect_conf_with_prefix(conf, "ivf_pq_search_");
@@ -529,6 +543,9 @@ constexpr bool kHasCagraTwoHopLowLatency = requires(P p) { p.two_hop_low_latency
 template <typename Dummy, typename P = cuvs::neighbors::cagra::search_params>
 constexpr bool kHasCagraSelectTopk = requires(P p) { p.select_topk; };
 
+template <typename Dummy, typename P = cuvs::neighbors::cagra::search_params>
+constexpr bool kHasCagraMinK = requires(P p) { p.min_k; };
+
 template <typename T, typename IdxT>
 void parse_search_param(const nlohmann::json& conf,
                         typename cuvs::bench::cuvs_cagra<T, IdxT>::search_param& param)
@@ -555,6 +572,7 @@ void parse_search_param(const nlohmann::json& conf,
     "num_random_samplings",
     "filtering_rate",
     "select_topk",
+    "min_k",
     "label",
     "dynamic_batching",
     "dynamic_batching_max_batch_size",
@@ -657,6 +675,16 @@ void parse_search_param(const nlohmann::json& conf,
       p_ref.select_topk = sel;
     } else if (!sel) {
       THROW("select_topk=false requires fork two-hop support");
+    }
+  }
+  if (conf.contains("min_k")) {
+    // The search returns `k` columns, or `refine_ratio` times as many for the refinement.
+    const uint32_t min_k = conf.at("min_k").get<uint32_t>();
+    if constexpr (kHasCagraMinK<T>) {
+      auto& p_ref = param.p;
+      p_ref.min_k = min_k;
+    } else if (min_k > 0) {
+      THROW("min_k requires fork min_k support");
     }
   }
   if (conf.contains("filtering_rate")) {

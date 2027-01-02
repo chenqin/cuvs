@@ -1,6 +1,8 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+ * Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
  */
 
 #pragma once
@@ -49,9 +51,10 @@ class top_1_nn_cagra_index {
    * Build (or rebuild) the index over `n` row-major candidate vectors of `dim` columns.
    *
    * `index_params` and `search_params` are used as given, except for what this backend relies on:
-   * the metric is set to L2Expanded (squared L2 distances), the dataset is attached on build, and
-   * the graph degrees are clamped to `n - 1`. Candidates whose `dim` does not meet CAGRA's row
-   * alignment (a multiple of 4 floats) are copied into a padded buffer owned by this object.
+   * the metric is set to L2Expanded (squared L2 distances), the dataset is attached on build, the
+   * expected pass rate is set to 0, and the graph degrees are clamped to `n - 1`. Candidates whose
+   * `dim` does not meet CAGRA's row alignment (a multiple of 4 floats) are copied into a padded
+   * buffer owned by this object.
    */
   void build(raft::resources const& handle,
              cuvs::neighbors::cagra::index_params const& index_params,
@@ -60,6 +63,9 @@ class top_1_nn_cagra_index {
              int64_t n,
              int64_t dim)
   {
+    RAFT_EXPECTS(search_params.min_k == 0,
+                 "The search for the nearest centroid does not support search_params::min_k, which "
+                 "returns rows near a query and not the nearest one.");
     const std::size_t max_degree = static_cast<std::size_t>(std::max<int64_t>(1, n - 1));
 
     cuvs::neighbors::cagra::index_params build_params = index_params;
@@ -68,6 +74,7 @@ class top_1_nn_cagra_index {
     build_params.intermediate_graph_degree =
       std::min(build_params.intermediate_graph_degree, max_degree);
     build_params.attach_dataset_on_build = true;
+    build_params.expected_pass_rate      = 0.0f;  // the searches for centroids have no filter
     // CAGRA requires the NN-descent graph degree to equal the intermediate graph degree (it warns
     // and realigns otherwise), so keep it in step with the clamped value.
     if (auto* nn_descent =

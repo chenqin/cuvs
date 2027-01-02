@@ -26,6 +26,7 @@
 #include <raft/core/logger.hpp>
 #include <raft/core/memory_type.hpp>
 #include <raft/core/operators.hpp>
+#include <raft/linalg/map.cuh>
 #include <raft/linalg/unary_op.cuh>
 #include <raft/util/cudart_utils.hpp>
 
@@ -71,6 +72,18 @@ inline void maybe_log_cagra_persistent_concurrency_hint(bool persistent_search)
     "--threads=1:%u`).",
     threads_rec);
 }
+
+/**
+ * An empty column of a search holds the largest uint32 as its row, which the refinement on the
+ * device would read. This is the row that it leaves out.
+ */
+struct empty_column_to_invalid_row {
+  template <typename IndexT>
+  RAFT_INLINE_FUNCTION auto operator()(IndexT row) const -> IndexT
+  {
+    return row == static_cast<IndexT>(0xffffffffu) ? static_cast<IndexT>(-1) : row;
+  }
+};
 
 /** Whether the GPU can dereference this pointer: device, managed or mapped host memory. */
 inline auto is_device_accessible(const void* ptr) -> bool
@@ -133,6 +146,10 @@ auto to_graph_only_index(const raft::resources& res, HostIndexT& host_index)
     cuvs::neighbors::cagra::detail::fd_transfer::steal_disk_fds_to(res, host_index, index);
   } else {
     index.update_graph(res, host_index.graph());
+  }
+  if constexpr (requires { host_index.expected_pass_rate(); }) {
+    // save() writes this index, and its file keeps the rate.
+    index.update_expected_pass_rate(host_index.expected_pass_rate());
   }
   return index;
 }
@@ -597,7 +614,7 @@ void cuvs_cagra<T, IdxT>::set_search_param(const search_param_base& param,
   if (sp.dynamic_batching) {
     RAFT_EXPECTS(!index_params_.compression.has_value(),
                  "cagra: dynamic batching is not supported together with compression_* (CAGRA-Q).");
-    RAFT_EXPECTS(!query_bitset_ptrs_dev_ || query_bitset_ptrs_dev_->empty(),
+    RAFT_EXPECTS(!query_bitset_ptrs_dev_ || query_bitset_ptrs_dev_->is_empty(),
                  "cagra: dynamic batching is not supported together with per-query bitsets.");
     if (!dynamic_batcher_ || needs_dynamic_batcher_update || dynamic_batcher_filter_ != filter_) {
       dynamic_batcher_.reset();
@@ -826,7 +843,7 @@ void cuvs_cagra<T, IdxT>::search_base(
   apply_query_bitsets(active_sp);
 
   if (dynamic_batcher_) {
-    RAFT_EXPECTS(!query_bitset_ptrs_dev_ || query_bitset_ptrs_dev_->empty(),
+    RAFT_EXPECTS(!query_bitset_ptrs_dev_ || query_bitset_ptrs_dev_->is_empty(),
                  "cagra: dynamic batching is not supported together with per-query bitsets.");
     cuvs::neighbors::dynamic_batching::search(handle_,
                                               dynamic_batcher_sp_,
@@ -954,6 +971,17 @@ void cuvs_cagra<T, IdxT>::search(
     search_base(queries, batch_size, k, neighbors, distances);
   } else {
     search_base(queries, batch_size, k0, candidates_ptr, candidate_dists_ptr);
+    if constexpr (requires(const cuvs::neighbors::cagra::search_params& sp_ref) { sp_ref.min_k; }) {
+      // A search with min_k leaves columns empty as a rule.
+      if (search_params_.min_k > 0) {
+        raft::linalg::map(res,
+                          raft::make_device_vector_view<algo_base::index_type, int64_t>(
+                            candidates_ptr, batch_size * k0),
+                          detail::empty_column_to_invalid_row{},
+                          raft::make_device_vector_view<const algo_base::index_type, int64_t>(
+                            candidates_ptr, batch_size * k0));
+      }
+    }
 
     if (mem_type == MemoryType::kHostPinned && uses_stream()) {
       // If the algorithm uses a stream to synchronize (non-persistent kernel), but the data is in

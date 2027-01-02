@@ -15,6 +15,7 @@
 
 #include "../compute_distance.hpp"  // dataset_descriptor_base_t
 #include "../multi_partition_desc.hpp"
+#include "../search_multi_cta_min_k.hpp"
 #include "cagra_bitset.cuh"          // multi-partition payload helpers
 #include "cagra_filter_payload.cuh"  // single-partition / UDF payload
 #include "search_multi_cta_entry_points.hpp"
@@ -152,6 +153,21 @@ using search_multi_cta_kernel_func_t =
        std::uint32_t* const,
        const IndexT,
        const std::uint32_t,
+       cagra_sample_filter<SourceIndexT>);
+
+// The entry points of a search with search_params::min_k (see search_min_k_jit).
+template <typename DataT, typename IndexT, typename DistanceT, typename SourceIndexT>
+using search_multi_cta_min_k_kernel_func_t =
+  void(IndexT* const,
+       DistanceT* const,
+       const dataset_descriptor_base_t<DataT, IndexT, DistanceT>*,
+       const DataT* const,
+       const IndexT* const,
+       const SourceIndexT*,
+       std::uint32_t* const,
+       std::uint32_t* const,
+       const IndexT,
+       const min_k_kernel_params,
        cagra_sample_filter<SourceIndexT>);
 
 }  // namespace multi_cta_search

@@ -61,7 +61,7 @@ How a filtered CAGRA search traverses the graph
 
 `PASSING_TWO_HOP` is intended for filters that pass a small fraction of the dataset, where `SCORE_ALL` computes most distances for nodes that are filtered out. The search only moves between nodes that pass the filter and are at most two hops apart in the graph, so `PASSING_TWO_HOP` is effective when the rows that pass the filter are close to each other in the graph. When fewer than roughly one row in `graph_degree * graph_degree` passes the filter, the search cannot move beyond its initial random seed nodes. When the rows that pass are spread uniformly over the dataset at a rate not far above that, the search converges slowly and needs a much larger `itopk_size` than `SCORE_ALL` for the same recall. Use `SCORE_ALL` or an exact search (`brute_force::search` with a bitset filter) for such filters.
 
-The MULTI_CTA and SINGLE_CTA search algorithms implement `PASSING_TWO_HOP` (AUTO selects MULTI_CTA unless `persistent` is set). Multi-partition search always uses `SCORE_ALL`.
+The MULTI_CTA and SINGLE_CTA search algorithms implement `PASSING_TWO_HOP` (AUTO selects MULTI_CTA unless `persistent` is set; with `search_params::min_k` it may scan the rows that pass instead). Multi-partition search always uses `SCORE_ALL`.
 
 ```cpp
 enum class filter_expansion_mode {
@@ -76,7 +76,7 @@ enum class filter_expansion_mode {
 | Name | Value | Description |
 | --- | --- | --- |
 | `SCORE_ALL` | `0` | The distance is computed for every neighbor of a parent node, whether or not it passes the filter, and a filtered-out node can be selected as a parent node. Filtered-out nodes are removed from the search results. The MULTI_CTA algorithm increases `itopk_size` according to `filtering_rate` to compensate for the filtered-out nodes in the itopk list. |
-| `PASSING_TWO_HOP` | `1` | The distance is computed only for nodes that pass the filter, and only these nodes enter the itopk list and are selected as parent nodes, apart from the stepping stones below. The child nodes of a parent node are its neighbors that pass the filter and, for neighbors that are filtered out (bridges), the neighbors of the bridge that pass the filter, up to the child capacity of the result buffer (about `graph_degree` nodes). How many bridges of a parent node are followed is set by `search_params::two_hop_bridges`. By default these are the ones nearest to the query, as many as the share of rows that pass the filter calls for, when that share is known: from each query's bitset, or, on an index with source indices and for other filters, from the filtering rate of the search. Otherwise, and with a `thread_block_size` below the graph degree, every bridge is followed (see the description of `two_hop_bridges`). A step that follows the nearest bridges can also put the nearest one into the itopk list as a stepping stone, which can be selected as a parent node and is never returned (see `search_params::two_hop_stone_gate`). With the default gate, 0 (automatic), the search adds no stepping stones; they help filters whose passing rows are scattered over the graph and cost time on filters whose passing rows are clustered. The initial random seed nodes are random nodes that pass the filter, each the nearest of up to `num_random_samplings` such nodes. The search does not increase `itopk_size` according to `filtering_rate`, and does not compute the filtering rate of a `filtering::bitset_filter`. |
+| `PASSING_TWO_HOP` | `1` | The distance is computed only for nodes that pass the filter, and only these nodes enter the itopk list and are selected as parent nodes, apart from the stepping stones below. The child nodes of a parent node are its neighbors that pass the filter and, for neighbors that are filtered out (bridges), the neighbors of the bridge that pass the filter, up to the child capacity of the result buffer (about `graph_degree` nodes). How many bridges of a parent node are followed is set by `search_params::two_hop_bridges`. By default these are the ones nearest to the query, as many as the share of rows that pass the filter calls for, when that share is known: from each query's bitset, or, on an index with source indices and for other filters, from the filtering rate of the search. Otherwise, and with a `thread_block_size` below the graph degree, every bridge is followed (see the description of `two_hop_bridges`). A step that follows the nearest bridges can also put the nearest one into the itopk list as a stepping stone, which can be selected as a parent node and is never returned (see `search_params::two_hop_stone_gate`). With the default gate, 0 (automatic), the search adds no stepping stones; they help filters whose passing rows are scattered over the graph and cost time on filters whose passing rows are clustered. The initial random seed nodes are random nodes that pass the filter, each the nearest of up to `num_random_samplings` such nodes. The search does not increase `itopk_size` according to `filtering_rate`, and does not compute the filtering rate of a `filtering::bitset_filter`, except with `search_params::min_k` and `algo` = AUTO. |
 | `AUTO` | `100` | For a `filtering::bitset_filter`, the search samples rows that pass the filter and counts their graph neighbors that pass it too. It uses `PASSING_TWO_HOP` when such a row has at least 8 passing neighbors on average, which means that the rows that pass are close to each other in the graph, and `SCORE_ALL` otherwise, which includes filters whose passing rows are spread uniformly over the dataset. The estimate costs one small kernel and one synchronization of the stream per search call, as counting the bits of the bitset for `filtering_rate` does. Other filter types, and bitsets without standard 32-bit packing, use `SCORE_ALL`. `AUTO` cannot be combined with `search_params::query_bitsets`. `AUTO` does not depend on the stepping-stone gate, `search_params::two_hop_stone_gate`: it uses `SCORE_ALL` for filters whose passing rows are spread uniformly, also those that stepping stones help, and applies a gate above 0 only to the clustered filters for which it uses `PASSING_TWO_HOP`. |
 
 ## CAGRA index build parameters
@@ -381,6 +381,21 @@ Number of rows represented by the graph.
 
 `IdxT`
 
+<a id="neighbors-cagra-index-expected-pass-rate"></a>
+### neighbors::cagra::index::expected_pass_rate
+
+The fraction of the rows that the filters of searches are expected to pass.
+
+```cpp
+[[nodiscard]] constexpr inline auto expected_pass_rate() const noexcept -> float;
+```
+
+It is 0 if it is not given. See `index_params::expected_pass_rate`.
+
+**Returns**
+
+`float`
+
 <a id="neighbors-cagra-index-dataset"></a>
 ### neighbors::cagra::index::dataset
 
@@ -613,6 +628,27 @@ We create a copy of the graph on the device. The index manages the lifetime of t
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
 | `knn_graph` |  | `raft::host_matrix_view<const graph_index_type, int64_t, raft::row_major>` |  |
+
+**Returns**
+
+`void`
+
+<a id="neighbors-cagra-index-update-expected-pass-rate"></a>
+### neighbors::cagra::index::update_expected_pass_rate
+
+Change the fraction of the rows that the filters of searches are expected to pass.
+
+```cpp
+void update_expected_pass_rate(float rate);
+```
+
+The graph stays as it is. Its degree was chosen when the index was built.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `rate` | in | `float` | the fraction, in (0, 1], or 0 if it is not given |
 
 **Returns**
 

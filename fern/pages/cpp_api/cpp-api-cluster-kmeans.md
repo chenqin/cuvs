@@ -36,7 +36,7 @@ CAGRA settings for the optional approximate nearest-centroid assignment of Lloyd
 
 The defaults differ from CAGRA's own: the graph is built with NN-descent (`graph_build_params` holds `nn_descent_params`, which is faster than IVF-PQ for the small centroid sets built here, and is not left to CAGRA's heuristic), and `search_params::itopk_size` is 32 (CAGRA's default is 64), which keeps the centroid quality while making the search faster.
 
-The following `index_params` fields are always overridden, since the feature relies on them: `metric` is set to L2Expanded, `attach_dataset_on_build` to true, and `graph_degree` and `intermediate_graph_degree` are clamped to `n_clusters - 1` (an NN-descent `graph_degree` is aligned with the clamped `intermediate_graph_degree`). ACE graph build params (`ace_params`) are not supported for the centroid index: they log a warning and brute force is used.
+The following `index_params` fields are always overridden, since the feature relies on them: `metric` is set to L2Expanded, `attach_dataset_on_build` to true, `expected_pass_rate` to 0, and `graph_degree` and `intermediate_graph_degree` are clamped to `n_clusters - 1` (an NN-descent `graph_degree` is aligned with the clamped `intermediate_graph_degree`). ACE graph build params (`ace_params`) are not supported for the centroid index: they log a warning and brute force is used.
 
 ```cpp
 struct ann_assignment_params {

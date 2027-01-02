@@ -1,7 +1,11 @@
+# SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+# Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
+
 name: cuvs_mg_cagra
 constraints:
   build: cuvs_bench.config.algos.constraints.cuvs_cagra_build
-  search: cuvs_bench.config.algos.constraints.cuvs_cagra_search
+  search: cuvs_bench.config.algos.constraints.cuvs_mg_cagra_search
 groups:
   base:
     build:

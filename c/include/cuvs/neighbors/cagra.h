@@ -251,9 +251,41 @@ struct cuvsCagraIndexParams {
    * that component. Default: false.
    */
   bool guarantee_connectivity;
+
+  /**
+   * The fraction of the rows that the filters of later searches are expected to pass, in (0, 1].
+   * Default: 0, which means that it is not given.
+   *
+   * Set it for an index that serves candidate generation with filters (`min_k` of
+   * cuvsCagraSearchParams): the graph degree that serves these searches best depends on how many
+   * rows pass the filter. With a value above 0, cuvsCagraBuild and cuvsCagraMerge choose the
+   * degrees that still have the values of cuvsCagraIndexParamsCreate:
+   *
+   * - A `graph_degree` of 64 is replaced by 32 for a pass rate of at least 0.03, and by 48 for one
+   *   of at least 0.01. Below that it stays 64.
+   * - An `intermediate_graph_degree` of 128 is replaced by twice that degree. It stays 128 when
+   *   `graph_degree` has a value other than 64.
+   *
+   * Any other degree is used as it is. A 64 or 128 that the caller has set is replaced too, because
+   * it cannot be told from the default. To build with exactly these degrees, leave this field at 0.
+   *
+   * The index keeps the value, also in its file; cuvsCagraIndexGetExpectedPassRate returns it. The
+   * index supports every other filter and search too, but its degree is not chosen for them.
+   *
+   * This field takes space that was tail padding of the struct before the field existed: a
+   * cuvsCagraIndexParams that is not made by cuvsCagraIndexParamsCreate must be zeroed (for example
+   * with memset) before its fields are set, so that this field is 0 rather than an indeterminate
+   * value.
+   *
+   * See cuvs::neighbors::cagra::index_params::expected_pass_rate for the details.
+   */
+  float expected_pass_rate;
 };
 
 typedef struct cuvsCagraIndexParams* cuvsCagraIndexParams_t;
+
+/** @brief Defined when cuvsCagraIndexParams has `expected_pass_rate`. */
+#define CUVS_CAGRA_HAS_EXPECTED_PASS_RATE 1
 
 /** Algorithm used to merge physical CAGRA indices. */
 enum cuvsCagraMergeAlgo {
@@ -477,7 +509,7 @@ enum cuvsCagraHashMode { HASH = 0, SMALL = 1, AUTO_HASH = 100 };
  * cost time on filters whose passing rows are clustered. The initial random seed nodes are random
  * nodes that pass the filter, each the nearest of up to `num_random_samplings` such nodes.
  * `itopk_size` is not increased according to `filtering_rate`, and the filtering rate of a BITSET
- * filter is not computed.
+ * filter is not computed, except with `min_k` and `algo` = AUTO.
  *
  * CUVS_CAGRA_FILTER_PASSING_TWO_HOP is intended for filters that pass a small fraction of the
  * dataset, where CUVS_CAGRA_FILTER_SCORE_ALL computes most distances for nodes that are filtered
@@ -588,8 +620,10 @@ struct cuvsCagraSearchParams {
    * is CUVS_CAGRA_FILTER_PASSING_TWO_HOP, which does not compute the rate.
    * cuvsCagraSearchMultiPartition then counts the bits of the partition bitsets in every call.
    *
-   * CUVS_CAGRA_FILTER_PASSING_TWO_HOP uses a rate set here only on an index with source indices,
-   * where its automatic `two_hop_bridges` takes the number of bridges from it.
+   * CUVS_CAGRA_FILTER_PASSING_TWO_HOP uses a rate set here on an index with source indices, where
+   * its automatic `two_hop_bridges` takes the number of bridges from it. And a search with `min_k`
+   * and `algo` = AUTO takes the rate for its choice between walks and a scan. If the rate is not
+   * set, it may count the rows that pass the filter (see `min_k`).
    */
   float filtering_rate;
 
@@ -598,7 +632,8 @@ struct cuvsCagraSearchParams {
    * Default: CUVS_CAGRA_FILTER_SCORE_ALL.
    *
    * CUVS_CAGRA_FILTER_PASSING_TWO_HOP is implemented by both MULTI_CTA and SINGLE_CTA (including
-   * persistent search). When `algo` is AUTO, it selects MULTI_CTA unless `persistent` is set.
+   * persistent search). When `algo` is AUTO, it selects MULTI_CTA unless `persistent` is set, or a
+   * scan with `min_k`.
    * MULTI_KERNEL ignores it and logs a warning. cuvsCagraSearchParamsCreate leaves `algo` at
    * SINGLE_CTA (0), which runs CUVS_CAGRA_FILTER_PASSING_TWO_HOP directly; set `algo` to MULTI_CTA
    * (or AUTO) for higher throughput at larger `itopk_size` or batch sizes.
@@ -766,6 +801,73 @@ struct cuvsCagraSearchParams {
    * See cuvs::neighbors::cagra::search_params::two_hop_low_latency for the details.
    */
   bool two_hop_low_latency;
+
+  /**
+   * Candidate generation: a query returns at least `min_k` rows near it, in any order, instead of
+   * the `k` nearest rows found. This is for a caller that scores the rows again, or selects from
+   * them by something else, and has a use for hundreds to a million of them. Default: 0, which is
+   * off.
+   *
+   * With a value above 0, the thread blocks of the search are walks over the graph that write every
+   * row that they score near the query straight to the output. No top-k selection follows, and the
+   * query ends when its walks have written `min_k` rows. The number of columns of `neighbors` and
+   * `distances` is the most rows that a query returns and must be at least `min_k`. Neither has a
+   * fixed upper limit, unlike the 1,024 neighbors of a top-k MULTI_CTA search. What bounds them in
+   * practice is the memory of the output (8 bytes per column and query, with 32-bit indices), the
+   * number of rows that pass the filter, and the 32 bits of `min_k`. The largest measured value is
+   * 1,000,000 rows per query.
+   *
+   * The rows of a query are unique, all pass the filter, and are in no particular order. They are
+   * near the query, but those of walks are not the `min_k` nearest rows: a larger `min_k` holds
+   * more of the nearest rows. A query has fewer than `min_k` rows only if the filter passes too
+   * few, if its walks find no more, which can happen when `min_k` is close to the number of rows
+   * that pass or when hardly any row passes, or if a given `max_iterations` ends its walks before.
+   * The rows are in the first columns. The columns after them are empty: they hold the index
+   * 0xFFFFFFFF, also when `neighbors` has a 64-bit type, and the worst distance for the metric.
+   *
+   * `itopk_size` has no part in this search. The number of walks per query is planned for the least
+   * time of a launch with `max_queries` queries on the GPU of the search, from what the device
+   * reports of itself. When several threads search on the same GPU at the same time with few
+   * queries each, it can help to set `max_queries` to the number of queries of all of them. A
+   * `search_width` above 1 sets the number of walks: with fewer walks the rows are nearer to the
+   * query, and a call with few queries takes longer. A given `max_iterations` ends every walk after
+   * that many steps.
+   *
+   * Instead of a top-K search: for large K with CUVS_CAGRA_FILTER_PASSING_TWO_HOP, if the caller
+   * can take unordered candidates, consider `min_k` at 10 to 30 times K. It avoids the top-K
+   * selection and can be faster at similar or better recall. Measure how many of the exact top K
+   * are in the returned rows on your own index.
+   *
+   * With `algo` = AUTO, the search takes the way that it estimates to be faster: walks over the
+   * graph, or a scan of all rows that pass the filter by matrix products. A scan returns the
+   * nearest rows, in a time that grows much less with `min_k`. Of many rows, it can miss some of
+   * those that are farthest from the query. It is the faster way when many queries ask for more
+   * than a few percent of the rows that pass. The estimate needs the fraction of rows that pass. A
+   * given `filtering_rate` tells it: the search then counts these rows, and waits for the result,
+   * only if it expects to scan. Without one, it does so unless it expects to walk for less than
+   * about 0.1 ms. To tell, it expects that the `expected_pass_rate` of the index passes or, if the
+   * index has none, every row.
+   *
+   * It always walks with `algo` = MULTI_CTA, with a `search_width` above 1, with a given
+   * `max_iterations`, with `query_bitsets` or `traversal` codes, with a filter other than a BITSET,
+   * on compressed rows, with a metric other than L2Expanded, InnerProduct and CosineExpanded, and
+   * on a GPU that does not report its memory bandwidth, unless the queries want every row that
+   * passes. With L2Expanded, set `algo` to MULTI_CTA or subtract the mean from rows and queries if
+   * the rows are about 100 times farther from the origin than from each other: a scan computes
+   * their distances from norms and products, which is less exact then.
+   *
+   * Only cuvsCagraSearch supports it, with `algo` = AUTO or MULTI_CTA and, for a search with a
+   * filter, with CUVS_CAGRA_FILTER_PASSING_TWO_HOP. Every other search fails when `min_k` is not 0.
+   * cuvsCagraSearchParamsCreate leaves `algo` at SINGLE_CTA and `filter_expansion` at
+   * CUVS_CAGRA_FILTER_SCORE_ALL: set `algo` to MULTI_CTA or AUTO, and for a search with a filter
+   * also `filter_expansion`.
+   *
+   * A program that makes a cuvsCagraSearchParams without cuvsCagraSearchParamsCreate must be
+   * compiled with this header and must zero the struct before it sets the fields.
+   *
+   * See cuvs::neighbors::cagra::search_params::min_k for the details.
+   */
+  uint32_t min_k;
 };
 
 typedef struct cuvsCagraSearchParams* cuvsCagraSearchParams_t;
@@ -781,6 +883,9 @@ typedef struct cuvsCagraSearchParams* cuvsCagraSearchParams_t;
 
 /** @brief Defined when cuvsCagraSearchParams has `two_hop_low_latency`. */
 #define CUVS_CAGRA_HAS_TWO_HOP_LOW_LATENCY 1
+
+/** @brief Defined when cuvsCagraSearchParams has `min_k`. */
+#define CUVS_CAGRA_HAS_MIN_K 1
 
 /** `two_hop_bridges` value with which CUVS_CAGRA_FILTER_PASSING_TWO_HOP follows every bridge. */
 #define CUVS_CAGRA_TWO_HOP_EVERY_BRIDGE 0xFFFFFFFFu
@@ -915,6 +1020,22 @@ CUVS_EXPORT cuvsError_t cuvsCagraIndexGetSize(cuvsCagraIndex_t index, int64_t* s
  * @return cuvsError_t
  */
 CUVS_EXPORT cuvsError_t cuvsCagraIndexGetGraphDegree(cuvsCagraIndex_t index, int64_t* graph_degree);
+
+/**
+ * @brief Get the expected pass rate of the CAGRA index
+ *
+ * This is the `expected_pass_rate` of the cuvsCagraIndexParams that the index was built or merged
+ * with. An index that was merged without one has the lowest rate of the input indices, if all of
+ * them have one. The index keeps it when a dataset is attached, when it is extended, and in its
+ * file.
+ *
+ * @param[in] index CAGRA index
+ * @param[out] expected_pass_rate return the fraction of the rows that the filters are expected to
+ *                                pass, or 0 if it was not given
+ * @return cuvsError_t
+ */
+CUVS_EXPORT cuvsError_t cuvsCagraIndexGetExpectedPassRate(cuvsCagraIndex_t index,
+                                                          float* expected_pass_rate);
 
 /**
  * @brief Returns a view of the CAGRA dataset
@@ -1368,6 +1489,11 @@ CUVS_EXPORT cuvsError_t cuvsCagraIndexFromArgs(cuvsResources_t res,
  *      d. `kDLUInt` with `bits = 8`
  *
  * The resulting output index will have the same data type as the input indices.
+ *
+ * With an `expected_pass_rate` in `params`, the degrees are chosen as for cuvsCagraBuild. Without
+ * one, but with one in every input index, the lowest of these counts as given, and a `graph_degree`
+ * of 64 becomes the graph degree of the input indices if that is the same for all of them. The
+ * merged index keeps the rate.
  *
  * Example:
  * @code{.c}

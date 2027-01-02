@@ -235,7 +235,16 @@ static void merge_indices_for_layout(
 
     auto owner      = std::make_unique<host_owner_t>(std::move(matrix));
     auto view       = std::as_const(*owner).view();
-    auto merged_idx = cuvs::neighbors::cagra::build(*res_ptr, params_cpp, view);
+    // As in merge(): the degrees for the pass rate are chosen here, build() does not see the
+    // inputs.
+    std::vector<std::pair<float, std::size_t>> parts;
+    for (auto const* index : index_ptrs) {
+      parts.emplace_back(index->expected_pass_rate(), index->graph_degree());
+    }
+    auto build_params     = cuvs::neighbors::cagra::detail::params_for_merge(params_cpp, parts);
+    float const pass_rate = std::exchange(build_params.expected_pass_rate, 0.0f);
+    auto merged_idx       = cuvs::neighbors::cagra::build(*res_ptr, build_params, view);
+    merged_idx.update_expected_pass_rate(pass_rate);
     auto* holder =
       new cuvs_cagra_c_api_index_lifetime_holder<T, host_view_t>{std::move(merged_idx)};
     bind_index_lifetime_holder_to_C_index<T, host_view_t>(
@@ -964,8 +973,13 @@ void _search(cuvsResources_t res,
         using filter_mdspan_type = raft::device_vector_view<std::uint32_t, int64_t, raft::row_major>;
         auto removed_indices_tensor = reinterpret_cast<DLManagedTensor*>(filter.addr);
         auto removed_indices = cuvs::core::from_dlpack<filter_mdspan_type>(removed_indices_tensor);
-        cuvs::core::bitset_view<std::uint32_t, int64_t> removed_indices_bitset(
-          removed_indices, idx.dataset().n_rows());
+        // The source indices of an index can be larger than its number of rows. A search with min_k
+        // that scans passes only rows whose bit is in the view, so the view has all of the bits.
+        int64_t const num_bits = search_params.min_k > 0 && idx.source_indices().has_value()
+                                   ? removed_indices.extent(0) * 32
+                                   : static_cast<int64_t>(idx.dataset().n_rows());
+        cuvs::core::bitset_view<std::uint32_t, int64_t> removed_indices_bitset(removed_indices,
+                                                                               num_bits);
         auto bitset_filter_obj = cuvs::neighbors::filtering::bitset_filter(removed_indices_bitset);
         cuvs::neighbors::cagra::search(*res_ptr,
                                        search_params,
@@ -1323,6 +1337,7 @@ void _merge(cuvsResources_t res,
   params_cpp.graph_degree = params.graph_degree;
   params_cpp.variable_graph_degree_fraction = params.variable_graph_degree_fraction;
   params_cpp.guarantee_connectivity         = params.guarantee_connectivity;
+  params_cpp.expected_pass_rate             = params.expected_pass_rate;
 
   int64_t total_size = 0;
   int64_t dim        = 0;
@@ -1431,6 +1446,7 @@ static void _populate_cagra_index_params_from_cpp(cuvsCagraIndexParams_t c_param
   c_params->graph_degree = cpp_params.graph_degree;
   c_params->variable_graph_degree_fraction = cpp_params.variable_graph_degree_fraction;
   c_params->guarantee_connectivity         = cpp_params.guarantee_connectivity;
+  c_params->expected_pass_rate             = cpp_params.expected_pass_rate;
 
   // Set build algo and parameters based on the variant
   if (std::holds_alternative<cuvs::neighbors::cagra::graph_build_params::nn_descent_params>(
@@ -1476,6 +1492,7 @@ void convert_c_index_params(cuvsCagraIndexParams params,
   out->graph_degree              = params.graph_degree;
   out->variable_graph_degree_fraction = params.variable_graph_degree_fraction;
   out->guarantee_connectivity         = params.guarantee_connectivity;
+  out->expected_pass_rate             = params.expected_pass_rate;
   _set_graph_build_params(out->graph_build_params, params, params.build_algo, n_rows, dim);
 
 }
@@ -1514,6 +1531,7 @@ void convert_c_search_params(cuvsCagraSearchParams params,
   out->two_hop_bridges      = params.two_hop_bridges;
   out->two_hop_stone_gate   = params.two_hop_stone_gate;
   out->two_hop_low_latency  = params.two_hop_low_latency;
+  out->min_k                = params.min_k;
 }
 
 void* cagra_c_api_index_ptr(cuvsCagraIndex const* idx)
@@ -1578,6 +1596,19 @@ extern "C" cuvsError_t cuvsCagraIndexGetGraphDegree(cuvsCagraIndex_t index, int6
       "cuvsCagraIndexGetGraphDegree: null index handle",
       "cuvsCagraIndexGetGraphDegree: host indices are allowed",
       [&](auto& idx) { *graph_degree = idx.graph_degree(); });
+  });
+}
+
+extern "C" cuvsError_t cuvsCagraIndexGetExpectedPassRate(cuvsCagraIndex_t index,
+                                                         float* expected_pass_rate)
+{
+  return cuvs::core::translate_exceptions([=] {
+    auto* box = reinterpret_cast<sg_cagra_c_api_index_box*>(index->addr);
+    with_index_by_layout<float, uint32_t, true>(
+      box,
+      "cuvsCagraIndexGetExpectedPassRate: null index handle",
+      "cuvsCagraIndexGetExpectedPassRate: host indices are allowed",
+      [&](auto& idx) { *expected_pass_rate = idx.expected_pass_rate(); });
   });
 }
 
@@ -2263,14 +2294,17 @@ extern "C" cuvsError_t cuvsCagraMergeWithParams(cuvsResources_t res,
 extern "C" cuvsError_t cuvsCagraIndexParamsCreate(cuvsCagraIndexParams_t* params)
 {
   return cuvs::core::translate_exceptions([=] {
-    *params                       = new cuvsCagraIndexParams{.metric                    = L2Expanded,
-                                                             .intermediate_graph_degree = 128,
-                                                             .graph_degree              = 64,
-                                                             .build_algo                = IVF_PQ,
-                                                             .nn_descent_niter          = 20,
-                                                             .graph_build_params        = nullptr,
-                                                             .variable_graph_degree_fraction = 1.0,
-                                                             .guarantee_connectivity         = false};
+    *params = new cuvsCagraIndexParams{
+      .metric                         = L2Expanded,
+      .intermediate_graph_degree      = 128,
+      .graph_degree                   = 64,
+      .build_algo                     = IVF_PQ,
+      .nn_descent_niter               = 20,
+      .graph_build_params             = nullptr,
+      .variable_graph_degree_fraction = 1.0,
+      .guarantee_connectivity         = false,
+      .expected_pass_rate             = 0.0f,
+    };
     (*params)->graph_build_params = new cuvsIvfPqParams{nullptr, nullptr, 1};
   });
 }
@@ -2449,6 +2483,7 @@ extern "C" cuvsError_t cuvsCagraSearchParamsCreate(cuvsCagraSearchParams_t* para
       .two_hop_bridges         = 0,
       .two_hop_stone_gate      = 0.0f,
       .two_hop_low_latency     = false,
+      .min_k                   = 0,
     };
   });
 }

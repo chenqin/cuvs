@@ -10,6 +10,7 @@
 #include "detail/ann_utils.cuh"
 #include "detail/cagra/add_nodes.cuh"
 #include "detail/cagra/cagra_build.cuh"
+#include "detail/cagra/cagra_helpers.hpp"
 #include "detail/cagra/cagra_merge.cuh"
 #include "detail/cagra/cagra_search.cuh"
 #include "detail/cagra/filter_expansion_choice.cuh"
@@ -296,6 +297,9 @@ void optimize(
  *
  * Host-backed indexes cannot be searched; call the type-changing `update_dataset` with a
  * device-padded dataset to get a search-ready device index.
+ *
+ * With `index_params.expected_pass_rate` the library chooses the degrees that still have their
+ * default values, and the index remembers the rate.
  */
 template <typename DatasetViewT>
   requires(!cuvs::neighbors::is_empty_dataset_view_v<DatasetViewT> &&
@@ -307,6 +311,15 @@ auto build(raft::resources const& res, const index_params& params, DatasetViewT 
   using index_type = cuvs::neighbors::cagra::cagra_index_t<DatasetViewT>;
   using T          = typename index_type::value_type;
   using IdxT       = uint32_t;
+
+  if (params.expected_pass_rate != 0.0f) {
+    // Below, every kind of dataset and every graph build algorithm takes plain degrees.
+    auto params_copy               = detail::with_degrees_for_pass_rate(params);
+    params_copy.expected_pass_rate = 0.0f;
+    auto idx = cuvs::neighbors::cagra::build<DatasetViewT>(res, params_copy, dataset);
+    idx.update_expected_pass_rate(params.expected_pass_rate);
+    return idx;
+  }
 
   // Dense paths build the graph and optionally attach the input dataset view. Host indexes remain
   // non-searchable until the type-changing update_dataset(...) supplies a device-padded dataset.
@@ -480,7 +493,8 @@ inline void resolve_filtered_search_algo(search_params& params)
 {
   const bool two_hop = params.filter_expansion == filter_expansion_mode::PASSING_TWO_HOP;
   if (params.query_bitsets != nullptr || two_hop) {
-    if (params.algo == search_algo::AUTO && !params.persistent) {
+    // With min_k, search_main() chooses between MULTI_CTA and an exact scan.
+    if (params.algo == search_algo::AUTO && !params.persistent && params.min_k == 0) {
       params.algo = search_algo::MULTI_CTA;
       RAFT_LOG_DEBUG("Auto strategy: %s set, selecting multi-cta",
                      params.query_bitsets != nullptr ? "query_bitsets" : "PASSING_TWO_HOP");
@@ -507,6 +521,15 @@ void search(raft::resources const& res,
             raft::device_matrix_view<float, int64_t, raft::row_major> distances,
             const cuvs::neighbors::filtering::base_filter& sample_filter_ref)
 {
+  if (params.min_k > 0 && params.filter_expansion == filter_expansion_mode::AUTO) {
+    // A filtered search with min_k needs PASSING_TWO_HOP, so AUTO has nothing to choose. A search
+    // without a filter is planned as SCORE_ALL below, whatever this value.
+    search_params params_copy    = params;
+    params_copy.filter_expansion = filter_expansion_mode::PASSING_TWO_HOP;
+    return cagra::search<T, IdxT, DatasetViewT, OutputIdxT>(
+      res, params_copy, idx, queries, neighbors, distances, sample_filter_ref);
+  }
+
   try {
     using none_filter_type    = cuvs::neighbors::filtering::none_sample_filter;
     auto& sample_filter       = dynamic_cast<const none_filter_type&>(sample_filter_ref);
@@ -551,8 +574,8 @@ void search(raft::resources const& res,
         // PASSING_TWO_HOP does not need the filtering rate (itopk_size is increased by it only
         // for SCORE_ALL), so the bits of the filter are not counted. Its automatic number of
         // bridges reads the bitset instead, or follows every bridge on an index with source
-        // indices.
-        params_copy.filtering_rate = 0.0;
+        // indices. With min_k, search_main() has to know that the rate is not given.
+        if (params_copy.min_k == 0) { params_copy.filtering_rate = 0.0; }
       } else {
         RAFT_EXPECTS(params.query_bitsets == nullptr,
                      "search_params::filtering_rate must be given when "
@@ -667,8 +690,19 @@ auto merge(raft::resources const& handle,
            const cuvs::neighbors::filtering::base_filter& row_filter)
   -> cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT>
 {
-  return cagra::detail::merge<T, IdxT, DatasetViewT>(
-    handle, params, indices, merged_dataset, merge_params, row_filter);
+  std::vector<std::pair<float, size_t>> parts;
+  for (auto const* index : indices) {
+    if (index != nullptr) {
+      parts.emplace_back(index->expected_pass_rate(), index->graph_degree());
+    }
+  }
+  auto merged_params    = detail::params_for_merge(params, parts);
+  float const pass_rate = std::exchange(merged_params.expected_pass_rate, 0.0f);
+
+  auto merged = cagra::detail::merge<T, IdxT, DatasetViewT>(
+    handle, merged_params, indices, merged_dataset, merge_params, row_filter);
+  merged.update_expected_pass_rate(pass_rate);
+  return merged;
 }
 
 template <typename T, typename IdxT = uint32_t, typename OutputIdxT = uint32_t>

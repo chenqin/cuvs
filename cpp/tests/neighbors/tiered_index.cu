@@ -295,6 +295,14 @@ TEST(TieredIndexCagra, RejectsQueryBitsets)
   search_params.select_topk = true;
   EXPECT_NO_THROW(
     search(res, search_params, padded_index, queries, neighbors.view(), distances.view()));
+
+  // A search with min_k returns rows in no order, so the tiers could not be merged either.
+  search_params.min_k = k;
+  EXPECT_THROW(search(res, search_params, index, queries, neighbors.view(), distances.view()),
+               raft::logic_error);
+  EXPECT_THROW(
+    search(res, search_params, padded_index, queries, neighbors.view(), distances.view()),
+    raft::logic_error);
 }
 
 // The codes of search_params::traversal would only apply to the CAGRA tier, and the index holds

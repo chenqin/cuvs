@@ -218,6 +218,24 @@ cdef class IndexParams:
         Parameters for ACE algorithm. If provided, it will be used for
         building the graph with ACE partitioning.
     refinement_rate: float, default = 1.0
+    expected_pass_rate: float, default = 0.0
+        The fraction of the rows that the filters of later searches are
+        expected to pass, in (0, 1]. 0 means that it is not given. Set it for
+        an index that serves candidate generation with filters (min_k of
+        SearchParams): the graph degree that serves these searches best
+        depends on how many rows pass the filter.
+
+        With a value above 0, the build chooses the degrees that still have
+        their default values: a graph_degree of 64 is replaced by 32 for a rate
+        of at least 0.03 and by 48 for one of at least 0.01, and an
+        intermediate_graph_degree of 128 by twice the chosen degree, unless
+        graph_degree has another value. Any other degree is used as it is. A 64
+        or 128 that is given explicitly is replaced too, because it cannot be
+        told from the default. The properties of this object keep the given
+        values; the chosen degree is the graph_degree of the index.
+
+        The index keeps the rate, also in its file. It supports every other
+        filter and search too, but its degree is not chosen for them.
 
     """
 
@@ -240,7 +258,8 @@ cdef class IndexParams:
                  ivf_pq_build_params: ivf_pq.IndexParams = None,
                  ivf_pq_search_params: ivf_pq.SearchParams = None,
                  ace_params: AceParams = None,
-                 refinement_rate: float = 1.0):
+                 refinement_rate: float = 1.0,
+                 expected_pass_rate=0.0):
         # Declare cdef variables at the top of the function
         cdef cuvsIvfPqParams_t ivf_pq_params_ptr
         cdef cuvsAceParams_t new_ace_params
@@ -261,6 +280,7 @@ cdef class IndexParams:
             raise ValueError(f"Unknown build_algo '{build_algo}'")
 
         self.params.nn_descent_niter = nn_descent_niter
+        self.params.expected_pass_rate = expected_pass_rate
 
         # Handle graph build params based on build algorithm
         if build_algo == "ace":
@@ -349,6 +369,10 @@ cdef class IndexParams:
             # For ACE and other algorithms, refinement_rate doesn't apply
             return 1.0
 
+    @property
+    def expected_pass_rate(self):
+        return self.params.expected_pass_rate
+
 
 cdef class Index:
     def __cinit__(self):
@@ -379,6 +403,16 @@ cdef class Index:
         cdef int64_t degree
         check_cuvs(cuvsCagraIndexGetGraphDegree(self.index, &degree))
         return degree
+
+    @property
+    def expected_pass_rate(self):
+        """
+        The expected_pass_rate of the IndexParams that the index was built
+        with, or 0.0 if it was not given.
+        """
+        cdef float rate
+        check_cuvs(cuvsCagraIndexGetExpectedPassRate(self.index, &rate))
+        return rate
 
     def __len__(self):
         cdef int64_t size
@@ -696,9 +730,12 @@ cdef class SearchParams:
         when possible. For a bitset filter, each search call then counts
         the bits of the bitset and waits for the result, unless
         filter_expansion is "passing_two_hop", which does not compute the
-        rate. "passing_two_hop" uses a rate given here only on an index
-        with source indices, where its automatic two_hop_bridges takes the
-        number of bridges from it.
+        rate. "passing_two_hop" uses a rate given here on an index with
+        source indices, where its automatic two_hop_bridges takes the
+        number of bridges from it. And a search with min_k and the
+        algorithm "auto" takes the rate for its choice between walks and a
+        scan. If it is not given, the search may count the rows that pass
+        the filter (see min_k).
     filter_expansion: str, default = "score_all"
         String denoting how a filtered search traverses the graph.
         Valid values for filter_expansion: ["score_all",
@@ -726,7 +763,8 @@ cdef class SearchParams:
               nodes that pass the filter, each the nearest of up to
               num_random_samplings such nodes. itopk_size is not increased
               according to filtering_rate, and the filtering rate of a bitset
-              filter is not computed.
+              filter is not computed, except with min_k and the algorithm
+              "auto".
 
         passing_two_hop is intended for filters that pass a small fraction
         of the dataset, where score_all computes most distances for nodes
@@ -744,8 +782,9 @@ cdef class SearchParams:
 
         passing_two_hop is implemented by both the multi_cta and single_cta
         algorithms (including persistent search). It selects multi_cta when
-        algo is "auto", unless persistent is set. multi_kernel ignores it and
-        logs a warning. The value has no effect on a search without a filter.
+        algo is "auto", unless persistent is set, or a scan with min_k.
+        multi_kernel ignores it and logs a warning. The value has no effect on
+        a search without a filter.
 
     query_bitsets: int or CUDA array interface compliant array, optional
         Per-query filter bitsets for multi_cta search. Either the device
@@ -869,6 +908,74 @@ cdef class SearchParams:
         single-query calls in flight at the same time, compare both values, or
         set max_queries to the number of queries in flight.
 
+    min_k: int, default = 0
+        Candidate generation: a query returns at least min_k rows near it, in
+        any order, instead of the k nearest rows found. This is for a caller
+        that scores the rows again, or selects from them by something else, and
+        has a use for hundreds to a million of them. 0 is off.
+
+        With a value above 0, the thread blocks of the search are walks over
+        the graph that write every row that they score near the query straight
+        to the output. No top-k selection follows, and the query ends when its
+        walks have written min_k rows. The k of search() is the number of
+        result columns: the most rows that a query returns. It must be at least
+        min_k. Neither has a fixed upper limit, unlike the 1,024 neighbors of a
+        top-k search with multi_cta. What bounds them in practice is the memory
+        of the output (8 bytes per column and query), the number of rows that
+        pass the filter, and the 32 bits of min_k. The largest measured value
+        is 1,000,000 rows per query.
+
+        The rows of a query are unique, all pass the filter, and are in no
+        particular order. They are near the query, but those of walks are not
+        the min_k nearest rows: a larger min_k holds more of the nearest rows.
+        A query has fewer than min_k rows only if the filter passes too few, if
+        its walks find no more, which can happen when min_k is close to the
+        number of rows that pass or when hardly any row passes, or if a given
+        max_iterations ends its walks before.
+        The rows are in the first columns. The columns after them are empty:
+        they hold the index 4294967295 and the worst distance for the metric.
+
+        itopk_size has no part in this search. The number of walks per query is
+        planned for the least time of a launch with max_queries queries on the
+        GPU of the search, from what the device reports of itself. When several
+        threads search on the same GPU at the same time with few queries each,
+        it can help to set max_queries to the number of queries of all of them.
+        A search_width above 1 sets the number of walks: with fewer walks the
+        rows are nearer to the query, and a call with few queries takes longer.
+        A given max_iterations ends every walk after that many steps.
+
+        Instead of a top-K search: for large K with "passing_two_hop", if the
+        caller can take unordered candidates, consider min_k at 10 to 30 times
+        K. It avoids the top-K selection and can be faster at similar or better
+        recall. Measure how many of the exact top K are in the returned rows on
+        your own index.
+
+        With the algorithm "auto", the search takes the way that it estimates
+        to be faster: walks over the graph, or a scan of all rows that pass the
+        filter by matrix products. A scan returns the nearest rows, in a time
+        that grows much less with min_k. Of many rows, it can miss some of those
+        that are farthest from the query. It is the faster way when many
+        queries ask for more than a few percent of the rows that pass. The
+        estimate needs the fraction of rows that pass. A given filtering_rate
+        tells it: the search then counts these rows, and waits for the result,
+        only if it expects to scan. Without one, it does so unless it expects to
+        walk for less than about 0.1 ms. To tell, it expects that the
+        expected_pass_rate of the index passes or, if the index has none, every
+        row.
+
+        It always walks with "multi_cta", with a search_width above 1, with a
+        given max_iterations, with query_bitsets, with a filter other than a
+        bitset, on compressed rows, and on a GPU that does not report its
+        memory bandwidth, unless the queries want every row that passes. With
+        "sqeuclidean", use "multi_cta" or subtract the mean from rows and
+        queries if the rows are about 100 times farther from the origin than
+        from each other: a scan computes their distances from norms and
+        products, which is less exact then.
+
+        Only the algorithms "auto" and "multi_cta" support it, without a filter
+        or with filter_expansion "passing_two_hop". Every other search fails
+        when min_k is not 0.
+
     """
 
     def __cinit__(self):
@@ -900,7 +1007,8 @@ cdef class SearchParams:
                  query_bitsets=None,
                  two_hop_bridges=0,
                  two_hop_stone_gate=0.0,
-                 two_hop_low_latency=False
+                 two_hop_low_latency=False,
+                 min_k=0
                  ):
         self.params.max_queries = max_queries
         self.params.itopk_size = itopk_size
@@ -951,6 +1059,7 @@ cdef class SearchParams:
         self.params.two_hop_bridges = two_hop_bridges
         self.params.two_hop_stone_gate = two_hop_stone_gate
         self.params.two_hop_low_latency = two_hop_low_latency
+        self.params.min_k = min_k
 
         if query_bitsets is not None:
             if hasattr(query_bitsets, "__cuda_array_interface__"):
@@ -974,7 +1083,8 @@ cdef class SearchParams:
                         "num_random_samplings", "rand_xor_mask",
                         "filtering_rate", "filter_expansion",
                         "query_bitsets", "two_hop_bridges",
-                        "two_hop_stone_gate", "two_hop_low_latency"]]
+                        "two_hop_stone_gate", "two_hop_low_latency",
+                        "min_k"]]
         return "SearchParams(type=CAGRA, " + (", ".join(attr_str)) + ")"
 
     def get_handle(self):
@@ -1061,6 +1171,10 @@ cdef class SearchParams:
     def two_hop_low_latency(self):
         return self.params.two_hop_low_latency
 
+    @property
+    def min_k(self):
+        return self.params.min_k
+
 
 @auto_sync_resources
 @auto_convert_output
@@ -1084,7 +1198,8 @@ def search(SearchParams search_params,
     queries : CUDA array interface compliant matrix shape (n_samples, dim)
         Supported dtype [float, int8, uint8]
     k : int
-        The number of neighbors.
+        The number of neighbors. With the min_k of search_params above 0, the
+        number of result columns: the most rows that a query returns.
     neighbors : Optional CUDA array interface compliant matrix shape
                 (n_queries, k), dtype int64_t. If supplied, neighbor
                 indices will be written here in-place. (default None)

@@ -1129,6 +1129,7 @@ pub struct cuvsCagraIndexParams {
     pub graph_build_params: *mut ::std::os::raw::c_void,
     pub variable_graph_degree_fraction: f64,
     pub guarantee_connectivity: bool,
+    pub expected_pass_rate: f32,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -1150,6 +1151,8 @@ const _: () = {
         [::std::mem::offset_of!(cuvsCagraIndexParams, variable_graph_degree_fraction) - 48usize];
     ["Offset of field: cuvsCagraIndexParams::guarantee_connectivity"]
         [::std::mem::offset_of!(cuvsCagraIndexParams, guarantee_connectivity) - 56usize];
+    ["Offset of field: cuvsCagraIndexParams::expected_pass_rate"]
+        [::std::mem::offset_of!(cuvsCagraIndexParams, expected_pass_rate) - 60usize];
 };
 pub type cuvsCagraIndexParams_t = *mut cuvsCagraIndexParams;
 unsafe extern "C" {
@@ -1276,6 +1279,7 @@ pub struct cuvsCagraSearchParams {
     pub two_hop_bridges: u32,
     pub two_hop_stone_gate: f32,
     pub two_hop_low_latency: bool,
+    pub min_k: u32,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -1340,6 +1344,8 @@ const _: () = {
         [::std::mem::offset_of!(cuvsCagraSearchParams, two_hop_stone_gate) - 180usize];
     ["Offset of field: cuvsCagraSearchParams::two_hop_low_latency"]
         [::std::mem::offset_of!(cuvsCagraSearchParams, two_hop_low_latency) - 184usize];
+    ["Offset of field: cuvsCagraSearchParams::min_k"]
+        [::std::mem::offset_of!(cuvsCagraSearchParams, min_k) - 188usize];
 };
 pub type cuvsCagraSearchParams_t = *mut cuvsCagraSearchParams;
 unsafe extern "C" {
@@ -1406,6 +1412,13 @@ unsafe extern "C" {
     pub fn cuvsCagraIndexGetGraphDegree(
         index: cuvsCagraIndex_t,
         graph_degree: *mut i64,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
+    pub fn cuvsCagraIndexGetExpectedPassRate(
+        index: cuvsCagraIndex_t,
+        expected_pass_rate: *mut f32,
     ) -> cuvsError_t;
 }
 unsafe extern "C" {

@@ -1,9 +1,15 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+ * Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
  */
 #include <cuvs/neighbors/cagra.h>
 #include <cuvs/neighbors/cagra.hpp>
+
+#include <cstddef>
+#include <utility>
+#include <vector>
 
 namespace cuvs::neighbors::cagra {
 /// Converts a cuvsCagraIndexParams struct (c) to a cagra::index_params (C++) struct
@@ -41,5 +47,8 @@ int64_t merged_dataset_size(
   raft::resources const& res,
   std::vector<cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT>*> const& indices,
   cuvs::neighbors::filtering::base_filter const& row_filter);
+
+index_params params_for_merge(index_params params,
+                              std::vector<std::pair<float, std::size_t>> const& rates_and_degrees);
 }  // namespace detail
 }  // namespace cuvs::neighbors::cagra

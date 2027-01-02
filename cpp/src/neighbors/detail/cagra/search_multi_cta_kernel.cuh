@@ -1,11 +1,14 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+ * Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
  */
 #pragma once
 
 #include <neighbors/detail/cagra/compute_distance-ext.cuh>
 #include <neighbors/detail/cagra/multi_partition_desc.hpp>
+#include <neighbors/detail/cagra/search_multi_cta_min_k.hpp>
 
 #include <cuvs/neighbors/cagra.hpp>
 
@@ -38,6 +41,31 @@ void select_and_run(const dataset_descriptor_host<DataT, IndexT, DistanceT>& dat
                     uint32_t num_seeds,
                     SampleFilterT sample_filter,
                     cudaStream_t stream);
+
+/**
+ * Launches the walks of a search with search_params::min_k (see search_min_k_jit), which write
+ * their rows to `indices_ptr` and `distances_ptr`. Sets the offset of the queries in `params`.
+ */
+template <typename DataT,
+          typename IndexT,
+          typename DistanceT,
+          typename SourceIndexT,
+          typename SampleFilterT>
+void select_and_run_min_k(const dataset_descriptor_host<DataT, IndexT, DistanceT>& dataset_desc,
+                          raft::device_matrix_view<const IndexT, int64_t, raft::row_major> graph,
+                          const SourceIndexT* source_indices_ptr,
+                          IndexT* indices_ptr,       // [num_queries, params.num_columns]
+                          DistanceT* distances_ptr,  // [num_queries, params.num_columns]
+                          const DataT* queries_ptr,  // [num_queries, dataset_dim]
+                          uint32_t num_queries,
+                          uint32_t* num_executed_iterations,  // [num_queries]
+                          const search_params& ps,
+                          min_k_kernel_params params,
+                          const min_k_plan& plan,
+                          uint32_t smem_size,
+                          uint32_t* query_memory_ptr,  // [num_queries, min_k_query_words()]
+                          SampleFilterT sample_filter,
+                          cudaStream_t stream);
 
 /**
  * Multi-partition launcher. Drives `search_kernel_mp` with a 3D grid

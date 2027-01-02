@@ -6,6 +6,7 @@
  */
 
 #include "test_utils.cuh"
+#include "../../../cpp/src/neighbors/detail/cagra/pass_rate_degree.hpp"
 #include "../../src/core/interop.hpp"
 #include <array>
 #include <cstddef>
@@ -21,8 +22,10 @@
 #include <limits>
 #include <cstring>
 #include <cuvs/neighbors/cagra.h>
+#include <cuvs/neighbors/cagra.hpp>
 #include <cuvs/neighbors/hnsw.h>
 #include <random>
+#include <set>
 #include <string>
 #include <type_traits>
 #include <unistd.h>
@@ -33,6 +36,8 @@
 
 #include <raft/core/device_mdarray.hpp>
 #include <raft/core/device_mdspan.hpp>
+#include <raft/core/device_resources.hpp>
+#include <raft/core/host_mdspan.hpp>
 #include <raft/core/math.hpp>
 #include <raft/core/mdspan.hpp>
 #include <raft/core/operators.hpp>
@@ -65,6 +70,21 @@ auto make_device_vector_tensor(T* data, int64_t size) -> DLManagedTensor
 void free_tensor(DLManagedTensor& tensor)
 {
   if (tensor.deleter != nullptr) { tensor.deleter(&tensor); }
+}
+
+auto graph_degree_of(cuvsCagraIndex_t index) -> int64_t
+{
+  int64_t degree = -1;
+  EXPECT_EQ(cuvsCagraIndexGetGraphDegree(index, &degree), CUVS_SUCCESS) << cuvsGetLastErrorText();
+  return degree;
+}
+
+auto expected_pass_rate_of(cuvsCagraIndex_t index) -> float
+{
+  float rate = -1.0f;
+  EXPECT_EQ(cuvsCagraIndexGetExpectedPassRate(index, &rate), CUVS_SUCCESS)
+    << cuvsGetLastErrorText();
+  return rate;
 }
 
 void set_small_dataset_build_params(cuvsCagraIndexParams_t params)
@@ -1275,7 +1295,8 @@ TEST(CagraC, TwoHopBridgesReachTheSearch)
 // without them (-1, never), each repeatably, and a gate that is not a number is rejected. A uniform
 // 1% filter gives a parent node about 0.3 passing neighbors, so the gate of 4 is open in nearly
 // every step. Stones need the nearest bridges, which two_hop_bridges = 8 selects: at this pass rate
-// the automatic number follows every bridge. two_hop_low_latency is checked on the same index.
+// the automatic number follows every bridge. two_hop_low_latency and min_k are checked on the same
+// index.
 TEST(CagraC, TwoHopStoneGateReachesTheSearch)
 {
   cuvsResources_t res;
@@ -1354,6 +1375,7 @@ TEST(CagraC, TwoHopStoneGateReachesTheSearch)
   cuvsCagraSearchParamsCreate(&search_params);
   EXPECT_EQ(search_params->two_hop_stone_gate, 0.0f);
   EXPECT_FALSE(search_params->two_hop_low_latency);
+  EXPECT_EQ(search_params->min_k, 0u);
   search_params->algo             = MULTI_CTA;
   search_params->filter_expansion = CUVS_CAGRA_FILTER_PASSING_TWO_HOP;
   search_params->itopk_size       = 32;
@@ -1396,6 +1418,48 @@ TEST(CagraC, TwoHopStoneGateReachesTheSearch)
     EXPECT_TRUE(row == 0xffffffffu || (row < n_rows && ((words[row / 32] >> (row % 32)) & 1u)))
       << "returned row " << row;
   }
+  search_params->two_hop_low_latency = false;
+  search_params->max_queries         = 0;
+
+  // min_k reaches the search: the 200 columns of a query hold at least 100 unique rows that pass
+  // the filter, and then the empty columns. A min_k above the number of columns is rejected. Every
+  // 20th row passes from here on, since the first filter passes only about 100 rows.
+  words.assign(words.size(), 0u);
+  for (int64_t i = 0; i < n_rows; i += 20) {
+    words[i / 32] |= 1u << (i % 32);
+  }
+  raft::copy(filter_d.data(), words.data(), words.size(), stream);
+  constexpr int64_t n_columns = 200, least = 100;
+  rmm::device_uvector<uint32_t> wide_neighbors_d(n_queries * n_columns, stream);
+  rmm::device_uvector<float> wide_distances_d(n_queries * n_columns, stream);
+  auto wide_neighbors = make_device_matrix_tensor(wide_neighbors_d.data(), n_queries, n_columns);
+  auto wide_distances = make_device_matrix_tensor(wide_distances_d.data(), n_queries, n_columns);
+  auto run_min_k      = [&](uint32_t min_k) {
+    search_params->min_k = min_k;
+    return cuvsCagraSearch(
+      res, search_params, index, &queries_tensor, &wide_neighbors, &wide_distances, prefilter);
+  };
+  EXPECT_NE(run_min_k(n_columns + 1), CUVS_SUCCESS);
+  ASSERT_EQ(run_min_k(least), CUVS_SUCCESS) << cuvsGetLastErrorText();
+  std::vector<uint32_t> wide(n_queries * n_columns);
+  raft::copy(wide.data(), wide_neighbors_d.data(), wide.size(), stream);
+  cuvsStreamSync(res);
+  for (int64_t q = 0; q < n_queries; q++) {
+    std::set<uint32_t> found;
+    int64_t n_found = 0;
+    for (int64_t j = 0; j < n_columns; j++) {
+      const uint32_t row = wide[q * n_columns + j];
+      if (row == 0xffffffffu) { continue; }
+      EXPECT_EQ(n_found, j) << "query " << q << " has an empty column before a row";
+      n_found++;
+      found.insert(row);
+      EXPECT_TRUE(row < n_rows && ((words[row / 32] >> (row % 32)) & 1u)) << "returned row " << row;
+    }
+    EXPECT_EQ(static_cast<int64_t>(found.size()), n_found) << "query " << q;
+    EXPECT_GE(n_found, least) << "query " << q;
+  }
+  free_tensor(wide_neighbors);
+  free_tensor(wide_distances);
 
   free_tensor(queries_tensor);
   free_tensor(neighbors_tensor);
@@ -2223,6 +2287,288 @@ TEST(CagraC, ExplicitSerializationSemantics) {
   std::filesystem::remove(bad_dtype_path);
   std::filesystem::remove(sentinel_path);
   std::filesystem::remove(bad_kind_path);
+}
+
+// With an expected_pass_rate the build chooses the degrees that are at their defaults and keeps the
+// others. The index keeps the rate when a dataset is attached, and so do its files.
+TEST(CagraC, ExpectedPassRate)
+{
+  using cuvs::neighbors::cagra::detail::graph_degree_for_pass_rate;
+  cuvsResources_t res;
+  ASSERT_EQ(cuvsResourcesCreate(&res), CUVS_SUCCESS);
+
+  constexpr int64_t n_rows = 1000, dim = 8;
+  std::mt19937 gen(1234);
+  std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+  std::vector<float> rows(n_rows * dim);
+  for (auto& x : rows) {
+    x = uniform(gen);
+  }
+  int64_t shape[2] = {n_rows, dim};
+  DLManagedTensor tensor{};
+  tensor.dl_tensor.data               = rows.data();
+  tensor.dl_tensor.device.device_type = kDLCPU;
+  tensor.dl_tensor.ndim               = 2;
+  tensor.dl_tensor.dtype              = {kDLFloat, 32, 1};
+  tensor.dl_tensor.shape              = shape;
+  cuvsDataset_t host_view;
+  ASSERT_EQ(cuvsDatasetMakeStandardView(res, &tensor, &host_view), CUVS_SUCCESS);
+
+  cuvsCagraIndexParams_t params;
+  ASSERT_EQ(cuvsCagraIndexParamsCreate(&params), CUVS_SUCCESS);
+  EXPECT_EQ(params->expected_pass_rate, 0.0f);
+  const size_t default_degree = params->graph_degree;
+  set_small_dataset_build_params(params);
+
+  cuvsCagraIndex_t index;
+  ASSERT_EQ(cuvsCagraIndexCreate(&index), CUVS_SUCCESS);
+  auto build = [&](float rate, size_t graph_degree) {
+    params->expected_pass_rate = rate;
+    params->graph_degree       = graph_degree;
+    return cuvsCagraBuild(res, params, host_view, index);
+  };
+  auto const prefix     = "/tmp/cuvs-cagra-pass-rate-" + std::to_string(getpid());
+  auto const full_path  = prefix + "-full.bin";
+  auto const graph_path = prefix + "-graph.bin";
+  cuvsCagraIndex_t loaded;
+  ASSERT_EQ(cuvsCagraIndexCreate(&loaded), CUVS_SUCCESS);
+  auto expect_rate_in_files = [&](float rate) {
+    ASSERT_EQ(cuvsCagraSerializeGraphAndDataset(res, full_path.c_str(), index), CUVS_SUCCESS);
+    ASSERT_EQ(cuvsCagraSerializeGraph(res, graph_path.c_str(), index), CUVS_SUCCESS);
+    cuvsDataset_t loaded_dataset = nullptr;
+    ASSERT_EQ(cuvsCagraDeserializeGraphAndDataset(res, full_path.c_str(), loaded, &loaded_dataset),
+              CUVS_SUCCESS)
+      << cuvsGetLastErrorText();
+    EXPECT_EQ(expected_pass_rate_of(loaded), rate);
+    // The rate follows the dataset in the file, also for a reader that skips the dataset.
+    for (auto const& path : {full_path, graph_path}) {
+      ASSERT_EQ(cuvsCagraDeserializeGraph(res, path.c_str(), loaded), CUVS_SUCCESS)
+        << cuvsGetLastErrorText();
+      EXPECT_EQ(expected_pass_rate_of(loaded), rate) << path;
+    }
+    cuvsDatasetDestroy(loaded_dataset);
+  };
+
+  // No rate: the default degree.
+  ASSERT_EQ(build(0.0f, default_degree), CUVS_SUCCESS) << cuvsGetLastErrorText();
+  EXPECT_EQ(graph_degree_of(index), static_cast<int64_t>(default_degree));
+  EXPECT_EQ(expected_pass_rate_of(index), 0.0f);
+  expect_rate_in_files(0.0f);
+
+  // A rate: the degree for it in place of the default one.
+  for (float rate : {1.0f, 0.1f, 0.001f}) {
+    ASSERT_EQ(build(rate, default_degree), CUVS_SUCCESS) << cuvsGetLastErrorText();
+    EXPECT_EQ(graph_degree_of(index), static_cast<int64_t>(graph_degree_for_pass_rate(rate)))
+      << "expected_pass_rate " << rate;
+    EXPECT_EQ(expected_pass_rate_of(index), rate);
+  }
+
+  // A rate and a degree: the given degree. The index has the rate all the same.
+  constexpr size_t given_degree = 20;
+  ASSERT_EQ(build(0.1f, given_degree), CUVS_SUCCESS) << cuvsGetLastErrorText();
+  EXPECT_EQ(graph_degree_of(index), static_cast<int64_t>(given_degree));
+  EXPECT_EQ(expected_pass_rate_of(index), 0.1f);
+  expect_rate_in_files(0.1f);
+
+  cuvsDataset_t padded_dataset;
+  ASSERT_EQ(cuvsDatasetMakePadded(res, &tensor, CUVS_DATASET_MEM_TYPE_DEVICE, &padded_dataset),
+            CUVS_SUCCESS);
+  ASSERT_EQ(cuvsCagraUpdateDataset(res, padded_dataset, index), CUVS_SUCCESS);
+  EXPECT_EQ(expected_pass_rate_of(index), 0.1f);
+  expect_rate_in_files(0.1f);
+
+  // Not a fraction of the rows: no index is built.
+  for (float rate : {-0.1f, 1.1f, std::numeric_limits<float>::quiet_NaN()}) {
+    EXPECT_EQ(build(rate, default_degree), CUVS_ERROR) << "expected_pass_rate " << rate;
+  }
+
+  cuvsCagraIndexDestroy(loaded);
+  cuvsCagraIndexDestroy(index);
+  cuvsCagraIndexParamsDestroy(params);
+  cuvsDatasetDestroy(padded_dataset);
+  cuvsDatasetDestroy(host_view);
+  cuvsResourcesDestroy(res);
+  std::filesystem::remove(full_path);
+  std::filesystem::remove(graph_path);
+}
+
+// A merged index has the expected_pass_rate of the merge params, and the degree for it. Without
+// one, it has the lowest rate of the inputs, if all have one, and the degree of the inputs.
+TEST(CagraC, MergeExpectedPassRate)
+{
+  using cuvs::neighbors::cagra::detail::graph_degree_for_pass_rate;
+  cuvsResources_t res;
+  ASSERT_EQ(cuvsResourcesCreate(&res), CUVS_SUCCESS);
+  cudaStream_t stream;
+  ASSERT_EQ(cuvsStreamGet(res, &stream), CUVS_SUCCESS);
+
+  constexpr int64_t n_rows = 1000, dim = 8;
+  std::mt19937 gen(1234);
+  std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+  std::vector<float> rows(2 * n_rows * dim);
+  for (auto& x : rows) {
+    x = uniform(gen);
+  }
+  rmm::device_uvector<float> rows_d(rows.size(), stream);
+  raft::copy(rows_d.data(), rows.data(), rows.size(), stream);
+
+  cuvsCagraIndexParams_t params;
+  ASSERT_EQ(cuvsCagraIndexParamsCreate(&params), CUVS_SUCCESS);
+  const auto default_degree = static_cast<int64_t>(params->graph_degree);
+  set_small_dataset_build_params(params);
+
+  DLManagedTensor tensors[2];
+  cuvsDataset_t views[2];
+  cuvsCagraIndex_t inputs[2];
+  for (int i = 0; i < 2; i++) {
+    tensors[i] = make_device_matrix_tensor(rows_d.data() + i * n_rows * dim, n_rows, dim);
+    ASSERT_EQ(cuvsDatasetMakeStandardView(res, &tensors[i], &views[i]), CUVS_SUCCESS);
+    ASSERT_EQ(cuvsCagraIndexCreate(&inputs[i]), CUVS_SUCCESS);
+  }
+  cuvsCagraMergeParams_t merge_params;
+  ASSERT_EQ(cuvsCagraMergeParamsCreate(&merge_params), CUVS_SUCCESS);
+  cuvsFilter no_filter{0, NO_FILTER};
+
+  // The inputs have a given degree: Fastener, which AUTO prefers, adds only a few edges per row,
+  // and so needs inputs whose degree is not far below that of the merged index.
+  constexpr int64_t input_degree = 48;
+  const int64_t degree_for_rate  = graph_degree_for_pass_rate(0.2f);
+  ASSERT_NE(degree_for_rate, input_degree);
+  struct rates {
+    float of_params, of_inputs[2], expected;
+    int64_t degree;
+  };
+  for (auto const& c : {rates{0.2f, {0.1f, 0.1f}, 0.2f, degree_for_rate},
+                        rates{0.0f, {0.1f, 0.1f}, 0.1f, input_degree},
+                        rates{0.0f, {0.1f, 0.2f}, 0.1f, input_degree},
+                        rates{0.0f, {0.1f, 0.0f}, 0.0f, default_degree}}) {
+    params->graph_degree = input_degree;
+    for (int i = 0; i < 2; i++) {
+      params->expected_pass_rate = c.of_inputs[i];
+      ASSERT_EQ(cuvsCagraBuild(res, params, views[i], inputs[i]), CUVS_SUCCESS)
+        << cuvsGetLastErrorText();
+    }
+    params->graph_degree       = default_degree;
+    params->expected_pass_rate = c.of_params;
+    for (auto algo : {CUVS_CAGRA_MERGE_AUTO, CUVS_CAGRA_MERGE_REBUILD}) {
+      merge_params->algo = algo;
+      cuvsDataset_t merged_dataset;
+      ASSERT_EQ(cuvsDatasetCreate(&merged_dataset), CUVS_SUCCESS);
+      cuvsCagraIndex_t merged;
+      ASSERT_EQ(cuvsCagraIndexCreate(&merged), CUVS_SUCCESS);
+      ASSERT_EQ(cuvsCagraMergeWithParams(
+                  res, params, merge_params, inputs, 2, no_filter, merged_dataset, merged),
+                CUVS_SUCCESS)
+        << cuvsGetLastErrorText();
+      EXPECT_EQ(expected_pass_rate_of(merged), c.expected) << "algo " << algo;
+      EXPECT_EQ(graph_degree_of(merged), c.degree) << "algo " << algo;
+      cuvsCagraIndexDestroy(merged);
+      cuvsDatasetDestroy(merged_dataset);
+    }
+  }
+
+  cuvsCagraMergeParamsDestroy(merge_params);
+  cuvsCagraIndexParamsDestroy(params);
+  for (int i = 0; i < 2; i++) {
+    cuvsCagraIndexDestroy(inputs[i]);
+    cuvsDatasetDestroy(views[i]);
+    free_tensor(tensors[i]);
+  }
+  cuvsResourcesDestroy(res);
+}
+
+// The index in a file can have source indices beyond its number of rows, and the filter a bit for
+// each of them. With as many columns as rows, a search with min_k scans: it returns every row that
+// passes.
+TEST(CagraC, MinKSourceIndicesBeyondTheRows)
+{
+  constexpr int64_t n_rows = 2000, dim = 16, degree = 16, n_queries = 32, n_columns = n_rows;
+  std::mt19937 gen(1234);
+  std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+  std::vector<float> rows(n_rows * dim);
+  for (auto& x : rows) {
+    x = uniform(gen);
+  }
+  const auto path = "/tmp/cuvs-cagra-min-k-source-" + std::to_string(getpid()) + ".bin";
+  {
+    // C has no function that sets source indices. Row i is source row 3 * i. In this graph, each
+    // row has only itself as a neighbor: a scan does not read it.
+    raft::device_resources handle;
+    auto rows_d = raft::make_device_matrix<float, int64_t>(handle, n_rows, dim);
+    raft::copy(
+      rows_d.data_handle(), rows.data(), rows.size(), raft::resource::get_cuda_stream(handle));
+    std::vector<uint32_t> graph(n_rows * degree), source(n_rows);
+    for (int64_t i = 0; i < n_rows; i++) {
+      std::fill_n(graph.begin() + i * degree, degree, static_cast<uint32_t>(i));
+      source[i] = static_cast<uint32_t>(3 * i);
+    }
+    cuvs::neighbors::cagra::device_padded_index<float, uint32_t> index(
+      handle,
+      cuvs::distance::DistanceType::L2Expanded,
+      cuvs::neighbors::make_device_padded_dataset_view(handle,
+                                                       raft::make_const_mdspan(rows_d.view())),
+      raft::make_host_matrix_view<const uint32_t, int64_t>(graph.data(), n_rows, degree));
+    index.update_source_indices(
+      handle, raft::make_host_vector_view<const uint32_t, int64_t>(source.data(), n_rows));
+    cuvs::neighbors::cagra::serialize(handle, path, index, true);
+  }
+
+  cuvsResources_t res;
+  ASSERT_EQ(cuvsResourcesCreate(&res), CUVS_SUCCESS);
+  cudaStream_t stream;
+  ASSERT_EQ(cuvsStreamGet(res, &stream), CUVS_SUCCESS);
+  cuvsCagraIndex_t index;
+  ASSERT_EQ(cuvsCagraIndexCreate(&index), CUVS_SUCCESS);
+  cuvsDataset_t loaded = nullptr;
+  ASSERT_EQ(cuvsCagraDeserializeGraphAndDataset(res, path.c_str(), index, &loaded), CUVS_SUCCESS)
+    << cuvsGetLastErrorText();
+
+  // Every second row passes.
+  std::vector<uint32_t> words((3 * n_rows + 31) / 32, 0u);
+  for (int64_t i = 0; i < n_rows; i += 2) {
+    words[3 * i / 32] |= 1u << (3 * i % 32);
+  }
+  rmm::device_uvector<uint32_t> words_d(words.size(), stream);
+  raft::copy(words_d.data(), words.data(), words.size(), stream);
+  rmm::device_uvector<float> queries_d(n_queries * dim, stream);
+  raft::copy(queries_d.data(), rows.data(), queries_d.size(), stream);
+  rmm::device_uvector<uint32_t> neighbors_d(n_queries * n_columns, stream);
+  rmm::device_uvector<float> distances_d(n_queries * n_columns, stream);
+  auto words_tensor     = make_device_vector_tensor(words_d.data(), words_d.size());
+  auto queries_tensor   = make_device_matrix_tensor(queries_d.data(), n_queries, dim);
+  auto neighbors_tensor = make_device_matrix_tensor(neighbors_d.data(), n_queries, n_columns);
+  auto distances_tensor = make_device_matrix_tensor(distances_d.data(), n_queries, n_columns);
+  cuvsCagraSearchParams_t params;
+  ASSERT_EQ(cuvsCagraSearchParamsCreate(&params), CUVS_SUCCESS);
+  params->algo             = AUTO;
+  params->filter_expansion = CUVS_CAGRA_FILTER_PASSING_TWO_HOP;
+  params->min_k            = n_columns;
+  cuvsFilter prefilter{.addr = (uintptr_t)&words_tensor, .type = BITSET};
+  ASSERT_EQ(cuvsCagraSearch(
+              res, params, index, &queries_tensor, &neighbors_tensor, &distances_tensor, prefilter),
+            CUVS_SUCCESS)
+    << cuvsGetLastErrorText();
+  std::vector<uint32_t> found(n_queries * n_columns);
+  raft::copy(found.data(), neighbors_d.data(), found.size(), stream);
+  cuvsStreamSync(res);
+  for (int64_t q = 0; q < n_queries; q++) {
+    std::set<uint32_t> ids(found.begin() + q * n_columns, found.begin() + (q + 1) * n_columns);
+    ids.erase(0xffffffffu);
+    EXPECT_EQ(ids.size(), static_cast<size_t>(n_rows / 2)) << "query " << q;
+    for (uint32_t id : ids) {
+      EXPECT_TRUE(id < 3 * n_rows && id % 6 == 0) << "query " << q << " returned row " << id;
+    }
+  }
+
+  free_tensor(words_tensor);
+  free_tensor(queries_tensor);
+  free_tensor(neighbors_tensor);
+  free_tensor(distances_tensor);
+  cuvsCagraSearchParamsDestroy(params);
+  cuvsCagraIndexDestroy(index);
+  cuvsDatasetDestroy(loaded);
+  cuvsResourcesDestroy(res);
+  std::filesystem::remove(path);
 }
 
 // Multi-partition search splits the known 4-row dataset into two contiguous 2-row partitions

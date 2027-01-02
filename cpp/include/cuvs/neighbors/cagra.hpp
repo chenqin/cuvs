@@ -99,7 +99,7 @@ inline constexpr uint32_t kTraversalInt8ConstantNorm = 1u;
  * time on filters whose passing rows are clustered. The initial random seed nodes are random nodes
  * that pass the filter, each the nearest of up to `num_random_samplings` such nodes. The search
  * does not increase `itopk_size` according to `filtering_rate`, and does not compute the filtering
- * rate of a `filtering::bitset_filter`.
+ * rate of a `filtering::bitset_filter`, except with `search_params::min_k` and `algo` = AUTO.
  *
  * `PASSING_TWO_HOP` is intended for filters that pass a small fraction of the dataset, where
  * `SCORE_ALL` computes most distances for nodes that are filtered out. The search only moves
@@ -124,7 +124,8 @@ inline constexpr uint32_t kTraversalInt8ConstantNorm = 1u;
  * the clustered filters for which it uses `PASSING_TWO_HOP`.
  *
  * The MULTI_CTA and SINGLE_CTA search algorithms implement `PASSING_TWO_HOP` (AUTO selects
- * MULTI_CTA unless `persistent` is set). Multi-partition search always uses `SCORE_ALL`.
+ * MULTI_CTA unless `persistent` is set; with `search_params::min_k` it may scan the rows that pass
+ * instead). Multi-partition search always uses `SCORE_ALL`.
  */
 enum class filter_expansion_mode {
   /** Compute the distance to every neighbor of a parent node; remove filtered-out nodes. */
@@ -157,7 +158,10 @@ struct search_params : cuvs::neighbors::search_params {
    */
   size_t itopk_size = 64;
 
-  /** Upper limit of search iterations. Auto select when 0 (see also `two_hop_low_latency`). */
+  /**
+   * Upper limit of search iterations. Auto select when 0 (see also `two_hop_low_latency` and
+   * `min_k`).
+   */
   size_t max_iterations = 0;
 
   // In the following we list additional search parameters for fine tuning.
@@ -226,16 +230,19 @@ struct search_params : cuvs::neighbors::search_params {
    * bitset, except on an index with source indices and for filters other than a bitset filter with
    * standard 32-bit packing (`filtering::bitset_filter`): there it uses the rate when the rate is
    * in (0, 1), and follows every bridge otherwise (see `two_hop_bridges`).
+   *
+   * A search with `min_k` and `algo` = AUTO takes the rate for its choice between walks and a scan.
+   * If the rate is not given, it may count the rows that pass the filter (see `min_k`).
    */
   float filtering_rate = -1.0;
 
   /**
    * How a filtered search traverses the graph (see `filter_expansion_mode`).
    *
-   * `PASSING_TWO_HOP` is implemented by both MULTI_CTA and SINGLE_CTA (including persistent search).
-   * When `algo` is AUTO, it selects MULTI_CTA unless `persistent` is set. MULTI_KERNEL ignores it
-   * and logs a warning. Multi-partition search always uses `SCORE_ALL`. The value has no effect on
-   * a search without a filter.
+   * `PASSING_TWO_HOP` is implemented by both MULTI_CTA and SINGLE_CTA (including persistent
+   * search). When `algo` is AUTO, it selects MULTI_CTA unless `persistent` is set, or a scan with
+   * `min_k`. MULTI_KERNEL ignores it and logs a warning. Multi-partition search always uses
+   * `SCORE_ALL`. The value has no effect on a search without a filter.
    */
   filter_expansion_mode filter_expansion = filter_expansion_mode::SCORE_ALL;
 
@@ -516,6 +523,111 @@ struct search_params : cuvs::neighbors::search_params {
    * 100,000 typically has 2^18 entries, which allows 16,384 queries per batch.
    */
   bool select_topk = true;
+
+  /**
+   * Candidate generation: a query returns at least `min_k` rows near it, in any order, instead of
+   * the `k` nearest rows found. This is for a caller that scores the rows again, or selects from
+   * them by something else, and has a use for hundreds to a million of them. 0 (default) is off.
+   *
+   * The thread blocks of a MULTI_CTA search are walks over the graph. Without `min_k`, each of them
+   * returns the 32 nearest rows that it has seen, and a top-k selection over the walks of a query
+   * follows. With `min_k` > 0 nothing is selected or sorted, and no walk waits for another:
+   *   - The walks of a query share a table of the rows that they have scored, and go on only to
+   *     rows that are not in it.
+   *   - A walk that has come near the query writes every row that it scores straight to the next
+   *     free columns of the output.
+   *   - The query ends when its walks have written `min_k` rows.
+   *
+   * With `algo` = AUTO, the search may also scan the rows instead of walking, see below.
+   *
+   * Output, with `C` the number of columns of `neighbors` and `distances`. `C` is the most rows
+   * that a query returns and must be at least `min_k`. Neither has a fixed upper limit, unlike the
+   * 1,024 neighbors of a top-k MULTI_CTA search. What bounds them in practice is the memory of the
+   * output (8 bytes per column and query, with 32-bit indices), the number of rows that pass the
+   * filter, and the 32 bits of `min_k`. The largest measured value is 1,000,000 rows per query.
+   *   - The rows of a query are unique, all pass the filter, and are in no particular order. Their
+   *     distances are the ones that the search computed, as without `min_k`.
+   *   - A query has fewer than `min_k` rows only if the filter passes too few, if its walks find no
+   *     more, which can happen when `min_k` is close to the number of rows that pass or when hardly
+   *     any row passes, or if a given `max_iterations` ends its walks before. Columns beyond
+   *     `min_k` take the rows of the last steps, which are scored anyway.
+   *   - The rows are in the first columns. The columns after them are empty: they hold the index
+   *     `std::numeric_limits<uint32_t>::max()` (also when `neighbors` has a 64-bit type and when
+   *     the index has source indices) and the worst distance as post-processed for the metric.
+   *   - The rows are near the query, but those of walks are not the `min_k` nearest rows. A larger
+   *     `min_k` holds more of the nearest rows. To get those in order, select over `distances`, for
+   *     example with `cuvs::selection::select_k`: the empty columns come last in that order. The
+   *     exception is a CosineExpanded query whose norm is zero: all of its columns have the same
+   *     distance, so test the index after the selection too.
+   *
+   * Other parameters:
+   *   - `itopk_size`, `min_iterations`, the `hashmap_*` parameters, `two_hop_bridges` (a step goes
+   *     on over the bridges of its parents until it has found 512 rows that pass),
+   *     `two_hop_stone_gate` and `two_hop_low_latency` have no part in this search.
+   *   - The number of walks per query is planned for the least time of a launch with `max_queries`
+   *     queries (automatic: those of the call), on the GPU of the search: from its multiprocessors,
+   *     the threads and registers of each, its memory bandwidth, and the size of a row. Few queries
+   *     get many walks each, and many queries few. When several threads search on the same GPU at
+   *     the same time with few queries each, it can help to set `max_queries` to the number of
+   *     queries of all of them: compare both. Leave it at 0 for calls that run one after another:
+   *     a call with fewer queries than its launch is planned for takes longer.
+   *   - A `search_width` above 1 sets the number of walks per query. With fewer walks each of them
+   *     writes more rows, so the rows of the query are nearer to it, and a call with few queries
+   *     takes longer.
+   *   - `max_iterations` > 0 ends every walk after this many steps, also when the query has fewer
+   *     than `min_k` rows then. 0 sets no such limit.
+   *   - Memory: a query has a table with a bit per row of the index or, if that is less, 16 to 32
+   *     bits per row that its walks are expected to score. In the smaller table rows share bits,
+   *     and the walks pass over a few percent of the rows, those whose bit another one has set. A
+   *     scan has 4 bytes for each row that passes the filter, and buffers that grow with the L2
+   *     cache of the GPU: with 64 MB, up to about 65 MB for a few queries and 135 MB for 1,024, and
+   *     more only with rows wider than 8 KB.
+   *   - The first search of a process that walks links its kernels, which can take a second or
+   *     two. Searches with and without a filter have different ones. Run one search with `algo` =
+   *     MULTI_CTA before the latency of a call matters: with AUTO it may be a scan, which links
+   *     none of them. The first scan sets up cuBLAS, which takes up to 0.1 s.
+   *
+   * Instead of a top-K search: for large K with PASSING_TWO_HOP, if the caller can take unordered
+   * candidates, consider `min_k` at 10 to 30 times K. It avoids the top-K selection and can be
+   * faster at similar or better recall. Measure how many of the exact top K are in the returned
+   * rows on your own index.
+   *
+   * Walks or a scan: with `algo` = AUTO, the search takes the way that it estimates to be faster on
+   * its GPU, walks over the graph or a scan of the rows that pass the filter. The scan reads each
+   * of those rows once for up to 1,024 queries and computes their distances as matrix products. Its
+   * time grows much less with `min_k`, so it is the faster way when many queries ask for more than
+   * a few percent of the rows that pass. For few queries, and most of all for a single one, the
+   * walks stay ahead for longer.
+   *   - A scan returns exactly `min_k` rows for each query, or all rows that pass if there are
+   *     fewer. They are the nearest ones, except that a scan of many rows can miss some of those
+   *     that are farthest from the query: it learns from a sample how far away the last one is. Of
+   *     the nearest 1,000 of 5 million rows it missed about one in ten, and of the nearest 10,000
+   *     one or two in a hundred.
+   *   - The distances of a scan come from the norms and the products of rows and queries, in 32-bit
+   *     floats. With L2Expanded, they and the choice of the rows get less exact than those of walks
+   *     when the rows are much farther from the origin than from each other. From about 100 times
+   *     as far on, subtract the mean from rows and queries, or set `algo` to MULTI_CTA.
+   *   - The estimate needs the fraction of the rows that pass the filter. A given `filtering_rate`
+   *     tells it: the search then counts the rows that pass, and waits for the result, only if it
+   *     expects to scan. Without one, it does so unless it expects to walk for less than about 0.1
+   *     ms, of which the count would be a large part. To tell, it expects that
+   *     `index::expected_pass_rate()` of the rows pass or, if the index has none, all of them. So
+   *     give `filtering_rate` for calls with few queries whose filters pass hardly any row.
+   *   - A scan takes up to 1,024 queries at a time, whatever `max_queries` is. With a `max_queries`
+   *     above the queries of the call, the estimates are for that many queries at the same time.
+   *   - A search always walks with `algo` = MULTI_CTA, with a `search_width` above 1, with a given
+   *     `max_iterations`, with `query_bitsets` or `traversal` codes, with a filter other than a
+   *     `filtering::bitset_filter` with standard 32-bit packing, on compressed rows, with a metric
+   *     other than L2Expanded, InnerProduct and CosineExpanded, and on a GPU that does not report
+   *     its memory bandwidth, unless the queries want every row that passes.
+   *
+   * Only `cagra::search` of a single index supports `min_k`, with `algo` = AUTO or MULTI_CTA and
+   * without a filter or with `PASSING_TWO_HOP` (`filter_expansion` = AUTO selects it). Every other
+   * search fails when `min_k` is not 0: `SCORE_ALL` with a filter, another algorithm, `persistent`,
+   * `select_topk` = false, multi-partition, multi-GPU, tiered and composite index search, dynamic
+   * batching, and the searches of an index build and of k-means.
+   */
+  uint32_t min_k = 0;
 };
 
 /**
@@ -780,6 +892,35 @@ struct index_params : cuvs::neighbors::index_params {
   bool attach_dataset_on_build = true;
 
   /**
+   * The fraction of the rows that the filters of later searches are expected to pass, in (0, 1], or
+   * 0 (default) if it is not given.
+   *
+   * Set it for an index that serves candidate generation with filters (`search_params::min_k`). The
+   * graph degree with which these searches have the most throughput depends on how many rows pass
+   * the filter. With this fraction, `build` and `merge` choose the degrees that still have their
+   * default values, for the throughput of min_k searches whose filters pass about that fraction:
+   *
+   *  - `graph_degree`, if it is 64, becomes 32 for a fraction of at least 0.03, and 48 for one of
+   *    at least 0.01. Below that it stays at 64. `index::graph_degree()` tells the result.
+   *  - `intermediate_graph_degree`, if it is 128, becomes twice the chosen graph degree. If you set
+   *    another `graph_degree`, it stays at 128.
+   *
+   * Other values stay as given. For a graph degree of 64, leave this field at 0 and call
+   * `index::update_expected_pass_rate` after the build.
+   *
+   * The index remembers the fraction, see `index::expected_pass_rate()`. From it, a search with
+   * `min_k` and `algo` = AUTO tells whether it is worth to count the rows that pass its filter. The
+   * index supports all other searches too, but its degree is not chosen for them. A multi-GPU index
+   * has the degree, but does not remember the fraction: its searches do not support `min_k`.
+   *
+   * @code{.cpp}
+   *   index_params.expected_pass_rate = 0.05f;  // the filters pass about 5% of the rows
+   *   auto index = cagra::build(res, index_params, dataset->view());
+   * @endcode
+   */
+  float expected_pass_rate = 0.0f;
+
+  /**
    * @brief Select the graph build algorithm and its parameters for a dataset.
    *
    * This is the main CAGRA build heuristic: it chooses between NN-descent and IVF-PQ based on the
@@ -949,6 +1090,16 @@ struct CUVS_EXPORT index : cuvs::neighbors::index {
                                  : static_cast<IdxT>(graph_view_.extent(0));
   }
 
+  /**
+   * The fraction of the rows that the filters of searches are expected to pass.
+   *
+   * It is 0 if it is not given. See `index_params::expected_pass_rate`.
+   */
+  [[nodiscard]] constexpr inline auto expected_pass_rate() const noexcept -> float
+  {
+    return expected_pass_rate_;
+  }
+
   /** Non-owning dataset binding stored by the index. */
   [[nodiscard]] inline auto dataset() const noexcept -> DatasetViewT const& { return dataset_; }
 
@@ -1087,7 +1238,8 @@ struct CUVS_EXPORT index : cuvs::neighbors::index {
       mapping_fd_(std::move(other.mapping_fd_)),
       n_rows_(other.n_rows_),
       dim_(other.dim_),
-      graph_degree_(other.graph_degree_)
+      graph_degree_(other.graph_degree_),
+      expected_pass_rate_(other.expected_pass_rate_)
   {
     if constexpr (is_device_dataset_view_v<DatasetViewT>) {
       if (metric() == cuvs::distance::DistanceType::CosineExpanded) {
@@ -1143,6 +1295,22 @@ struct CUVS_EXPORT index : cuvs::neighbors::index {
                knn_graph.size(),
                raft::resource::get_cuda_stream(res));
     graph_view_ = graph_.view();
+  }
+
+  /**
+   * Change the fraction of the rows that the filters of searches are expected to pass.
+   *
+   * The graph stays as it is. Its degree was chosen when the index was built.
+   *
+   * @param[in] rate the fraction, in (0, 1], or 0 if it is not given
+   */
+  void update_expected_pass_rate(float rate)
+  {
+    RAFT_EXPECTS(rate >= 0.0f && rate <= 1.0f,
+                 "expected_pass_rate must be above 0 and at most 1, or 0 if it is not given, but "
+                 "it is %f",
+                 rate);
+    expected_pass_rate_ = rate;
   }
 
   /**
@@ -1337,9 +1505,10 @@ struct CUVS_EXPORT index : cuvs::neighbors::index {
   std::optional<cuvs::util::file_descriptor> mapping_fd_;
 
   CUVS_EXPORT void compute_dataset_norms_(raft::resources const& res);
-  size_t n_rows_       = 0;
-  size_t dim_          = 0;
-  size_t graph_degree_ = 0;
+  size_t n_rows_            = 0;
+  size_t dim_               = 0;
+  size_t graph_degree_      = 0;
+  float expected_pass_rate_ = 0.0f;
 };
 
 /** CAGRA index with the usual padded device dataset view (graph build output type). */
@@ -3893,18 +4062,26 @@ struct merge_params {
  *
  * `merge_params` selects the algorithm and defaults to `merge_algo::AUTO`. AUTO runs Fastener only
  * after a non-mutating preflight validates every input and option; otherwise it calls the existing
- * rebuild implementation. REBUILD always preserves every input dataset.
+ * rebuild implementation. It also rebuilds if Fastener fails, for lack of device memory or because
+ * the input indices have too low a degree for `index_params::graph_degree`. REBUILD always
+ * preserves every input dataset.
  *
  * Fastener supports unfiltered, uncompressed `float`, `half`, `int8_t`, and `uint8_t`
  * indices using L2Expanded and `uint32_t` graph IDs. Fastener uses `root_fanout` at the first
  * split and `lower_fanout` at every later split. Fanouts from 1 through 32, leader fractions in
  * (0, 1], leader caps through 8192, leaf sizes from 1 through 256, and leaf degrees from 1
  * through 8 are supported. The configured spill width times `leaf_degree` must not exceed 255.
- * `index_params::graph_degree` is the final output degree.
+ * `index_params::graph_degree` is the final output degree, unless an expected pass rate chooses
+ * another one (see below).
  *
  * Fastener copies the input datasets into `merged_dataset` and never mutates the input indices.
  * The caller owns `merged_dataset` and must keep it alive for the lifetime of the returned index,
  * which holds only a view of it.
+ *
+ * With an `expected_pass_rate` in `params`, the degrees are chosen as in `build`. Without one, but
+ * with one in every input index, the lowest of these counts as given, and a `graph_degree` of 64
+ * becomes the graph degree of the input indices if that is the same for all of them. The returned
+ * index keeps the rate.
  *
  * @note This API only supports physical merge (`merge_strategy = MERGE_STRATEGY_PHYSICAL`).
  * All input indices must use the same dataset layout (device padded or device standard), and must
@@ -5184,6 +5361,7 @@ auto convert_standard_to_padded_index(
   if (standard_idx.source_indices().has_value()) {
     out.update_source_indices(res, standard_idx.source_indices().value());
   }
+  out.update_expected_pass_rate(standard_idx.expected_pass_rate());
   return out;
 }
 

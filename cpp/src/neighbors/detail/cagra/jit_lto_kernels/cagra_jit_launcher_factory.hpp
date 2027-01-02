@@ -107,7 +107,8 @@ std::shared_ptr<rtcx::algorithm_launcher> build_multi_cta_launcher(
   bool small,
   bool resident,
   bool two_hop,
-  bool stones)
+  bool stones,
+  uint32_t min_k_registers)
 {
   multi_cta_search::CagraMultiCtaSearchPlanner<DataTag,
                                                IndexTag,
@@ -125,7 +126,8 @@ std::shared_ptr<rtcx::algorithm_launcher> build_multi_cta_launcher(
             small,
             resident,
             two_hop,
-            stones);
+            stones,
+            min_k_registers);
 
   if constexpr (std::is_same_v<CodebookTag, tag_codebook_half>) {
     planner.add_setup_workspace_device_function(dataset_desc.team_size,
@@ -453,7 +455,8 @@ std::shared_ptr<rtcx::algorithm_launcher> make_cagra_multi_cta_jit_launcher(
   bool small                                                            = false,
   bool resident                                                         = false,
   bool two_hop                                                          = false,
-  bool stones                                                           = false)
+  bool stones                                                           = false,
+  uint32_t min_k_registers                                              = 0)
 {
   using DataTag   = decltype(get_data_type_tag<DataT>());
   using IndexTag  = decltype(get_index_type_tag<IndexT>());
@@ -474,7 +477,13 @@ std::shared_ptr<rtcx::algorithm_launcher> make_cagra_multi_cta_jit_launcher(
                                                                        IndexT,
                                                                        DistanceT,
                                                                        SourceIndexT>(
-      dataset_desc, std::move(sample_filter_udf_fragment), small, resident, two_hop, stones);
+      dataset_desc,
+      std::move(sample_filter_udf_fragment),
+      small,
+      resident,
+      two_hop,
+      stones,
+      min_k_registers);
   }
   using CodebookTag = codebook_tag_standard_t;
   if (dataset_desc.metric == cuvs::distance::DistanceType::BitwiseHamming) {
@@ -491,7 +500,13 @@ std::shared_ptr<rtcx::algorithm_launcher> make_cagra_multi_cta_jit_launcher(
                                                                        IndexT,
                                                                        DistanceT,
                                                                        SourceIndexT>(
-      dataset_desc, std::move(sample_filter_udf_fragment), small, resident, two_hop, stones);
+      dataset_desc,
+      std::move(sample_filter_udf_fragment),
+      small,
+      resident,
+      two_hop,
+      stones,
+      min_k_registers);
   }
   using QueryTag = query_type_tag_standard_t<DataTag, cuvs::distance::DistanceType::L2Expanded>;
   return cagra_jit_launcher_factory_detail::build_multi_cta_launcher<DataTag,
@@ -505,7 +520,13 @@ std::shared_ptr<rtcx::algorithm_launcher> make_cagra_multi_cta_jit_launcher(
                                                                      IndexT,
                                                                      DistanceT,
                                                                      SourceIndexT>(
-    dataset_desc, std::move(sample_filter_udf_fragment), small, resident, two_hop, stones);
+    dataset_desc,
+    std::move(sample_filter_udf_fragment),
+    small,
+    resident,
+    two_hop,
+    stones,
+    min_k_registers);
 }
 
 /// Build a JIT rtcx::algorithm_launcher for the multi-partition single-CTA CAGRA search.

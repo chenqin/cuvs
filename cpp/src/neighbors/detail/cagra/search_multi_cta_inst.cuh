@@ -1,6 +1,8 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+ * Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
  */
 
 #pragma once
@@ -9,6 +11,7 @@
 #include "sample_filter_utils.cuh"
 #include "search_multi_cta_kernel.cuh"
 #include "search_multi_cta_kernel_launcher_jit.cuh"
+#include "search_multi_cta_min_k_launcher_jit.cuh"
 #include <cuvs/neighbors/common.hpp>
 
 namespace cuvs::neighbors::cagra::detail::multi_cta_search {
@@ -35,6 +38,24 @@ namespace cuvs::neighbors::cagra::detail::multi_cta_search {
     uint32_t num_cta_per_query,                                                  \
     uint32_t num_seeds,                                                          \
     SampleFilterT sample_filter,                                                 \
+    cudaStream_t stream);
+
+#define instantiate_kernel_selection_min_k(DataT, IndexT, DistanceT, SampleFilterT)    \
+  template void select_and_run_min_k<DataT, IndexT, DistanceT, IndexT, SampleFilterT>( \
+    const dataset_descriptor_host<DataT, IndexT, DistanceT>& dataset_desc,             \
+    raft::device_matrix_view<const IndexT, int64_t, raft::row_major> graph,            \
+    const IndexT* source_indices_ptr,                                                  \
+    IndexT* indices_ptr,                                                               \
+    DistanceT* distances_ptr,                                                          \
+    const DataT* queries_ptr,                                                          \
+    uint32_t num_queries,                                                              \
+    uint32_t* num_executed_iterations,                                                 \
+    const search_params& ps,                                                           \
+    min_k_kernel_params params,                                                        \
+    const min_k_plan& plan,                                                            \
+    uint32_t smem_size,                                                                \
+    uint32_t* query_memory_ptr,                                                        \
+    SampleFilterT sample_filter,                                                       \
     cudaStream_t stream);
 
 #define instantiate_kernel_selection_mp(DataT, IndexT, DistanceT, SampleFilterT)    \

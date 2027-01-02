@@ -1,0 +1,89 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: LicenseRef-Proprietary
+ */
+
+#include <neighbors/detail/cagra/jit_lto_kernels/kernel_def.hpp>
+#include <neighbors/detail/cagra/jit_lto_kernels/search_multi_cta_min_k_jit.cuh>
+
+namespace {
+
+using data_t         = @data_type@;
+using index_t        = @index_type@;
+using distance_t     = @distance_type@;
+using source_index_t = @source_index_type@;
+using dataset_desc_base =
+  cuvs::neighbors::cagra::detail::dataset_descriptor_base_t<data_t, index_t, distance_t>;
+using cagra_sample_filter_t = cuvs::neighbors::cagra::detail::cagra_sample_filter<source_index_t>;
+
+}  // namespace
+
+namespace cuvs::neighbors::cagra::detail::multi_cta_search {
+
+// The MULTI_CTA search with search_params::min_k, one entry point for each traversal
+// (min_k_entry_point() in search_multi_cta_entry_points.hpp). As in search_multi_cta_kernel.cu.in,
+// none has __launch_bounds__, and the planner links one of them with its register cap.
+extern "C" __global__ void search_multi_cta_min_k_score_all(
+  index_t* const result_indices_ptr,
+  distance_t* const result_distances_ptr,
+  const dataset_desc_base* dataset_desc,
+  const data_t* const queries_ptr,
+  const index_t* const knn_graph,
+  const source_index_t* source_indices_ptr,
+  std::uint32_t* const query_memory_ptr,
+  std::uint32_t* const num_executed_iterations,
+  const index_t graph_size,
+  const min_k_kernel_params params,
+  cagra_sample_filter_t filter_payload)
+{
+  search_min_k_jit<data_t, index_t, distance_t, source_index_t, false>(
+    result_indices_ptr,
+    result_distances_ptr,
+    dataset_desc,
+    queries_ptr,
+    knn_graph,
+    source_indices_ptr,
+    query_memory_ptr,
+    num_executed_iterations,
+    graph_size,
+    params,
+    filter_payload);
+}
+
+extern "C" __global__ void search_multi_cta_min_k_two_hop(
+  index_t* const result_indices_ptr,
+  distance_t* const result_distances_ptr,
+  const dataset_desc_base* dataset_desc,
+  const data_t* const queries_ptr,
+  const index_t* const knn_graph,
+  const source_index_t* source_indices_ptr,
+  std::uint32_t* const query_memory_ptr,
+  std::uint32_t* const num_executed_iterations,
+  const index_t graph_size,
+  const min_k_kernel_params params,
+  cagra_sample_filter_t filter_payload)
+{
+  search_min_k_jit<data_t, index_t, distance_t, source_index_t, true>(
+    result_indices_ptr,
+    result_distances_ptr,
+    dataset_desc,
+    queries_ptr,
+    knn_graph,
+    source_indices_ptr,
+    query_memory_ptr,
+    num_executed_iterations,
+    graph_size,
+    params,
+    filter_payload);
+}
+
+static_assert(
+  std::is_same_v<
+    decltype(search_multi_cta_min_k_score_all),
+    search_multi_cta_min_k_kernel_func_t<data_t, index_t, distance_t, source_index_t>>);
+static_assert(
+  std::is_same_v<
+    decltype(search_multi_cta_min_k_two_hop),
+    search_multi_cta_min_k_kernel_func_t<data_t, index_t, distance_t, source_index_t>>);
+
+}  // namespace cuvs::neighbors::cagra::detail::multi_cta_search

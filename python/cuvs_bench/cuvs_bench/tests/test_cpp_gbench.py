@@ -463,7 +463,10 @@ class TestFilterHarnessEnhancements:
         ]
 
     def test_cuvs_cagra_search_constraints_reject_unknown_and_large_single_cta(self):
-        from cuvs_bench.config.algos.constraints import cuvs_cagra_search
+        from cuvs_bench.config.algos.constraints import (
+            cuvs_cagra_search,
+            cuvs_mg_cagra_search,
+        )
 
         assert cuvs_cagra_search(
             {"algo": "multi_cta", "itopk": 1024, "filter_expansion": "passing_two_hop"},
@@ -483,7 +486,64 @@ class TestFilterHarnessEnhancements:
             k=10,
             batch_size=1,
         )
-        # The plan of that search, set by hand
+        assert cuvs_cagra_search(
+            {
+                "algo": "multi_cta",
+                "itopk": 1024,
+                "filter_expansion": "passing_two_hop",
+                "min_k": 1000,
+                "refine_ratio": 3,
+            },
+            {},
+            k=1000,
+            batch_size=64,
+        )
+        # min_k has no itopk_size, and needs a result column per row
+        min_k_params = {"algo": "multi_cta", "itopk": 64, "min_k": 1000}
+        assert cuvs_cagra_search(min_k_params, {}, k=1000, batch_size=64)
+        assert not cuvs_cagra_search(min_k_params, {}, k=999, batch_size=64)
+        assert cuvs_cagra_search(
+            {**min_k_params, "refine_ratio": 10}, {}, k=100, batch_size=64
+        )
+        assert cuvs_cagra_search(
+            {"itopk": 64, "min_k": 1000}, {}, k=1000, batch_size=64
+        )
+        # The searches that reject min_k
+        for other in (
+            {"algo": "single_cta"},
+            {"algo": "multi_kernel"},
+            {"select_topk": False},
+            {"persistent": True},
+            {"dynamic_batching": True},
+        ):
+            assert not cuvs_cagra_search(
+                {**min_k_params, **other}, {}, k=1000, batch_size=64
+            )
+        # A logical merge is searched as a composite index, which does as well
+        splits = {"num_dataset_splits": 2, "merge_type": "LOGICAL"}
+        assert not cuvs_cagra_search(
+            min_k_params, splits, k=1000, batch_size=64
+        )
+        assert cuvs_cagra_search(
+            min_k_params,
+            {**splits, "merge_type": "PHYSICAL"},
+            k=1000,
+            batch_size=64,
+        )
+        # So does the search on several GPUs
+        assert not cuvs_mg_cagra_search(
+            min_k_params, {}, k=1000, batch_size=64
+        )
+        assert cuvs_mg_cagra_search({"itopk": 64}, {}, k=10, batch_size=64)
+        # 1.05 in single precision is less, and leaves 104 columns for k = 100
+        ratio = {**min_k_params, "refine_ratio": 1.05}
+        assert cuvs_cagra_search(
+            {**ratio, "min_k": 104}, {}, k=100, batch_size=64
+        )
+        assert not cuvs_cagra_search(
+            {**ratio, "min_k": 105}, {}, k=100, batch_size=64
+        )
+        # The plan of the search with two_hop_low_latency, set by hand
         assert cuvs_cagra_search(
             {
                 "algo": "multi_cta",
