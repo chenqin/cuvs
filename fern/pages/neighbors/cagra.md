@@ -1231,16 +1231,16 @@ Without `min_k`, each thread block of a search is a walk over the graph that ret
 - A walk that has come near the query writes every row that it scores straight to the next free columns of the output. No walk waits for another, and no top-k selection or sort follows.
 - The query ends when its walks have written `min_k` rows.
 
-The number of columns of `neighbors` and `distances` is the most rows that a query returns. It must be at least `min_k`, and has no upper limit:
+The number of columns of `neighbors` and `distances` is the most rows that a query returns. It must be at least `min_k`. Neither has a fixed upper limit, unlike the 1,024 neighbors of a top-k `MULTI_CTA` search. What bounds them in practice is the memory of the output (8 bytes per column and query, with 32-bit indices), the number of rows that pass the filter, and the 32 bits of `min_k`. The largest measured value is 1,000,000 rows per query.
 
 - The rows of a query are unique, all pass its filter, and are in no particular order. Their distances are the ones that the search computed.
 - A query has fewer than `min_k` rows only if the filter passes too few, if its walks find no more, which can happen when `min_k` is close to the number of rows that pass or when hardly any row passes, or if a given `max_iterations` ends its walks before. Columns beyond `min_k` take the rows of the last steps.
 - The rows are in the first columns. The columns after them are empty: index `4294967295` (`0xffffffff`), also in a 64-bit `neighbors` matrix, and the worst distance for the metric.
-- The rows are near the query, but they are not the `min_k` nearest rows. To find the nearest `n` rows, set `min_k` to several times `n`, and select over `distances`, for example with `cuvs::selection::select_k`. Empty columns come last in that order, except for a cosine query whose norm is zero: all of its columns have the same distance, so test the index after the selection too.
+- The rows are near the query, but those of walks are not the `min_k` nearest rows. To get the nearest ones of them in order, select over `distances`, for example with `cuvs::selection::select_k`. Empty columns come last in that order, except for a cosine query whose norm is zero: all of its columns have the same distance, so test the index after the selection too.
 
 ```cpp
 cagra::search_params search_params;
-search_params.algo             = cagra::search_algo::MULTI_CTA;
+search_params.algo             = cagra::search_algo::AUTO;  // walks or a scan, see below
 search_params.filter_expansion = cagra::filter_expansion_mode::PASSING_TWO_HOP;
 search_params.min_k            = 10000;
 
@@ -1254,7 +1254,17 @@ cagra::search(
 
 The first search of a process links its kernels, which can take a second or two. Searches with and without a filter have different ones. Run one search before the latency of a call matters.
 
-The walks are the fastest way when `min_k` is a small part of the rows that pass the filter. A scan of all those rows finds the nearest ones exactly, in a time that hardly depends on `min_k`. For a batch of 64 queries or more, a scan by matrix product overtakes the walks when `min_k` reaches a few percent of the rows that pass. For fewer queries, and most of all for a single one, the walks stay ahead for longer.
+For large K with `PASSING_TWO_HOP`, if the caller can take unordered candidates, consider `min_k` at 10 to 30 times K instead of a top-K search. It avoids the top-K selection and can be faster at similar or better recall. Measure how many of the exact top K are in the returned rows on your own index.
+
+#### Walks or a scan
+
+The walks are the fastest way when `min_k` is a small part of the rows that pass the filter. A scan reads each of those rows once for all queries of the call, and computes the distances as matrix products. Its time hardly depends on `min_k`, so it is the faster way when many queries ask for more than a few percent of the rows that pass. For few queries, and most of all for a single one, the walks stay ahead for longer.
+
+With `algo` = `AUTO`, the search estimates the time of both on its GPU and takes the faster one:
+
+- A scan returns exactly `min_k` rows for each query, or all rows that pass if there are fewer. They are the nearest ones, except that a scan of many rows can miss a few of those that are farthest from the query: it learns from a sample how far away the last one is.
+- The estimate needs the fraction of the rows that pass the filter. It is `1 - filtering_rate` if that is given, and the `expected_pass_rate` of the index otherwise. Without either, the search counts the rows first, if its walks would take much longer than that.
+- A search always walks with `algo` = `MULTI_CTA`, with a `search_width` above `1`, with a given `max_iterations`, with `query_bitsets` or `traversal` codes, on compressed rows, and with a metric other than `L2Expanded`, `InnerProduct` and `CosineExpanded`.
 
 Any other search fails when `min_k` is not `0`: with `SCORE_ALL` and a filter, with another `algo` or with `persistent`, with `select_topk = false`, and multi-partition, multi-GPU, tiered-index and composite-index search, dynamic batching, and the searches of an iterative index build and of k-means (`use_ann_for_assignment`).
 
@@ -1411,7 +1421,7 @@ The product of that value and `leaf_degree` must not exceed `255`. Fanouts must 
 | `two_hop_bridges` | `0` | `PASSING_TWO_HOP` only. How many bridges (filtered-out neighbors of a parent node) the search follows, nearest to the query first. `0` chooses the count per query from the share of rows that pass the filter; the graph degree or more follows every bridge, the traversal before this parameter. C++, C, and Python. See [Filter expansion](#filter-expansion). |
 | `two_hop_stone_gate` | `0` | `PASSING_TWO_HOP` only. Stepping stones: while the mean number of passing neighbors per parent node of a thread block is below this value, a step that follows the nearest bridges also puts the nearest one into the internal top-k list, where it can become a parent node; stones are never returned. `0` (automatic) adds none for now, a negative value none ever. A value such as `4` helps filters whose passing rows are scattered (a few percent of the rows spread uniformly) and costs time on clustered filters. C++, C, and Python; the Rust, Go and Java bindings use `0`. See [Filter expansion](#filter-expansion). |
 | `two_hop_low_latency` | `false` | `PASSING_TWO_HOP` with `MULTI_CTA` only. Plans launches of few queries, such as one query per call, for latency: more thread blocks for fewer iterations when `max_iterations` is `0`. `false` leaves every plan as it is without the parameter. C++, C, and Python; the Rust, Go and Java bindings use `false`. See [Filter expansion](#filter-expansion). |
-| `min_k` | `0` | `MULTI_CTA` only, without a filter or with `PASSING_TWO_HOP`. Above `0`, a query returns at least this many rows near it, unordered and without a top-k selection, instead of the `k` nearest. C++, C, and Python; the Rust, Go and Java bindings use `0`. See [Candidate generation with `min_k`](#candidate-generation-with-min_k). |
+| `min_k` | `0` | `AUTO` or `MULTI_CTA` only, without a filter or with `PASSING_TWO_HOP`. Above `0`, a query returns at least this many rows near it, unordered and without a top-k selection, instead of the `k` nearest. `AUTO` scans the rows that pass the filter when it estimates that to be faster. C++, C, and Python; the Rust, Go and Java bindings use `0`. See [Candidate generation with `min_k`](#candidate-generation-with-min_k). |
 | `query_bitsets` | `nullptr` | Device array with one bitset pointer per query, for `MULTI_CTA` searches whose queries have different bitset filters. See [One bitset per query](#one-bitset-per-query). |
 | `select_topk` | `true` | C++ only. With `false`, a filtered `PASSING_TWO_HOP` search returns all of its result slots, unsorted, instead of the `k` nearest. See [All candidates without a top-k selection](#all-candidates-without-a-top-k-selection). |
 

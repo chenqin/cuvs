@@ -480,7 +480,8 @@ inline void resolve_filtered_search_algo(search_params& params)
 {
   const bool two_hop = params.filter_expansion == filter_expansion_mode::PASSING_TWO_HOP;
   if (params.query_bitsets != nullptr || two_hop) {
-    if (params.algo == search_algo::AUTO && !params.persistent) {
+    // With min_k, search_main() chooses between MULTI_CTA and an exact scan.
+    if (params.algo == search_algo::AUTO && !params.persistent && params.min_k == 0) {
       params.algo = search_algo::MULTI_CTA;
       RAFT_LOG_DEBUG("Auto strategy: %s set, selecting multi-cta",
                      params.query_bitsets != nullptr ? "query_bitsets" : "PASSING_TWO_HOP");
@@ -560,8 +561,8 @@ void search(raft::resources const& res,
         // PASSING_TWO_HOP does not need the filtering rate (itopk_size is increased by it only
         // for SCORE_ALL), so the bits of the filter are not counted. Its automatic number of
         // bridges reads the bitset instead, or follows every bridge on an index with source
-        // indices.
-        params_copy.filtering_rate = 0.0;
+        // indices. With min_k, search_main() has to know that the rate is not given.
+        if (params_copy.min_k == 0) { params_copy.filtering_rate = 0.0; }
       } else {
         RAFT_EXPECTS(params.query_bitsets == nullptr,
                      "search_params::filtering_rate must be given when "

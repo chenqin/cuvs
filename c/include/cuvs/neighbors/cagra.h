@@ -776,16 +776,19 @@ struct cuvsCagraSearchParams {
    * With a value above 0, the thread blocks of the search are walks over the graph that write every
    * row that they score near the query straight to the output. No top-k selection follows, and the
    * query ends when its walks have written `min_k` rows. The number of columns of `neighbors` and
-   * `distances` is the most rows that a query returns. It must be at least `min_k` and has no upper
-   * limit.
+   * `distances` is the most rows that a query returns and must be at least `min_k`. Neither has a
+   * fixed upper limit, unlike the 1,024 neighbors of a top-k MULTI_CTA search. What bounds them in
+   * practice is the memory of the output (8 bytes per column and query, with 32-bit indices), the
+   * number of rows that pass the filter, and the 32 bits of `min_k`. The largest measured value is
+   * 1,000,000 rows per query.
    *
    * The rows of a query are unique, all pass the filter, and are in no particular order. They are
-   * near the query, but they are not the `min_k` nearest rows: a larger `min_k` holds more of the
-   * nearest rows. A query has fewer than `min_k` rows only if the filter passes too few, if its
-   * walks find no more, which can happen when `min_k` is close to the number of rows that pass or
-   * when hardly any row passes, or if a given `max_iterations` ends its walks before. The rows are
-   * in the first columns. The columns after them are empty: they hold the index 0xFFFFFFFF, also
-   * when `neighbors` has a 64-bit type, and the worst distance for the metric.
+   * near the query, but those of walks are not the `min_k` nearest rows: a larger `min_k` holds
+   * more of the nearest rows. A query has fewer than `min_k` rows only if the filter passes too
+   * few, if its walks find no more, which can happen when `min_k` is close to the number of rows
+   * that pass or when hardly any row passes, or if a given `max_iterations` ends its walks before.
+   * The rows are in the first columns. The columns after them are empty: they hold the index
+   * 0xFFFFFFFF, also when `neighbors` has a 64-bit type, and the worst distance for the metric.
    *
    * `itopk_size` has no part in this search. The number of walks per query is planned for the least
    * time of a launch with `max_queries` queries on the GPU of the search, from what the device
@@ -795,12 +798,22 @@ struct cuvsCagraSearchParams {
    * query, and a call with few queries takes longer. A given `max_iterations` ends every walk after
    * that many steps.
    *
-   * For a batch of 64 queries or more that asks for more than a few percent of the rows that pass
-   * the filter, an exact scan of those rows by matrix product is faster. For fewer queries, and
-   * most of all for a single one, the walks stay ahead for longer.
+   * Instead of a top-K search: for large K with CUVS_CAGRA_FILTER_PASSING_TWO_HOP, if the caller
+   * can take unordered candidates, consider `min_k` at 10 to 30 times K. It avoids the top-K
+   * selection and can be faster at similar or better recall. Measure how many of the exact top K
+   * are in the returned rows on your own index.
    *
-   * Only cuvsCagraSearch supports it, with MULTI_CTA and, for a search with a filter, with
-   * CUVS_CAGRA_FILTER_PASSING_TWO_HOP. Every other search fails when `min_k` is not 0.
+   * With `algo` = AUTO, the search takes the way that it estimates to be faster: walks over the
+   * graph, or a scan of all rows that pass the filter by matrix products. A scan returns the
+   * nearest rows, in a time that hardly depends on `min_k`. Of many rows, it can miss a few of
+   * those that are farthest from the query. It is the faster way when many queries ask for more
+   * than a few percent of the rows that pass. The estimate needs the fraction of rows that pass: 1
+   * - `filtering_rate` if that is given, or the `expected_pass_rate` of the index. Without either,
+   * the search counts the rows first, if its walks would take much longer than that. With `algo` =
+   * MULTI_CTA, a `search_width` above 1 or a given `max_iterations` it always walks.
+   *
+   * Only cuvsCagraSearch supports it, with `algo` = AUTO or MULTI_CTA and, for a search with a
+   * filter, with CUVS_CAGRA_FILTER_PASSING_TWO_HOP. Every other search fails when `min_k` is not 0.
    * cuvsCagraSearchParamsCreate leaves `algo` at SINGLE_CTA and `filter_expansion` at
    * CUVS_CAGRA_FILTER_SCORE_ALL: set `algo` to MULTI_CTA or AUTO, and for a search with a filter
    * also `filter_expansion`.

@@ -1553,6 +1553,7 @@ if(NOT BUILD_CPU_ONLY)
     ${iface_cagra_inst_files}
     ${iface_flat_inst_files}
     ${iface_pq_inst_files}
+    src/neighbors/detail/cagra/min_k_scan.cu
     src/neighbors/detail/cagra/topk_for_cagra/topk.cu
     ${cuvs_cagra_search_cuda_inst_files}
     src/neighbors/detail/cagra/cagra_helpers.cpp

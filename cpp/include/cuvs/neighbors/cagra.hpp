@@ -534,8 +534,13 @@ struct search_params : cuvs::neighbors::search_params {
    *     free columns of the output.
    *   - The query ends when its walks have written `min_k` rows.
    *
+   * With `algo` = AUTO, the search may also scan the rows instead of walking, see below.
+   *
    * Output, with `C` the number of columns of `neighbors` and `distances`. `C` is the most rows
-   * that a query returns. It must be at least `min_k` and has no upper limit.
+   * that a query returns and must be at least `min_k`. Neither has a fixed upper limit, unlike the
+   * 1,024 neighbors of a top-k MULTI_CTA search. What bounds them in practice is the memory of the
+   * output (8 bytes per column and query, with 32-bit indices), the number of rows that pass the
+   * filter, and the 32 bits of `min_k`. The largest measured value is 1,000,000 rows per query.
    *   - The rows of a query are unique, all pass the filter, and are in no particular order. Their
    *     distances are the ones that the search computed, as without `min_k`.
    *   - A query has fewer than `min_k` rows only if the filter passes too few, if its walks find no
@@ -545,11 +550,11 @@ struct search_params : cuvs::neighbors::search_params {
    *   - The rows are in the first columns. The columns after them are empty: they hold the index
    *     `std::numeric_limits<uint32_t>::max()` (also when `neighbors` has a 64-bit type and when
    *     the index has source indices) and the worst distance as post-processed for the metric.
-   *   - The rows are near the query, but they are not the `min_k` nearest rows. A larger `min_k`
-   *     holds more of the nearest rows. To get those in order, select over `distances`, for example
-   *     with `cuvs::selection::select_k`: the empty columns come last in that order. The exception
-   *     is a CosineExpanded query whose norm is zero: all of its columns have the same distance, so
-   *     test the index after the selection too.
+   *   - The rows are near the query, but those of walks are not the `min_k` nearest rows. A larger
+   *     `min_k` holds more of the nearest rows. To get those in order, select over `distances`, for
+   *     example with `cuvs::selection::select_k`: the empty columns come last in that order. The
+   *     exception is a CosineExpanded query whose norm is zero: all of its columns have the same
+   *     distance, so test the index after the selection too.
    *
    * Other parameters:
    *   - `itopk_size`, `min_iterations`, the `hashmap_*` parameters, `two_hop_bridges` (a step goes
@@ -573,12 +578,28 @@ struct search_params : cuvs::neighbors::search_params {
    *     with and without a filter have different ones. Run one search before the latency of a call
    *     matters.
    *
-   * A scan of all rows that pass the filter finds the nearest ones exactly, in a time that hardly
-   * depends on `min_k`. For a batch of 64 queries or more, a scan by matrix product is faster than
-   * the walks once `min_k` is more than a few percent of the rows that pass. For fewer queries, and
-   * most of all for a single one, the walks stay ahead for longer.
+   * Instead of a top-K search: for large K with PASSING_TWO_HOP, if the caller can take unordered
+   * candidates, consider `min_k` at 10 to 30 times K. It avoids the top-K selection and can be
+   * faster at similar or better recall. Measure how many of the exact top K are in the returned
+   * rows on your own index.
    *
-   * Only `cagra::search` of a single index supports `min_k`, with MULTI_CTA (AUTO selects it) and
+   * Walks or a scan: with `algo` = AUTO, the search takes the way that it estimates to be faster on
+   * its GPU, walks over the graph or a scan of the rows that pass the filter. The scan reads each
+   * of those rows once for all queries of the call and computes their distances as matrix products.
+   * Its time hardly depends on `min_k`, so it is the faster way when many queries ask for more than
+   * a few percent of the rows that pass. For few queries, and most of all for a single one, the
+   * walks stay ahead for longer.
+   *   - A scan returns exactly `min_k` rows for each query, or all rows that pass if there are
+   *     fewer. They are the nearest ones, except that a scan of many rows can miss a few of those
+   *     that are farthest from the query: it learns from a sample how far away the last one is.
+   *   - The estimate needs the fraction of the rows that pass the filter. It is 1 -
+   *     `filtering_rate` if that is given, and `index::expected_pass_rate()` otherwise. Without
+   *     either, the search counts the rows first, if its walks would take much longer than that.
+   *   - A search always walks with `algo` = MULTI_CTA, with a `search_width` above 1, with a given
+   *     `max_iterations`, with `query_bitsets` or `traversal` codes, on compressed rows, and with a
+   *     metric other than L2Expanded, InnerProduct and CosineExpanded.
+   *
+   * Only `cagra::search` of a single index supports `min_k`, with `algo` = AUTO or MULTI_CTA and
    * without a filter or with `PASSING_TWO_HOP` (`filter_expansion` = AUTO selects it). Every other
    * search fails when `min_k` is not 0: `SCORE_ALL` with a filter, another algorithm, `persistent`,
    * `select_topk` = false, multi-partition, multi-GPU, tiered and composite index search, dynamic

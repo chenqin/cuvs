@@ -10,8 +10,11 @@
 #include "../../../core/nvtx.hpp"
 #include "compute_distance_quantized.hpp"
 #include "factory.cuh"
+#include "min_k_choice.hpp"
+#include "min_k_scan.cuh"
 #include "sample_filter_utils.cuh"
 #include "search_multi_cta.cuh"
+#include "search_multi_cta_min_k_device.hpp"
 #include "search_multi_cta_small_launch.hpp"
 #include "search_plan.cuh"
 #include "search_single_cta.cuh"
@@ -42,7 +45,10 @@
 #include <raft/linalg/reduce.cuh>
 #include <raft/matrix/select_k.cuh>
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <type_traits>
 
 // All includes are done before opening namespace to avoid nested namespace issues
 namespace cuvs::neighbors::cagra::detail {
@@ -184,6 +190,121 @@ void search_main_core(
 }
 
 /**
+ * Runs a search with search_params::min_k as an exact scan of the rows that pass the filter
+ * (min_k_scan.hpp), if that is estimated to take less time than the walks. Returns whether it did.
+ * A search that the scan cannot run, or that is not valid, is left to the walks.
+ */
+template <typename T,
+          typename OutputIdxT,
+          typename CagraSampleFilterT,
+          typename IndexT,
+          typename RowDatasetT>
+bool scan_min_k_if_faster(raft::resources const& res,
+                          const search_params& params,
+                          const IndexT& index,
+                          const RowDatasetT& row_dataset,
+                          const float* dataset_norms,
+                          raft::device_matrix_view<const T, int64_t, raft::row_major> queries,
+                          raft::device_matrix_view<OutputIdxT, int64_t, raft::row_major> neighbors,
+                          raft::device_matrix_view<float, int64_t, raft::row_major> distances,
+                          const CagraSampleFilterT& sample_filter)
+{
+  constexpr bool kFiltered =
+    std::is_same_v<CagraSampleFilterT,
+                   cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t>>;
+  if constexpr (kFiltered || std::is_same_v<CagraSampleFilterT,
+                                            cuvs::neighbors::filtering::none_sample_filter>) {
+    const auto num_rows    = static_cast<uint64_t>(row_dataset.n_rows());
+    const auto num_queries = static_cast<uint64_t>(queries.extent(0));
+    // A given number of walks or of their steps is for walks.
+    if (params.search_width > 1 || params.max_iterations > 0 || !params.select_topk ||
+        params.query_bitsets != nullptr ||
+        static_cast<int64_t>(params.min_k) > neighbors.extent(1) || num_queries == 0 ||
+        !min_k_scan::supports(index.metric())) {
+      return false;
+    }
+    min_k_scan::row_filter filter;
+    if constexpr (kFiltered) {
+      const auto& bitset = sample_filter.bitset_view_;
+      const auto nbits   = bitset.get_original_nbits();
+      if (params.filter_expansion != filter_expansion_mode::PASSING_TWO_HOP ||
+          bitset.data() == nullptr || (nbits != 0 && nbits != 32)) {
+        return false;
+      }
+      filter.words    = bitset.data();
+      filter.num_bits = static_cast<uint64_t>(bitset.size());
+    }
+
+    const cudaDeviceProp& device = raft::resource::get_device_properties(res);
+    min_k_scan::scan_request scan;
+    scan.num_queries  = num_queries;
+    scan.min_k        = params.min_k;
+    scan.dataset_size = num_rows;
+    scan.dim          = row_dataset.dim();
+    scan.row_bytes    = scan.dim * sizeof(T);
+    scan.value_bytes  = std::is_same_v<T, float> ? 4 : 2;
+    scan.filtered     = kFiltered;
+    scan.device       = multi_cta_search::get_min_k_device(res);
+    scan.cache_bytes  = static_cast<uint64_t>(std::max(0, device.l2CacheSize));
+    auto walks        = multi_cta_search::make_min_k_request(params,
+                                                      num_rows,
+                                                      static_cast<uint32_t>(index.graph_degree()),
+                                                      scan.row_bytes,
+                                                      kFiltered,
+                                                      scan.device);
+    // The walks run in launches of max_queries queries.
+    const uint64_t most = static_cast<uint64_t>(std::max(1, device.maxGridSize[1]));
+    walks.num_queries = std::min(params.max_queries == 0 ? most : params.max_queries, num_queries);
+    const auto num_launches = raft::div_rounding_up_safe<uint64_t>(num_queries, walks.num_queries);
+    const auto scan_is_faster = [&](uint64_t passing) {
+      scan.num_rows = passing;
+      return min_k_scan::scan_time_us(scan) <
+             num_launches * min_k_scan::walks_time_us(walks, passing);
+    };
+    min_k_scan::passing_rows passing;
+    passing.num_rows = num_rows;
+    if (kFiltered) {
+      // Counting the rows that pass the filter takes time as well. So the search does it only if
+      // the scan is faster with the expected number of them, or, if there is none, if the walks
+      // take so long that the time to count hardly matters.
+      const double rate = params.filtering_rate >= 0.0f ? 1.0 - params.filtering_rate : 0.0;
+      if (rate > 0) {
+        if (!scan_is_faster(static_cast<uint64_t>(rate * num_rows))) { return false; }
+      } else if (num_launches * min_k_scan::walks_time_us(walks, num_rows) <
+                 min_k_scan::kCountFromUs) {
+        return false;
+      }
+    }
+    const uint32_t* ids = nullptr;
+    if (index.source_indices().has_value()) { ids = index.source_indices()->data_handle(); }
+    if (kFiltered) { passing = min_k_scan::count_passing_rows(res, filter, num_rows, ids); }
+    if (!scan_is_faster(passing.num_rows)) { return false; }
+
+    RAFT_LOG_DEBUG("# min_k = %u: exact scan of %lu rows", params.min_k, passing.num_rows);
+    const auto rows = row_dataset.data_const_view();
+    min_k_scan::search<T, OutputIdxT>(
+      res,
+      min_k_scan::dataset_rows<T>{rows.data_handle(),
+                                  num_rows,
+                                  scan.dim,
+                                  static_cast<uint32_t>(rows.stride(0)),
+                                  dataset_norms,
+                                  ids,
+                                  index.metric()},
+      filter,
+      passing,
+      queries.data_handle(),
+      static_cast<uint32_t>(queries.extent(1)),
+      params.min_k,
+      neighbors,
+      distances);
+    return true;
+  } else {
+    return false;
+  }
+}
+
+/**
  * @brief Search ANN using the constructed index.
  *
  * See the [build](#build) documentation for a usage example.
@@ -221,6 +342,11 @@ void search_main(raft::resources const& res,
                "cuvs::neighbors::hnsw::deserialize() to load it into memory before searching.");
 
   using graph_idx_type = uint32_t;
+
+  // With min_k, a search walks the graph with MULTI_CTA or, if the algorithm is left to the
+  // library, may scan the rows instead.
+  const bool may_scan = params.min_k > 0 && params.algo == search_algo::AUTO && !params.persistent;
+  if (may_scan) { params.algo = search_algo::MULTI_CTA; }
 
   const uint32_t query_logical_dim = index.dim();
   const uint32_t query_row_width   = static_cast<uint32_t>(queries.extent(1));
@@ -266,6 +392,17 @@ void search_main(raft::resources const& res,
     const float* dataset_norms_ptr = nullptr;
     if (index.metric() == cuvs::distance::DistanceType::CosineExpanded) {
       dataset_norms_ptr = index.dataset_norms().value().data_handle();
+    }
+    if (may_scan && scan_min_k_if_faster<T, OutputIdxT>(res,
+                                                        params,
+                                                        index,
+                                                        row_dataset,
+                                                        dataset_norms_ptr,
+                                                        queries,
+                                                        neighbors,
+                                                        distances,
+                                                        sample_filter)) {
+      return;
     }
     if (params.two_hop_low_latency && params.min_k == 0 && params.algo == search_algo::MULTI_CTA &&
         params.filter_expansion == filter_expansion_mode::PASSING_TWO_HOP) {
