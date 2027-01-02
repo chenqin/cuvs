@@ -352,8 +352,9 @@ struct search_params : cuvs::neighbors::search_params {
    *     `two_hop_bridges` samples each query's own bitset, except on an index with source indices,
    *     where it takes one number for all queries from `filtering_rate` when the rate is in (0, 1)
    *     and follows every bridge otherwise.
-   *   - Multi-partition search, tiered index search and dynamic batching do not support per-query
-   *     bitsets and fail when this pointer is not null.
+   *   - Multi-partition search, multi-GPU search, tiered index search, composite indexes of several
+   *     indexes and dynamic batching do not support per-query bitsets and fail when this pointer is
+   *     not null.
    *
    * The array and the bitsets must reside on the device that the search runs on and must remain
    * valid until the work that the search submits to the CUDA stream has completed.

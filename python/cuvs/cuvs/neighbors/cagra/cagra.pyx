@@ -771,8 +771,8 @@ cdef class SearchParams:
               query's bitset, except on an index with source indices, where
               it takes one number for all queries from filtering_rate and
               follows every bridge without it.
-            - Tiered index search does not support per-query bitsets and
-              fails when they are given.
+            - Multi-GPU search and tiered index search do not support
+              per-query bitsets and fail when they are given.
 
         The pointer array and the bitsets must reside on the device that
         the search runs on and must remain valid until the search has
@@ -816,7 +816,7 @@ cdef class SearchParams:
         its thread block, this step's parent node included, is below this
         value. A search that follows every bridge adds no stones: at graph
         degree 32 the automatic two_hop_bridges follows every bridge for a
-        filter that passes less than about 1.1% of the rows, so a gate above 0
+        filter that passes less than about 0.6% of the rows, so a gate above 0
         adds no stones there. To use stepping stones with such filters, set
         two_hop_bridges below the graph degree.
 

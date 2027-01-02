@@ -546,6 +546,29 @@ TEST_F(CagraFilterTwoHopTest, QueryBitsetsNeedMultiCta)
   EXPECT_THROW(search(params, 0), raft::exception);
 }
 
+// The bits of query_bitsets are the rows of one index. A composite index of several would read the
+// same bits for the rows of each of them, so it must reject them. With one index it is that index.
+TEST_F(CagraFilterTwoHopTest, CompositeIndexOfSeveralRejectsQueryBitsets)
+{
+  auto pointers        = query_pointers([](int64_t q) { return static_cast<int>(q % 2); });
+  auto params          = two_hop_params();
+  params.query_bitsets = as_query_bitsets(pointers);
+  auto neighbors       = raft::make_device_matrix<uint32_t, int64_t>(res, n_queries, k);
+  auto distances       = raft::make_device_matrix<float, int64_t>(res, n_queries, k);
+  auto search_children = [&](size_t n_children) {
+    cuvs::neighbors::composite::composite_index<float, uint32_t> composite(
+      std::vector<cagra::device_padded_index<float, uint32_t>*>(n_children, &*index));
+    composite.search(res,
+                     params,
+                     raft::make_const_mdspan(queries->view()),
+                     neighbors.view(),
+                     distances.view(),
+                     filter(0));
+  };
+  EXPECT_NO_THROW(search_children(1));
+  EXPECT_THROW(search_children(2), raft::logic_error);
+}
+
 // With SCORE_ALL, itopk_size is increased by the filtering rate. With query_bitsets the rate
 // cannot be computed from the bitset of the filter object, so the search must be rejected unless
 // filtering_rate is set.

@@ -632,6 +632,10 @@ void search(const raft::resources& clique,
     RAFT_EXPECTS(cagra_search_params->select_topk,
                  "Multi-GPU search does not support search_params::select_topk = false; use "
                  "single-GPU cagra::search instead.");
+    // The ranks search without a filter, and the bitsets are on one device.
+    RAFT_EXPECTS(cagra_search_params->query_bitsets == nullptr,
+                 "Multi-GPU search does not support search_params::query_bitsets; use single-GPU "
+                 "cagra::search instead.");
   }
 
   int64_t n_rows_per_batch = -1;

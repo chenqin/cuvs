@@ -9,7 +9,8 @@ This repository is a modified version of NVIDIA cuVS
 - **Upstream cuVS code** remains under the Apache License, Version 2.0 (see
   `LICENSE`). Nothing in this file changes the terms of the upstream code.
 - **The additions and modifications made in this repository after that
-  commit** are proprietary: Copyright (c) 2026. All rights reserved. They are not licensed under the Apache License. They include the
+  commit** are proprietary: Copyright (c) 2026 Chen Qin. All rights reserved.
+  They are not licensed under the Apache License. They include the
   two-hop filtered CAGRA search (`filter_expansion_mode::PASSING_TWO_HOP` and
   `AUTO`, per-query bitsets, the bridge count, stepping stones, the per-traversal
   multi-CTA kernels) and the other changes listed in the history of this
@@ -20,6 +21,11 @@ or otherwise reverse engineer the proprietary additions, in source or binary
 form, except under a separate written agreement with the copyright holder.
 
 ## How files are marked
+
+The copyright holder of the proprietary additions and modifications is Chen Qin.
+The lines `Copyright (c) 2026. All rights reserved.` and
+`Modifications Copyright (c) 2026. All rights reserved.` in the files of this
+repository refer to this holder.
 
 - A file added in this repository carries
   `SPDX-License-Identifier: LicenseRef-Proprietary` and a proprietary copyright

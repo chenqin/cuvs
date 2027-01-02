@@ -627,8 +627,8 @@ struct cuvsCagraSearchParams {
    *     its automatic `two_hop_bridges` samples each query's bitset, except on an index with
    *     source indices, where it takes one number for all queries from `filtering_rate` and
    *     follows every bridge when `filtering_rate` is 0.
-   *   - cuvsCagraSearchMultiPartition and cuvsTieredIndexSearch do not support per-query bitsets
-   *     and fail when this value is not 0.
+   *   - cuvsCagraSearchMultiPartition, cuvsMultiGpuCagraSearch and cuvsTieredIndexSearch do not
+   *     support per-query bitsets and fail when this value is not 0.
    *
    * The array and the bitsets must reside on the device that the search runs on and must remain
    * valid until the work that the search submits to the CUDA stream has completed (see
@@ -676,12 +676,13 @@ struct cuvsCagraSearchParams {
    * bridges reaches about `E(b) = d * p + b * d * p * (1 - p)` rows that pass.
    *
    * - 0 (default): automatic. A query follows its `b` bridges nearest to the query, where `b` is
-   *   the multiple of 8 nearest to `(10.5 - d * p) / (d * p * (1 - p))`, at least 8 and at most
-   *   the graph degree `d`. `p` is the share of set bits in up to 512 words of the query's bitset
+   *   the multiple of 8 nearest to `(target - d * p) / (d * p * (1 - p))`, at least 8 and at most
+   *   the graph degree `d`. `target` is 6.0 with stepping stones (`two_hop_stone_gate` above 0) and
+   *   10.5 without them. `p` is the share of set bits in up to 512 words of the query's bitset
    *   (of the BITSET filter, or its entry in `query_bitsets`), except on an index with source
    *   indices, whose bitset is indexed by source index: there `p` is `1 - filtering_rate`, one
-   *   share for all queries, and every bridge is followed when `filtering_rate` is 0. 10.5 and 8
-   *   were fitted at graph degree 32.
+   *   share for all queries, and every bridge is followed when `filtering_rate` is 0. The
+   *   targets and the step of 8 were fitted at graph degree 32.
    * - 1 to graph_degree - 1: that many bridges, the nearest to the query.
    * - graph_degree or more, for example CUVS_CAGRA_TWO_HOP_EVERY_BRIDGE: every bridge, in graph
    *   order.
@@ -702,7 +703,7 @@ struct cuvsCagraSearchParams {
    * most one stone, and only while the mean number of neighbors that pass the filter per parent
    * node of its thread block, this step's parent node included, is below this value. A search that
    * follows every bridge adds no stones: at graph degree 32 the automatic `two_hop_bridges` follows
-   * every bridge for a filter that passes less than about 1.1% of the rows, so a gate above 0 adds
+   * every bridge for a filter that passes less than about 0.6% of the rows, so a gate above 0 adds
    * no stones there. To use stepping stones with such filters, set `two_hop_bridges` below the
    * graph degree.
    *

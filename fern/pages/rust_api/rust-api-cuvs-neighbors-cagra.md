@@ -28,7 +28,7 @@ returning [`CagraError::Validation`] for out-of-range inputs.
 pub use crate::dataset::{CuvsDataset, Dataset, DatasetKind, DatasetView, PaddedDataset};
 ```
 
-_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:23`_
+_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:25`_
 
 ## crate::neighbors::filters::\{Bitset, Filter\}
 
@@ -36,7 +36,7 @@ _Source: `rust/cuvs/src/neighbors/cagra/mod.rs:23`_
 pub use crate::neighbors::filters::{Bitset, Filter};
 ```
 
-_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:24`_
+_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:26`_
 
 ## index::\{DeserializedIndex, Index\}
 
@@ -44,7 +44,7 @@ _Source: `rust/cuvs/src/neighbors/cagra/mod.rs:24`_
 pub use index::{DeserializedIndex, Index};
 ```
 
-_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:25`_
+_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:27`_
 
 ## params::\{IndexParams, SearchParams\}
 
@@ -52,7 +52,7 @@ _Source: `rust/cuvs/src/neighbors/cagra/mod.rs:25`_
 pub use params::{IndexParams, SearchParams};
 ```
 
-_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:26`_
+_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:28`_
 
 ## GraphBuildAlgo
 
@@ -66,7 +66,7 @@ pub enum GraphBuildAlgo {
 
 Algorithm for building the internal k-NN graph.
 
-_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:34`_
+_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:36`_
 
 ## SearchAlgo
 
@@ -80,7 +80,7 @@ pub enum SearchAlgo {
 
 Search kernel implementation.
 
-_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:74`_
+_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:76`_
 
 ## HashMode
 
@@ -94,7 +94,7 @@ pub enum HashMode {
 
 Hash-table mode used during search.
 
-_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:110`_
+_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:112`_
 
 ## FilterExpansion
 
@@ -123,15 +123,16 @@ converges slowly and needs a much larger `itopk_size` than
 ([`brute_force`](crate::neighbors::brute_force) with a bitset filter) for
 such filters.
 
-[`FilterExpansion::PassingTwoHop`] is implemented by
-[`SearchAlgo::MultiCta`] only. It selects [`SearchAlgo::MultiCta`] when
-`algo` is [`SearchAlgo::Auto`], unless `persistent` is set. The other
-algorithms ignore it and log a warning. `algo` defaults to
-[`SearchAlgo::SingleCta`], so it must be set to [`SearchAlgo::MultiCta`]
-(or [`SearchAlgo::Auto`]) for [`FilterExpansion::PassingTwoHop`] to take
-effect. The value has no effect on a search without a filter.
+Both [`SearchAlgo::MultiCta`] and [`SearchAlgo::SingleCta`] (including
+persistent search) implement [`FilterExpansion::PassingTwoHop`]. It selects
+[`SearchAlgo::MultiCta`] when `algo` is [`SearchAlgo::Auto`], unless
+`persistent` is set. [`SearchAlgo::MultiKernel`] ignores it and logs a
+warning. `algo` defaults to [`SearchAlgo::SingleCta`]; set it to
+[`SearchAlgo::MultiCta`] (or [`SearchAlgo::Auto`]) for higher throughput at
+larger `itopk_size` or batch sizes. The value has no effect on a search
+without a filter.
 
-_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:165`_
+_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:168`_
 
 ## CagraError
 
@@ -145,4 +146,4 @@ pub enum CagraError {
 
 Error type for CAGRA operations.
 
-_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:220`_
+_Source: `rust/cuvs/src/neighbors/cagra/mod.rs:223`_

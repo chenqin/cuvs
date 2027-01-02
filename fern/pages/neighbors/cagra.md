@@ -1104,7 +1104,7 @@ A bitset filter applies the same bitset to every query of a search call. When th
 - The array must hold a pointer for every query of the call.
 - `algo` must be `MULTI_CTA`, or `AUTO`, which then selects `MULTI_CTA` unless `persistent` is set. The search fails with any other algorithm. Search parameters created by `cuvsCagraSearchParamsCreate` have `algo` set to `SINGLE_CTA`, so in C, Rust, and Go, set `algo` to `MULTI_CTA` (or `AUTO`).
 - With `SCORE_ALL`, `filtering_rate` must be set, because the rate is not computed from per-query bitsets. `PASSING_TWO_HOP` does not need it, except on an index with source indices: there its automatic `two_hop_bridges` takes the count from `filtering_rate`, and follows every bridge without it.
-- Multi-partition search, tiered-index search, and dynamic batching reject `query_bitsets`.
+- Multi-partition search, multi-GPU search, tiered-index search, composite indexes of several indexes, and dynamic batching reject `query_bitsets`.
 - The pointer array and every bitset it points to must stay valid until the search has completed its work on the CUDA stream.
 
 Python accepts the device address of the pointer array or a one-dimensional device array of `uint64` addresses, such as a CuPy array. Rust (`SearchParams::set_query_bitsets`), Java (`CagraSearchParams.Builder.withQueryBitsets`), and Go (`SearchParams.SetQueryBitsets`) take the device address of the pointer array.

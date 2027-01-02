@@ -46,6 +46,10 @@ void composite_index<T, IdxT, OutputIdxT>::search(
   RAFT_EXPECTS(
     params.traversal == cuvs::neighbors::cagra::traversal_codes::DATASET,
     "search_params::traversal is not supported for a composite index of several indexes");
+  // Every child would read the bits of the first rows of the bitsets, by its own row numbers.
+  RAFT_EXPECTS(
+    params.query_bitsets == nullptr,
+    "search_params::query_bitsets is not supported for a composite index of several indexes");
 
   size_t num_queries = queries.extent(0);
   size_t K           = neighbors.extent(1);

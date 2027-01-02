@@ -100,9 +100,9 @@ TEST_F(mg_cagra_padded_host_test, aligned_rows_are_viewed) { this->run(8); }
 
 TEST_F(mg_cagra_padded_host_test, unaligned_rows_take_the_padded_width) { this->run(7); }
 
-// The codes of search_params::traversal are on one device, and every rank searches with the same
-// parameters, so a multi-GPU search must reject them.
-TEST(mg_cagra, rejects_traversal_codes)
+// The codes of search_params::traversal and the bitsets of search_params::query_bitsets are on one
+// device, and every rank searches with the same parameters, so a multi-GPU search must reject them.
+TEST(mg_cagra, rejects_traversal_codes_and_query_bitsets)
 {
   raft::device_resources_snmg clique;
   constexpr int64_t n_rows = 1000, dim = 16, n_queries = 4, k = 1;
@@ -142,6 +142,18 @@ TEST(mg_cagra, rejects_traversal_codes)
     search_params.traversal_data      = rows.data();
     search_params.traversal_row_bytes = dim;
     EXPECT_THROW(search(search_params), raft::logic_error);
+
+    // Neither are the bitsets. Without the check, the exception of a rank ends the process.
+    const std::vector<const uint32_t*> bitsets(n_queries, nullptr);
+    for (auto search_mode : {LOAD_BALANCER, ROUND_ROBIN}) {
+      for (auto algo : {cagra::search_algo::AUTO, cagra::search_algo::MULTI_CTA}) {
+        mg_search_params<cagra::search_params> bitset_params;
+        bitset_params.search_mode   = search_mode;
+        bitset_params.algo          = algo;
+        bitset_params.query_bitsets = bitsets.data();
+        EXPECT_THROW(search(bitset_params), raft::logic_error);
+      }
+    }
   }
 }
 

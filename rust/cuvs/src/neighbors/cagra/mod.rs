@@ -155,13 +155,14 @@ impl From<ffi::cuvsCagraHashMode> for HashMode {
 /// ([`brute_force`](crate::neighbors::brute_force) with a bitset filter) for
 /// such filters.
 ///
-/// [`FilterExpansion::PassingTwoHop`] is implemented by
-/// [`SearchAlgo::MultiCta`] only. It selects [`SearchAlgo::MultiCta`] when
-/// `algo` is [`SearchAlgo::Auto`], unless `persistent` is set. The other
-/// algorithms ignore it and log a warning. `algo` defaults to
-/// [`SearchAlgo::SingleCta`], so it must be set to [`SearchAlgo::MultiCta`]
-/// (or [`SearchAlgo::Auto`]) for [`FilterExpansion::PassingTwoHop`] to take
-/// effect. The value has no effect on a search without a filter.
+/// Both [`SearchAlgo::MultiCta`] and [`SearchAlgo::SingleCta`] (including
+/// persistent search) implement [`FilterExpansion::PassingTwoHop`]. It selects
+/// [`SearchAlgo::MultiCta`] when `algo` is [`SearchAlgo::Auto`], unless
+/// `persistent` is set. [`SearchAlgo::MultiKernel`] ignores it and logs a
+/// warning. `algo` defaults to [`SearchAlgo::SingleCta`]; set it to
+/// [`SearchAlgo::MultiCta`] (or [`SearchAlgo::Auto`]) for higher throughput at
+/// larger `itopk_size` or batch sizes. The value has no effect on a search
+/// without a filter.
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FilterExpansion {
