@@ -1276,6 +1276,7 @@ pub struct cuvsCagraSearchParams {
     pub two_hop_bridges: u32,
     pub two_hop_stone_gate: f32,
     pub two_hop_low_latency: bool,
+    pub min_k: u32,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
@@ -1340,6 +1341,8 @@ const _: () = {
         [::std::mem::offset_of!(cuvsCagraSearchParams, two_hop_stone_gate) - 180usize];
     ["Offset of field: cuvsCagraSearchParams::two_hop_low_latency"]
         [::std::mem::offset_of!(cuvsCagraSearchParams, two_hop_low_latency) - 184usize];
+    ["Offset of field: cuvsCagraSearchParams::min_k"]
+        [::std::mem::offset_of!(cuvsCagraSearchParams, min_k) - 188usize];
 };
 pub type cuvsCagraSearchParams_t = *mut cuvsCagraSearchParams;
 unsafe extern "C" {

@@ -203,6 +203,11 @@ TEST(dynamic_batching_upstream_params, query_bitsets_rejected)
   upstream_params.query_bitsets = nullptr;
   upstream_params.select_topk   = false;
   EXPECT_THROW(make_index(upstream_params), raft::logic_error);
+
+  // The same holds for the unordered rows of a search with min_k.
+  upstream_params.select_topk = true;
+  upstream_params.min_k       = k;
+  EXPECT_THROW(make_index(upstream_params), raft::logic_error);
 }
 
 }  // namespace cuvs::neighbors::dynamic_batching

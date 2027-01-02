@@ -766,6 +766,51 @@ struct cuvsCagraSearchParams {
    * See cuvs::neighbors::cagra::search_params::two_hop_low_latency for the details.
    */
   bool two_hop_low_latency;
+
+  /**
+   * Candidate generation: a query returns at least `min_k` rows near it, in any order, instead of
+   * the `k` nearest rows found. This is for a caller that scores the rows again, or selects from
+   * them by something else, and has a use for hundreds to a million of them. Default: 0, which is
+   * off.
+   *
+   * With a value above 0, the thread blocks of the search are walks over the graph that write every
+   * row that they score near the query straight to the output. No top-k selection follows, and the
+   * query ends when its walks have written `min_k` rows. The number of columns of `neighbors` and
+   * `distances` is the most rows that a query returns. It must be at least `min_k` and has no upper
+   * limit.
+   *
+   * The rows of a query are unique, all pass the filter, and are in no particular order. They are
+   * near the query, but they are not the `min_k` nearest rows: a larger `min_k` holds more of the
+   * nearest rows. A query has fewer than `min_k` rows only if the filter passes too few, if its
+   * walks find no more, which can happen when `min_k` is close to the number of rows that pass or
+   * when hardly any row passes, or if a given `max_iterations` ends its walks before. The rows are
+   * in the first columns. The columns after them are empty: they hold the index 0xFFFFFFFF, also
+   * when `neighbors` has a 64-bit type, and the worst distance for the metric.
+   *
+   * `itopk_size` has no part in this search. The number of walks per query is planned for the least
+   * time of a launch with `max_queries` queries on the GPU of the search, from what the device
+   * reports of itself. When several threads search on the same GPU at the same time with few
+   * queries each, it can help to set `max_queries` to the number of queries of all of them. A
+   * `search_width` above 1 sets the number of walks: with fewer walks the rows are nearer to the
+   * query, and a call with few queries takes longer. A given `max_iterations` ends every walk after
+   * that many steps.
+   *
+   * For a batch of 64 queries or more that asks for more than a few percent of the rows that pass
+   * the filter, an exact scan of those rows by matrix product is faster. For fewer queries, and
+   * most of all for a single one, the walks stay ahead for longer.
+   *
+   * Only cuvsCagraSearch supports it, with MULTI_CTA and, for a search with a filter, with
+   * CUVS_CAGRA_FILTER_PASSING_TWO_HOP. Every other search fails when `min_k` is not 0.
+   * cuvsCagraSearchParamsCreate leaves `algo` at SINGLE_CTA and `filter_expansion` at
+   * CUVS_CAGRA_FILTER_SCORE_ALL: set `algo` to MULTI_CTA or AUTO, and for a search with a filter
+   * also `filter_expansion`.
+   *
+   * A program that makes a cuvsCagraSearchParams without cuvsCagraSearchParamsCreate must be
+   * compiled with this header and must zero the struct before it sets the fields.
+   *
+   * See cuvs::neighbors::cagra::search_params::min_k for the details.
+   */
+  uint32_t min_k;
 };
 
 typedef struct cuvsCagraSearchParams* cuvsCagraSearchParams_t;
@@ -781,6 +826,9 @@ typedef struct cuvsCagraSearchParams* cuvsCagraSearchParams_t;
 
 /** @brief Defined when cuvsCagraSearchParams has `two_hop_low_latency`. */
 #define CUVS_CAGRA_HAS_TWO_HOP_LOW_LATENCY 1
+
+/** @brief Defined when cuvsCagraSearchParams has `min_k`. */
+#define CUVS_CAGRA_HAS_MIN_K 1
 
 /** `two_hop_bridges` value with which CUVS_CAGRA_FILTER_PASSING_TWO_HOP follows every bridge. */
 #define CUVS_CAGRA_TWO_HOP_EVERY_BRIDGE 0xFFFFFFFFu

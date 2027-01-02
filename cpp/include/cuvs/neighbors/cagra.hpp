@@ -157,7 +157,10 @@ struct search_params : cuvs::neighbors::search_params {
    */
   size_t itopk_size = 64;
 
-  /** Upper limit of search iterations. Auto select when 0 (see also `two_hop_low_latency`). */
+  /**
+   * Upper limit of search iterations. Auto select when 0 (see also `two_hop_low_latency` and
+   * `min_k`).
+   */
   size_t max_iterations = 0;
 
   // In the following we list additional search parameters for fine tuning.
@@ -516,6 +519,72 @@ struct search_params : cuvs::neighbors::search_params {
    * 100,000 typically has 2^18 entries, which allows 16,384 queries per batch.
    */
   bool select_topk = true;
+
+  /**
+   * Candidate generation: a query returns at least `min_k` rows near it, in any order, instead of
+   * the `k` nearest rows found. This is for a caller that scores the rows again, or selects from
+   * them by something else, and has a use for hundreds to a million of them. 0 (default) is off.
+   *
+   * The thread blocks of a MULTI_CTA search are walks over the graph. Without `min_k`, each of them
+   * returns the 32 nearest rows that it has seen, and a top-k selection over the walks of a query
+   * follows. With `min_k` > 0 nothing is selected or sorted, and no walk waits for another:
+   *   - The walks of a query share a table of the rows that they have scored, and go on only to
+   *     rows that are not in it.
+   *   - A walk that has come near the query writes every row that it scores straight to the next
+   *     free columns of the output.
+   *   - The query ends when its walks have written `min_k` rows.
+   *
+   * Output, with `C` the number of columns of `neighbors` and `distances`. `C` is the most rows
+   * that a query returns. It must be at least `min_k` and has no upper limit.
+   *   - The rows of a query are unique, all pass the filter, and are in no particular order. Their
+   *     distances are the ones that the search computed, as without `min_k`.
+   *   - A query has fewer than `min_k` rows only if the filter passes too few, if its walks find no
+   *     more, which can happen when `min_k` is close to the number of rows that pass or when hardly
+   *     any row passes, or if a given `max_iterations` ends its walks before. Columns beyond
+   *     `min_k` take the rows of the last steps, which are scored anyway.
+   *   - The rows are in the first columns. The columns after them are empty: they hold the index
+   *     `std::numeric_limits<uint32_t>::max()` (also when `neighbors` has a 64-bit type and when
+   *     the index has source indices) and the worst distance as post-processed for the metric.
+   *   - The rows are near the query, but they are not the `min_k` nearest rows. A larger `min_k`
+   *     holds more of the nearest rows. To get those in order, select over `distances`, for example
+   *     with `cuvs::selection::select_k`: the empty columns come last in that order. The exception
+   *     is a CosineExpanded query whose norm is zero: all of its columns have the same distance, so
+   *     test the index after the selection too.
+   *
+   * Other parameters:
+   *   - `itopk_size`, `min_iterations`, the `hashmap_*` parameters, `two_hop_bridges` (a step goes
+   *     on over the bridges of its parents until it has found 512 rows that pass),
+   *     `two_hop_stone_gate` and `two_hop_low_latency` have no part in this search.
+   *   - The number of walks per query is planned for the least time of a launch with `max_queries`
+   *     queries (automatic: those of the call), on the GPU of the search: from its multiprocessors,
+   *     the threads and registers of each, its memory bandwidth, and the size of a row. Few queries
+   *     get many walks each, and many queries few. When several threads search on the same GPU at
+   *     the same time with few queries each, it can help to set `max_queries` to the number of
+   *     queries of all of them: compare both.
+   *   - A `search_width` above 1 sets the number of walks per query. With fewer walks each of them
+   *     writes more rows, so the rows of the query are nearer to it, and a call with few queries
+   *     takes longer.
+   *   - `max_iterations` > 0 ends every walk after this many steps, also when the query has fewer
+   *     than `min_k` rows then. 0 sets no such limit.
+   *   - Memory: a query has a table with a bit per row of the index or, if that is less, 16 to 32
+   *     bits per row that its walks are expected to score. In the smaller table rows share bits,
+   *     and the walks pass over a few percent of the rows, those whose bit another one has set.
+   *   - The first search of a process links its kernels, which can take a second or two. Searches
+   *     with and without a filter have different ones. Run one search before the latency of a call
+   *     matters.
+   *
+   * A scan of all rows that pass the filter finds the nearest ones exactly, in a time that hardly
+   * depends on `min_k`. For a batch of 64 queries or more, a scan by matrix product is faster than
+   * the walks once `min_k` is more than a few percent of the rows that pass. For fewer queries, and
+   * most of all for a single one, the walks stay ahead for longer.
+   *
+   * Only `cagra::search` of a single index supports `min_k`, with MULTI_CTA (AUTO selects it) and
+   * without a filter or with `PASSING_TWO_HOP` (`filter_expansion` = AUTO selects it). Every other
+   * search fails when `min_k` is not 0: `SCORE_ALL` with a filter, another algorithm, `persistent`,
+   * `select_topk` = false, multi-partition, multi-GPU, tiered and composite index search, dynamic
+   * batching, and the searches of an index build and of k-means.
+   */
+  uint32_t min_k = 0;
 };
 
 /**

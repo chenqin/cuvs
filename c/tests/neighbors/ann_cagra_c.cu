@@ -23,6 +23,7 @@
 #include <cuvs/neighbors/cagra.h>
 #include <cuvs/neighbors/hnsw.h>
 #include <random>
+#include <set>
 #include <string>
 #include <type_traits>
 #include <unistd.h>
@@ -1275,7 +1276,8 @@ TEST(CagraC, TwoHopBridgesReachTheSearch)
 // without them (-1, never), each repeatably, and a gate that is not a number is rejected. A uniform
 // 1% filter gives a parent node about 0.3 passing neighbors, so the gate of 4 is open in nearly
 // every step. Stones need the nearest bridges, which two_hop_bridges = 8 selects: at this pass rate
-// the automatic number follows every bridge. two_hop_low_latency is checked on the same index.
+// the automatic number follows every bridge. two_hop_low_latency and min_k are checked on the same
+// index.
 TEST(CagraC, TwoHopStoneGateReachesTheSearch)
 {
   cuvsResources_t res;
@@ -1354,6 +1356,7 @@ TEST(CagraC, TwoHopStoneGateReachesTheSearch)
   cuvsCagraSearchParamsCreate(&search_params);
   EXPECT_EQ(search_params->two_hop_stone_gate, 0.0f);
   EXPECT_FALSE(search_params->two_hop_low_latency);
+  EXPECT_EQ(search_params->min_k, 0u);
   search_params->algo             = MULTI_CTA;
   search_params->filter_expansion = CUVS_CAGRA_FILTER_PASSING_TWO_HOP;
   search_params->itopk_size       = 32;
@@ -1396,6 +1399,48 @@ TEST(CagraC, TwoHopStoneGateReachesTheSearch)
     EXPECT_TRUE(row == 0xffffffffu || (row < n_rows && ((words[row / 32] >> (row % 32)) & 1u)))
       << "returned row " << row;
   }
+  search_params->two_hop_low_latency = false;
+  search_params->max_queries         = 0;
+
+  // min_k reaches the search: the 200 columns of a query hold at least 100 unique rows that pass
+  // the filter, and then the empty columns. A min_k above the number of columns is rejected. Every
+  // 20th row passes from here on, since the first filter passes only about 100 rows.
+  words.assign(words.size(), 0u);
+  for (int64_t i = 0; i < n_rows; i += 20) {
+    words[i / 32] |= 1u << (i % 32);
+  }
+  raft::copy(filter_d.data(), words.data(), words.size(), stream);
+  constexpr int64_t n_columns = 200, least = 100;
+  rmm::device_uvector<uint32_t> wide_neighbors_d(n_queries * n_columns, stream);
+  rmm::device_uvector<float> wide_distances_d(n_queries * n_columns, stream);
+  auto wide_neighbors = make_device_matrix_tensor(wide_neighbors_d.data(), n_queries, n_columns);
+  auto wide_distances = make_device_matrix_tensor(wide_distances_d.data(), n_queries, n_columns);
+  auto run_min_k      = [&](uint32_t min_k) {
+    search_params->min_k = min_k;
+    return cuvsCagraSearch(
+      res, search_params, index, &queries_tensor, &wide_neighbors, &wide_distances, prefilter);
+  };
+  EXPECT_NE(run_min_k(n_columns + 1), CUVS_SUCCESS);
+  ASSERT_EQ(run_min_k(least), CUVS_SUCCESS) << cuvsGetLastErrorText();
+  std::vector<uint32_t> wide(n_queries * n_columns);
+  raft::copy(wide.data(), wide_neighbors_d.data(), wide.size(), stream);
+  cuvsStreamSync(res);
+  for (int64_t q = 0; q < n_queries; q++) {
+    std::set<uint32_t> found;
+    int64_t n_found = 0;
+    for (int64_t j = 0; j < n_columns; j++) {
+      const uint32_t row = wide[q * n_columns + j];
+      if (row == 0xffffffffu) { continue; }
+      EXPECT_EQ(n_found, j) << "query " << q << " has an empty column before a row";
+      n_found++;
+      found.insert(row);
+      EXPECT_TRUE(row < n_rows && ((words[row / 32] >> (row % 32)) & 1u)) << "returned row " << row;
+    }
+    EXPECT_EQ(static_cast<int64_t>(found.size()), n_found) << "query " << q;
+    EXPECT_GE(n_found, least) << "query " << q;
+  }
+  free_tensor(wide_neighbors);
+  free_tensor(wide_distances);
 
   free_tensor(queries_tensor);
   free_tensor(neighbors_tensor);

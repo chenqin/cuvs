@@ -507,6 +507,15 @@ void search(raft::resources const& res,
             raft::device_matrix_view<float, int64_t, raft::row_major> distances,
             const cuvs::neighbors::filtering::base_filter& sample_filter_ref)
 {
+  if (params.min_k > 0 && params.filter_expansion == filter_expansion_mode::AUTO) {
+    // A filtered search with min_k needs PASSING_TWO_HOP, so AUTO has nothing to choose. A search
+    // without a filter is planned as SCORE_ALL below, whatever this value.
+    search_params params_copy    = params;
+    params_copy.filter_expansion = filter_expansion_mode::PASSING_TWO_HOP;
+    return cagra::search<T, IdxT, DatasetViewT, OutputIdxT>(
+      res, params_copy, idx, queries, neighbors, distances, sample_filter_ref);
+  }
+
   try {
     using none_filter_type    = cuvs::neighbors::filtering::none_sample_filter;
     auto& sample_filter       = dynamic_cast<const none_filter_type&>(sample_filter_ref);

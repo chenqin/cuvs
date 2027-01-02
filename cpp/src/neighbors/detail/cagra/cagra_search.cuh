@@ -96,7 +96,11 @@ void search_main_core(
   const DataT* queries_buf{};
   uint32_t query_row_stride{};
   std::unique_ptr<cuvs::neighbors::device_padded_dataset<DataT, int64_t>> queries_padded_own;
-  if (cuvs::neighbors::matrix_row_width_matches_cagra_required(queries)) {
+  if (params.min_k > 0) {
+    // This kernel takes the queries as they are, at any pitch (min_k_kernel_params::query_stride).
+    queries_buf      = queries.data_handle();
+    query_row_stride = static_cast<uint32_t>(queries.extent(1));
+  } else if (cuvs::neighbors::matrix_row_width_matches_cagra_required(queries)) {
     auto v           = cuvs::neighbors::make_device_padded_dataset_view(res, queries);
     queries_buf      = v.data_const_view().data_handle();
     query_row_stride = v.data_const_view().stride(0);
@@ -106,7 +110,7 @@ void search_main_core(
     queries_buf        = v.data_const_view().data_handle();
     query_row_stride   = v.data_const_view().stride(0);
   }
-  const bool can_batch_n_queries = (query_row_stride == query_logical_dim);
+  const bool can_batch_n_queries = params.min_k > 0 || query_row_stride == query_logical_dim;
 
   using CagraSampleFilterT_s = typename CagraSampleFilterT_Selector<CagraSampleFilterT>::type;
   std::unique_ptr<
@@ -122,6 +126,7 @@ void search_main_core(
       can_batch_n_queries ? std::min<uint64_t>(params.max_queries, queries.extent(0)) : 1);
 
   plan->check(topk);
+  plan->query_row_stride = query_row_stride;
 
   RAFT_LOG_DEBUG("Cagra search");
   const uint32_t max_queries = plan->max_queries;
@@ -262,7 +267,7 @@ void search_main(raft::resources const& res,
     if (index.metric() == cuvs::distance::DistanceType::CosineExpanded) {
       dataset_norms_ptr = index.dataset_norms().value().data_handle();
     }
-    if (params.two_hop_low_latency && params.algo == search_algo::MULTI_CTA &&
+    if (params.two_hop_low_latency && params.min_k == 0 && params.algo == search_algo::MULTI_CTA &&
         params.filter_expansion == filter_expansion_mode::PASSING_TWO_HOP) {
       // With search_params::two_hop_low_latency, a small launch computes its distances with larger
       // teams (see search_multi_cta_small_launch.hpp). The launch is the batch size of the plan:
@@ -431,6 +436,8 @@ void search_multi_partition(
                "search_params::traversal is not supported for multi-partition search");
   RAFT_EXPECTS(params.select_topk,
                "search_params::select_topk = false is not supported for multi-partition search");
+  RAFT_EXPECTS(params.min_k == 0,
+               "search_params::min_k is not supported for multi-partition search");
   params.filter_expansion = filter_expansion_mode::SCORE_ALL;
 
   // The index type in this signature pins the dataset view to the default, so every partition is

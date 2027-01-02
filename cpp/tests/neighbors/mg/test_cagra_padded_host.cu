@@ -91,6 +91,9 @@ class mg_cagra_padded_host_test : public ::testing::Test {
     // The results of the GPUs are merged by distance: a search without a top-k is rejected.
     search_params.select_topk = false;
     ASSERT_THROW(search(), raft::logic_error);
+    search_params.select_topk = true;
+    search_params.min_k       = k;
+    ASSERT_THROW(search(), raft::logic_error);
   }
 
   raft::device_resources_snmg clique_;

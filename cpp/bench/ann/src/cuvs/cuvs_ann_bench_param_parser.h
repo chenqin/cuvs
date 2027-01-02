@@ -529,6 +529,9 @@ constexpr bool kHasCagraTwoHopLowLatency = requires(P p) { p.two_hop_low_latency
 template <typename Dummy, typename P = cuvs::neighbors::cagra::search_params>
 constexpr bool kHasCagraSelectTopk = requires(P p) { p.select_topk; };
 
+template <typename Dummy, typename P = cuvs::neighbors::cagra::search_params>
+constexpr bool kHasCagraMinK = requires(P p) { p.min_k; };
+
 template <typename T, typename IdxT>
 void parse_search_param(const nlohmann::json& conf,
                         typename cuvs::bench::cuvs_cagra<T, IdxT>::search_param& param)
@@ -555,6 +558,7 @@ void parse_search_param(const nlohmann::json& conf,
     "num_random_samplings",
     "filtering_rate",
     "select_topk",
+    "min_k",
     "label",
     "dynamic_batching",
     "dynamic_batching_max_batch_size",
@@ -657,6 +661,16 @@ void parse_search_param(const nlohmann::json& conf,
       p_ref.select_topk = sel;
     } else if (!sel) {
       THROW("select_topk=false requires fork two-hop support");
+    }
+  }
+  if (conf.contains("min_k")) {
+    // The search returns `k` columns, or `refine_ratio` times as many for the refinement.
+    const uint32_t min_k = conf.at("min_k").get<uint32_t>();
+    if constexpr (kHasCagraMinK<T>) {
+      auto& p_ref = param.p;
+      p_ref.min_k = min_k;
+    } else if (min_k > 0) {
+      THROW("min_k requires fork min_k support");
     }
   }
   if (conf.contains("filtering_rate")) {

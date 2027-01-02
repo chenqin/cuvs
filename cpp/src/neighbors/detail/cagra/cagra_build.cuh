@@ -1,6 +1,8 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+ * Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
  */
 #pragma once
 
@@ -734,6 +736,9 @@ auto iterative_build_graph(raft::resources const& res,
 
   const auto& iter_params =
     std::get<cagra::graph_build_params::iterative_search_params>(params.graph_build_params);
+  RAFT_EXPECTS(iter_params.min_k == 0,
+               "The iterative graph build does not support search_params::min_k: it needs the "
+               "nearest rows in order of distance.");
   RAFT_LOG_INFO("Build search params: search_width=%zu, max_iterations=%zu",
                 iter_params.search_width,
                 iter_params.max_iterations);

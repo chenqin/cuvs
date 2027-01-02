@@ -236,6 +236,9 @@ void search(raft::resources const& res,
   RAFT_EXPECTS(search_params.select_topk,
                "tiered_index::search does not support search_params::select_topk = false; use "
                "direct cagra::search instead.");
+  RAFT_EXPECTS(search_params.min_k == 0,
+               "tiered_index::search does not support search_params::min_k; use direct "
+               "cagra::search instead.");
   std::shared_lock<std::shared_mutex> lock(index.ann_mutex);
   index.state->search(
     res, search_params, cagra::search, queries, neighbors, distances, sample_filter);
@@ -262,6 +265,9 @@ void search(raft::resources const& res,
   RAFT_EXPECTS(search_params.select_topk,
                "tiered_index::search does not support search_params::select_topk = false; use "
                "direct cagra::search instead.");
+  RAFT_EXPECTS(search_params.min_k == 0,
+               "tiered_index::search does not support search_params::min_k; use direct "
+               "cagra::search instead.");
   std::shared_lock<std::shared_mutex> lock(index.ann_mutex);
   if (!index.state->ann_index) {
     index.state->search(

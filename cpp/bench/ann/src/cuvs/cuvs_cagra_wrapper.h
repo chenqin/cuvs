@@ -26,6 +26,7 @@
 #include <raft/core/logger.hpp>
 #include <raft/core/memory_type.hpp>
 #include <raft/core/operators.hpp>
+#include <raft/linalg/map.cuh>
 #include <raft/linalg/unary_op.cuh>
 #include <raft/util/cudart_utils.hpp>
 
@@ -71,6 +72,18 @@ inline void maybe_log_cagra_persistent_concurrency_hint(bool persistent_search)
     "--threads=1:%u`).",
     threads_rec);
 }
+
+/**
+ * An empty column of a search holds the largest uint32 as its row, which the refinement on the
+ * device would read. This is the row that it leaves out.
+ */
+struct empty_column_to_invalid_row {
+  template <typename IndexT>
+  RAFT_INLINE_FUNCTION auto operator()(IndexT row) const -> IndexT
+  {
+    return row == static_cast<IndexT>(0xffffffffu) ? static_cast<IndexT>(-1) : row;
+  }
+};
 
 /** Whether the GPU can dereference this pointer: device, managed or mapped host memory. */
 inline auto is_device_accessible(const void* ptr) -> bool
@@ -954,6 +967,17 @@ void cuvs_cagra<T, IdxT>::search(
     search_base(queries, batch_size, k, neighbors, distances);
   } else {
     search_base(queries, batch_size, k0, candidates_ptr, candidate_dists_ptr);
+    if constexpr (requires(const cuvs::neighbors::cagra::search_params& sp_ref) { sp_ref.min_k; }) {
+      // A search with min_k leaves columns empty as a rule.
+      if (search_params_.min_k > 0) {
+        raft::linalg::map(res,
+                          raft::make_device_vector_view<algo_base::index_type, int64_t>(
+                            candidates_ptr, batch_size * k0),
+                          detail::empty_column_to_invalid_row{},
+                          raft::make_device_vector_view<const algo_base::index_type, int64_t>(
+                            candidates_ptr, batch_size * k0));
+      }
+    }
 
     if (mem_type == MemoryType::kHostPinned && uses_stream()) {
       // If the algorithm uses a stream to synchronize (non-persistent kernel), but the data is in

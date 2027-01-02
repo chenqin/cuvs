@@ -869,6 +869,47 @@ cdef class SearchParams:
         single-query calls in flight at the same time, compare both values, or
         set max_queries to the number of queries in flight.
 
+    min_k: int, default = 0
+        Candidate generation: a query returns at least min_k rows near it, in
+        any order, instead of the k nearest rows found. This is for a caller
+        that scores the rows again, or selects from them by something else, and
+        has a use for hundreds to a million of them. 0 is off.
+
+        With a value above 0, the thread blocks of the search are walks over
+        the graph that write every row that they score near the query straight
+        to the output. No top-k selection follows, and the query ends when its
+        walks have written min_k rows. The k of search() is the number of
+        result columns: the most rows that a query returns. It must be at least
+        min_k and has no upper limit.
+
+        The rows of a query are unique, all pass the filter, and are in no
+        particular order. They are near the query, but they are not the min_k
+        nearest rows: a larger min_k holds more of the nearest rows. A query
+        has fewer than min_k rows only if the filter passes too few, if its
+        walks find no more, which can happen when min_k is close to the number
+        of rows that pass or when hardly any row passes, or if a given
+        max_iterations ends its walks before.
+        The rows are in the first columns. The columns after them are empty:
+        they hold the index 4294967295 and the worst distance for the metric.
+
+        itopk_size has no part in this search. The number of walks per query is
+        planned for the least time of a launch with max_queries queries on the
+        GPU of the search, from what the device reports of itself. When several
+        threads search on the same GPU at the same time with few queries each,
+        it can help to set max_queries to the number of queries of all of them.
+        A search_width above 1 sets the number of walks: with fewer walks the
+        rows are nearer to the query, and a call with few queries takes longer.
+        A given max_iterations ends every walk after that many steps.
+
+        For a batch of 64 queries or more that asks for more than a few percent
+        of the rows that pass the filter, an exact scan of those rows by matrix
+        product is faster. For fewer queries, and most of all for a single one,
+        the walks stay ahead for longer.
+
+        Only the multi_cta algorithm supports it ("auto" selects it), without a
+        filter or with filter_expansion "passing_two_hop". Every other search
+        fails when min_k is not 0.
+
     """
 
     def __cinit__(self):
@@ -900,7 +941,8 @@ cdef class SearchParams:
                  query_bitsets=None,
                  two_hop_bridges=0,
                  two_hop_stone_gate=0.0,
-                 two_hop_low_latency=False
+                 two_hop_low_latency=False,
+                 min_k=0
                  ):
         self.params.max_queries = max_queries
         self.params.itopk_size = itopk_size
@@ -951,6 +993,7 @@ cdef class SearchParams:
         self.params.two_hop_bridges = two_hop_bridges
         self.params.two_hop_stone_gate = two_hop_stone_gate
         self.params.two_hop_low_latency = two_hop_low_latency
+        self.params.min_k = min_k
 
         if query_bitsets is not None:
             if hasattr(query_bitsets, "__cuda_array_interface__"):
@@ -974,7 +1017,8 @@ cdef class SearchParams:
                         "num_random_samplings", "rand_xor_mask",
                         "filtering_rate", "filter_expansion",
                         "query_bitsets", "two_hop_bridges",
-                        "two_hop_stone_gate", "two_hop_low_latency"]]
+                        "two_hop_stone_gate", "two_hop_low_latency",
+                        "min_k"]]
         return "SearchParams(type=CAGRA, " + (", ".join(attr_str)) + ")"
 
     def get_handle(self):
@@ -1061,6 +1105,10 @@ cdef class SearchParams:
     def two_hop_low_latency(self):
         return self.params.two_hop_low_latency
 
+    @property
+    def min_k(self):
+        return self.params.min_k
+
 
 @auto_sync_resources
 @auto_convert_output
@@ -1084,7 +1132,8 @@ def search(SearchParams search_params,
     queries : CUDA array interface compliant matrix shape (n_samples, dim)
         Supported dtype [float, int8, uint8]
     k : int
-        The number of neighbors.
+        The number of neighbors. With the min_k of search_params above 0, the
+        number of result columns: the most rows that a query returns.
     neighbors : Optional CUDA array interface compliant matrix shape
                 (n_queries, k), dtype int64_t. If supplied, neighbor
                 indices will be written here in-place. (default None)

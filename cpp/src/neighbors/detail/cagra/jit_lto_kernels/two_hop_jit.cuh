@@ -17,9 +17,25 @@
 
 namespace cuvs::neighbors::cagra::detail::device {
 
+// One of the bits that are set in `word`, each as likely as the others, for 24 random bits. 0 if
+// none is set.
+RAFT_DEVICE_INLINE_FUNCTION uint32_t random_set_bit(uint32_t word, const uint32_t random)
+{
+  for (uint32_t skip = (random * static_cast<uint32_t>(__popc(word))) >> 24; skip > 0; skip--) {
+    word &= word - 1u;  // without the lowest one
+  }
+  return word & (0u - word);
+}
+
 // PASSING_TWO_HOP version of compute_distance_to_random_nodes_jit: the initial random seed nodes
 // are selected only among the nodes that pass the filter. Shared between single_cta and multi_cta.
-template <typename IndexT, typename DistanceT, typename DataT, typename PassT>
+// From a word of the filter it takes the first passing node after a random one, so of several that
+// are next to each other nearly always the same. With kEvenPick each of them is as likely.
+template <typename IndexT,
+          typename DistanceT,
+          typename DataT,
+          bool kEvenPick = false,
+          typename PassT>
 RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_random_passing_nodes_jit(
   IndexT* __restrict__ result_indices_ptr,       // [num_pickup]
   DistanceT* __restrict__ result_distances_ptr,  // [num_pickup]
@@ -84,7 +100,10 @@ RAFT_DEVICE_INLINE_FUNCTION void compute_distance_to_random_passing_nodes_jit(
               (gid + kTryIncrement * step) ^ rand_xor_mask);
             if (filter_words != nullptr) {
               const uint32_t widx = pick_word(r);
-              const uint32_t word = filter_words[widx];
+              const uint32_t all  = filter_words[widx];
+              // The number of the word comes from other bits of r.
+              const uint32_t word =
+                kEvenPick ? random_set_bit(all, static_cast<uint32_t>(r >> 40)) : all;
               if (word != 0) {
                 const uint32_t rot     = static_cast<uint32_t>(r) & 31u;
                 const uint32_t rotated = (word >> rot) | (word << ((32u - rot) & 31u));

@@ -1514,6 +1514,7 @@ void convert_c_search_params(cuvsCagraSearchParams params,
   out->two_hop_bridges      = params.two_hop_bridges;
   out->two_hop_stone_gate   = params.two_hop_stone_gate;
   out->two_hop_low_latency  = params.two_hop_low_latency;
+  out->min_k                = params.min_k;
 }
 
 void* cagra_c_api_index_ptr(cuvsCagraIndex const* idx)
@@ -2449,6 +2450,7 @@ extern "C" cuvsError_t cuvsCagraSearchParamsCreate(cuvsCagraSearchParams_t* para
       .two_hop_bridges         = 0,
       .two_hop_stone_gate      = 0.0f,
       .two_hop_low_latency     = false,
+      .min_k                   = 0,
     };
   });
 }

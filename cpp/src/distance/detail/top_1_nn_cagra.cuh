@@ -1,6 +1,8 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+ * Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
  */
 
 #pragma once
@@ -60,6 +62,9 @@ class top_1_nn_cagra_index {
              int64_t n,
              int64_t dim)
   {
+    RAFT_EXPECTS(search_params.min_k == 0,
+                 "The search for the nearest centroid does not support search_params::min_k, which "
+                 "returns rows near a query and not the nearest one.");
     const std::size_t max_degree = static_cast<std::size_t>(std::max<int64_t>(1, n - 1));
 
     cuvs::neighbors::cagra::index_params build_params = index_params;

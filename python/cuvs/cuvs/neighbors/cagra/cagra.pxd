@@ -131,6 +131,7 @@ cdef extern from "cuvs/neighbors/cagra.h" nogil:
         uint32_t two_hop_bridges
         float two_hop_stone_gate
         bool two_hop_low_latency
+        uint32_t min_k
 
     ctypedef cuvsCagraSearchParams* cuvsCagraSearchParams_t
 

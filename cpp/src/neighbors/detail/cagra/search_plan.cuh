@@ -8,6 +8,8 @@
 #pragma once
 
 #include "hashmap.hpp"
+#include "search_multi_cta_min_k.hpp"
+#include "search_multi_cta_min_k_device.hpp"
 #include "search_multi_cta_small_launch.hpp"
 #include "search_multi_cta_traversed_nodes.hpp"
 
@@ -129,7 +131,8 @@ struct search_plan_impl_base : public search_params {
       }
     } else if (algo == search_algo::AUTO) {
       const size_t num_sm = raft::getMultiProcessorCount();
-      if (itopk_size <= 512 && search_params::max_queries >= num_sm * 2lu) {
+      // Only MULTI_CTA has the kernel of search_params::min_k.
+      if (min_k == 0 && itopk_size <= 512 && search_params::max_queries >= num_sm * 2lu) {
         algo = search_algo::SINGLE_CTA;
         RAFT_LOG_DEBUG("Auto strategy: selecting single-cta");
       } else {
@@ -161,6 +164,11 @@ struct search_plan_impl : public search_plan_impl_base {
   uint32_t smem_size;
   uint32_t num_seeds;
 
+  // With search_params::min_k: the plan of the launch (see search_multi_cta_min_k.hpp), and the
+  // number of elements from one query to the next.
+  multi_cta_search::min_k_plan min_k_launch;
+  uint32_t query_row_stride;
+
   lightweight_uvector<INDEX_T> hashmap;
   lightweight_uvector<uint32_t> num_executed_iterations;  // device or managed?
   lightweight_uvector<INDEX_T> dev_seed;
@@ -178,6 +186,7 @@ struct search_plan_impl : public search_plan_impl_base {
       num_executed_iterations(res),
       dev_seed(res),
       num_seeds(0),
+      query_row_stride(static_cast<uint32_t>(dim)),
       dataset_desc(dataset_desc)
   {
     adjust_search_params(res);
@@ -206,6 +215,11 @@ struct search_plan_impl : public search_plan_impl_base {
 
   void adjust_search_params(raft::resources const& res)
   {
+    if (use_min_k_plan()) {
+      // calc_hashmap_params() plans the launch. itopk_size has no part in it.
+      team_size = dataset_desc.team_size;
+      return;
+    }
     // Increase itopk_size to compensate for the filtered-out nodes in the itopk list. Not needed
     // for PASSING_TWO_HOP, whose itopk list only holds nodes that pass the filter.
     if (algo == search_algo::MULTI_CTA &&
@@ -303,6 +317,53 @@ struct search_plan_impl : public search_plan_impl_base {
     team_size = dataset_desc.team_size;
   }
 
+  // Whether search_params::min_k applies to this search: a MULTI_CTA search without a filter, or
+  // with PASSING_TWO_HOP, which scores only nodes that pass the filter. check_params rejects min_k
+  // in every other search.
+  inline bool use_min_k_plan() const
+  {
+    constexpr bool has_filter =
+      !std::is_same_v<SAMPLE_FILTER_T, cuvs::neighbors::filtering::none_sample_filter>;
+    return min_k > 0 && algo == search_algo::MULTI_CTA && !persistent &&
+           (!has_filter || filter_expansion == filter_expansion_mode::PASSING_TWO_HOP);
+  }
+
+  // The bytes that the search reads to score a row: of the dataset, or of the codes that it walks.
+  inline uint32_t scored_row_bytes() const
+  {
+    if (traversal != traversal_codes::DATASET) { return traversal_row_bytes; }
+    if (dataset_desc.is_vpq && dataset_desc.pq_len > 0) {
+      const auto num_codes =
+        (static_cast<uint32_t>(dim) + dataset_desc.pq_len - 1) / dataset_desc.pq_len;
+      return static_cast<uint32_t>(sizeof(uint32_t)) + num_codes * dataset_desc.pq_bits / 8;
+    }
+    return static_cast<uint32_t>(dim * sizeof(DataT));
+  }
+
+  // Plans the launch of a search with search_params::min_k, for max_queries queries.
+  inline void plan_min_k_launch(raft::resources const& res)
+  {
+    min_k_launch = multi_cta_search::plan_min_k(multi_cta_search::make_min_k_request(
+      static_cast<const search_params&>(*this),
+      static_cast<uint64_t>(dataset_size),
+      static_cast<uint32_t>(graph_degree),
+      scored_row_bytes(),
+      filter_expansion == filter_expansion_mode::PASSING_TWO_HOP,
+      multi_cta_search::get_min_k_device(res)));
+    RAFT_LOG_DEBUG(
+      "# min_k = %u: %u walks per query of %u threads with %u registers, %u words of scored rows.",
+      min_k,
+      min_k_launch.num_walks,
+      min_k_launch.block_size,
+      min_k_launch.registers,
+      min_k_launch.scored_words);
+    max_iterations            = min_k_launch.max_iterations;
+    hash_bitlen               = 0;
+    small_hash_bitlen         = 0;
+    small_hash_reset_interval = 0;
+    hashmap_size              = 0;  // see set_min_k_params()
+  }
+
   // Whether search_params::two_hop_low_latency applies to this search: only MULTI_CTA searches with
   // PASSING_TWO_HOP have that plan (see search_multi_cta_small_launch.hpp).
   inline bool use_low_latency_plan() const
@@ -335,6 +396,10 @@ struct search_plan_impl : public search_plan_impl_base {
   // defines hash_bitlen, small_hash_bitlen, small_hash_reset interval, hash_size
   inline void calc_hashmap_params(raft::resources const& res)
   {
+    if (min_k > 0) {
+      plan_min_k_launch(res);
+      return;
+    }
     // Determine hash size (bit length)
     hashmap_size              = 0;
     hash_bitlen               = 0;
@@ -579,6 +644,28 @@ struct search_plan_impl : public search_plan_impl_base {
            : persistent ? "`persistent` set"
                         : "another algorithm (algo = " + std::to_string((int)algo) + ")") +
           ".";
+      }
+    }
+    if (min_k > 0) {
+      if (!use_min_k_plan()) {
+        error_message +=
+          std::string(
+            "`min_k` is only supported with the MULTI_CTA algorithm, without the persistent "
+            "kernel, and, if the search has a filter, with filter_expansion PASSING_TWO_HOP; this "
+            "search has ") +
+          (persistent                       ? "`persistent` set"
+           : algo != search_algo::MULTI_CTA ? "algo = " + std::to_string((int)algo)
+                                            : "filter_expansion SCORE_ALL") +
+          ".";
+      }
+      if (!select_topk) {
+        error_message +=
+          "`min_k` cannot be combined with `select_topk` = false, which returns all result slots.";
+      }
+      if (min_k > topk) {
+        error_message += "`min_k` (" + std::to_string(min_k) +
+                         ") must not be larger than the number of result columns (" +
+                         std::to_string(topk) + ").";
       }
     }
     if (hashmap_min_bitlen > 20) {

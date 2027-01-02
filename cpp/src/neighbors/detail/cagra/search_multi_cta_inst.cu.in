@@ -1,6 +1,8 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+ * Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
  */
 
 #include <neighbors/detail/cagra/sample_filter_utils.cuh>
@@ -29,6 +31,14 @@ instantiate_kernel_selection(data_t, uint32_t, float, bitset_filter_t);
 instantiate_kernel_selection(data_t, uint32_t, float, bloom_filter_t);
 instantiate_kernel_selection(data_t, uint32_t, float, roaring_bitmap_filter_t);
 instantiate_kernel_selection(data_t, uint32_t, float, udf_filter_t);
+instantiate_kernel_selection_min_k(data_t,
+                                   uint32_t,
+                                   float,
+                                   cuvs::neighbors::filtering::none_sample_filter);
+instantiate_kernel_selection_min_k(data_t, uint32_t, float, bitset_filter_t);
+instantiate_kernel_selection_min_k(data_t, uint32_t, float, bloom_filter_t);
+instantiate_kernel_selection_min_k(data_t, uint32_t, float, roaring_bitmap_filter_t);
+instantiate_kernel_selection_min_k(data_t, uint32_t, float, udf_filter_t);
 instantiate_kernel_selection_mp(data_t,
                                 uint32_t,
                                 float,

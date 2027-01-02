@@ -632,6 +632,9 @@ void search(const raft::resources& clique,
     RAFT_EXPECTS(cagra_search_params->select_topk,
                  "Multi-GPU search does not support search_params::select_topk = false; use "
                  "single-GPU cagra::search instead.");
+    RAFT_EXPECTS(cagra_search_params->min_k == 0,
+                 "Multi-GPU search does not support search_params::min_k; use single-GPU "
+                 "cagra::search instead.");
   }
 
   int64_t n_rows_per_batch = -1;

@@ -1,6 +1,8 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+ * Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
  */
 
 #pragma once
@@ -89,6 +91,9 @@ struct fragment_tag_search_single_cta_mp {};
 
 template <typename DataTag, typename SourceIndexTag, typename IndexTag, typename DistanceTag>
 struct fragment_tag_search_multi_cta {};
+
+template <typename DataTag, typename SourceIndexTag, typename IndexTag, typename DistanceTag>
+struct fragment_tag_search_multi_cta_min_k {};
 
 template <typename DataTag, typename SourceIndexTag, typename IndexTag, typename DistanceTag>
 struct fragment_tag_search_multi_cta_mp {};

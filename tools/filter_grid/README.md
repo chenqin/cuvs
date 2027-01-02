@@ -107,3 +107,16 @@ Compare `Recall`, `items_per_second`, `latency_p50_ms` and `latency_p99_ms` at e
 4. Run several callers with `--mode=throughput --threads=1:8`. The option plans each call as if it had the GPU to itself, so also try `"max_queries"` set to the number of callers. This mode reports the mean time of a call (`Latency`), not the percentiles.
 
 The benchmark binary always uses a memory pool. An application without one also pays for allocating and freeing the larger buffers of each call, so its speedup is smaller.
+
+## Measuring `min_k`
+
+With `min_k` a search returns at least that many rows near a query, in no order, instead of the `k` nearest (see "Candidate generation with `min_k`" in `fern/pages/neighbors/cagra.md`). `k` of `search_basic_param` is the number of result columns, so set it to the same number, for example `{"batch_size": 64, "k": 10000}` with these entries in the configuration above:
+
+```json
+[
+  {"label": "warmup", "algo": "multi_cta", "filter_expansion": "passing_two_hop", "min_k": 10000},
+  {"algo": "multi_cta", "filter_expansion": "passing_two_hop", "min_k": 10000}
+]
+```
+
+`items_per_second` counts queries: `k` times as many rows are returned per second. `Recall` is the share of the `k` nearest rows among them, and is only reported when the ground truth has at least `k` columns. `itopk` has no part in these searches.

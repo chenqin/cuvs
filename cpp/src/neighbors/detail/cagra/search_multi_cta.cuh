@@ -13,6 +13,7 @@
 #include "jit_lto_kernels/cagra_filter_payload.cuh"
 #include "jit_lto_kernels/search_multi_cta_entry_points.hpp"
 #include "search_multi_cta_kernel.cuh"
+#include "search_multi_cta_min_k.hpp"
 #include "search_multi_cta_small_launch.hpp"
 #include "search_plan.cuh"
 #include "topk_for_cagra/topk.h"  // TODO replace with raft topk if possible
@@ -90,6 +91,7 @@ struct search
   using base_type::max_iterations;
   using base_type::max_queries;
   using base_type::min_iterations;
+  using base_type::min_k;
   using base_type::num_random_samplings;
   using base_type::rand_xor_mask;
   using base_type::search_width;
@@ -103,6 +105,8 @@ struct search
   using base_type::topk;
 
   using base_type::hash_bitlen;
+  using base_type::min_k_launch;
+  using base_type::query_row_stride;
 
   using base_type::dataset_size;
   using base_type::hashmap_size;
@@ -147,6 +151,10 @@ struct search
 
   void set_params(raft::resources const& res, const search_params& params, uint64_t max_launch_rows)
   {
+    if (min_k > 0) {
+      set_min_k_params(res, max_launch_rows);
+      return;
+    }
     size_t global_itopk_size                = itopk_size;
     constexpr unsigned multi_cta_itopk_size = 32;
     this->itopk_size                        = multi_cta_itopk_size;
@@ -295,6 +303,28 @@ struct search
   }
 
   /**
+   * With search_params::min_k: the walks write to the output matrices of the caller, so the search
+   * needs memory only for the counters and the tables of scored rows of the queries (hashmap), and
+   * for output indices that are wider than the graph indices.
+   */
+  void set_min_k_params(raft::resources const& res, uint64_t max_launch_rows)
+  {
+    num_cta_per_query  = min_k_launch.num_walks;
+    thread_block_size  = min_k_launch.block_size;
+    result_buffer_size = kMinKListSize + kMinKStepRows;
+    smem_size          = dataset_desc.smem_ws_size_in_bytes +
+                min_k_smem_size(static_cast<uint32_t>(graph_degree),
+                                filter_expansion == filter_expansion_mode::PASSING_TWO_HOP);
+    // max_queries, which the walks are planned for, can be more queries than this call has.
+    const auto stream = raft::resource::get_cuda_stream(res);
+    hashmap_size      = max_launch_rows * min_k_query_words(min_k_launch.scored_words);
+    hashmap.resize(hashmap_size, stream);
+    if constexpr (kNeedIndexCopy) {
+      intermediate_indices.resize(static_cast<size_t>(topk) * max_launch_rows, stream);
+    }
+  }
+
+  /**
    * With `select_topk = false` the output matrices receive every result slot of the search, so
    * they must have one column per slot.
    */
@@ -311,6 +341,7 @@ struct search
 
   void check(const uint32_t topk) override
   {
+    if (min_k > 0) { return; }  // see check_params()
     RAFT_EXPECTS(num_cta_per_query * 32 >= topk,
                  "`num_cta_per_query` (%u) * 32 must be equal to or greater than "
                  "`topk` (%u) when 'search_mode' is \"multi-cta\". "
@@ -324,7 +355,8 @@ struct search
   /**
    * With `select_topk = true`, `topk_indices_ptr` / `topk_distances_ptr` receive the `topk` nearest
    * of the result slots. With `select_topk = false`, `topk` is the number of result slots per query
-   * (see check_all_slots_output()) and they receive the slots as the thread blocks wrote them.
+   * (see check_all_slots_output()) and they receive the slots as the thread blocks wrote them. With
+   * search_params::min_k they receive the rows that the walks scored (see search_min_k_jit).
    */
   void operator()(
     raft::resources const& res,
@@ -341,6 +373,45 @@ struct search
   {
     auto source_indices_ptr = source_indices.has_value() ? source_indices->data_handle() : nullptr;
     cudaStream_t stream     = raft::resource::get_cuda_stream(res).get();
+    if (min_k > 0) {
+      INDEX_T* row_indices_ptr =
+        kNeedIndexCopy ? intermediate_indices.data() : reinterpret_cast<INDEX_T*>(topk_indices_ptr);
+      min_k_kernel_params launch{};
+      launch.rand_xor_mask   = rand_xor_mask;
+      launch.query_stride    = query_row_stride;
+      launch.num_distilation = num_random_samplings;
+      launch.graph_degree    = static_cast<uint32_t>(graph_degree);
+      launch.min_k           = min_k;
+      launch.num_columns     = topk;
+      launch.max_parents     = min_k_launch.max_parents;
+      launch.scored_words    = min_k_launch.scored_words;
+      launch.scored_shift    = min_k_launch.scored_shift;
+      launch.max_iterations  = min_k_launch.max_iterations;
+      select_and_run_min_k(dataset_desc,
+                           graph,
+                           source_indices_ptr,
+                           row_indices_ptr,
+                           topk_distances_ptr,
+                           queries_ptr,
+                           num_queries,
+                           num_executed_iterations,
+                           *this,
+                           launch,
+                           min_k_launch,
+                           smem_size,
+                           reinterpret_cast<uint32_t*>(hashmap.data()),
+                           sample_filter,
+                           stream);
+      RAFT_CUDA_TRY(cudaPeekAtLastError());
+      if constexpr (kNeedIndexCopy) {
+        raft::linalg::map(
+          res,
+          raft::make_device_matrix_view<OutputIndexT, int64_t>(topk_indices_ptr, num_queries, topk),
+          raft::cast_op<OutputIndexT>{},
+          raft::make_device_matrix_view<const IndexT, int64_t>(row_indices_ptr, num_queries, topk));
+      }
+      return;
+    }
     // Where the thread blocks write their result slots, a matrix of shape
     // [num_queries, num_cta_per_query * itopk_size]
     INDEX_T* slot_indices_ptr = (select_topk || kNeedIndexCopy)

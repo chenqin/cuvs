@@ -10,10 +10,13 @@
 #include "../../../src/neighbors/detail/cagra/filter_expansion_choice.cuh"
 #include "../../../src/neighbors/detail/cagra/jit_lto_kernels/cagra_filter_payload.cuh"
 #include "../../../src/neighbors/detail/cagra/jit_lto_kernels/search_multi_cta_planner.hpp"
+#include "../../../src/neighbors/detail/cagra/search_multi_cta_min_k.hpp"
+#include "../../../src/neighbors/detail/cagra/search_multi_cta_min_k_device.hpp"
 #include "../../../src/neighbors/detail/cagra/search_multi_cta_small_launch.hpp"
 #include "../../../src/neighbors/detail/cagra/search_multi_cta_traversed_nodes.hpp"
 #include "../../../src/neighbors/detail/cagra/search_multi_cta_waves.hpp"
 
+#include <cuvs/cluster/kmeans.hpp>
 #include <cuvs/core/bitset.hpp>
 #include <cuvs/core/bloom_filter.hpp>
 #include <cuvs/core/roaring_allowlist.hpp>
@@ -111,7 +114,14 @@ class CagraFilterTwoHopTest : public ::testing::Test {
       }
       add_filter(std::move(words));
     }
+    build_index();
+  }
 
+  // Builds the index over the rows in `dataset`.
+  void build_index()
+  {
+    index.reset();
+    padded.reset();
     cagra::index_params index_params;
     index_params.metric                    = cuvs::distance::DistanceType::L2Expanded;
     index_params.graph_degree              = 32;
@@ -774,15 +784,17 @@ class CagraFilterTwoHopAllSlotsTest : public CagraFilterTwoHopTest {
     return check(found, filter_of, n_truth, inner_product, [](int64_t id) { return id; });
   }
 
-  // Expects the search to fail with a message that names select_topk.
+  // Expects the search to fail with a message that names `parameter`.
   template <typename Search>
-  static void expect_rejected(Search search, std::string const& what)
+  static void expect_rejected(Search search,
+                              std::string const& what,
+                              std::string const& parameter = "select_topk")
   {
     try {
       search();
       ADD_FAILURE() << what << " was not rejected";
     } catch (raft::exception const& e) {
-      EXPECT_NE(std::string(e.what()).find("select_topk"), std::string::npos)
+      EXPECT_NE(std::string(e.what()).find(parameter), std::string::npos)
         << what << " failed with another error: " << e.what();
     }
   }
@@ -2796,6 +2808,674 @@ TEST_F(CagraFilterTwoHopTest, OtherSearchesIgnoreLowLatency)
   expect_same("no filter", cuvs::neighbors::filtering::none_sample_filter{});
 }
 
+// search_params::min_k is off unless it is set.
+TEST(CagraMinKPlan, OffByDefault) { EXPECT_EQ(cagra::search_params{}.min_k, 0u); }
+
+// The plan of the same search on GPUs with other limits. More multiprocessors run more threads at
+// the same time, and so do more registers or threads in each of them. Where the memory is the
+// limit, more walks would only read more rows on their ways.
+TEST(CagraMinKPlan, FitsTheGpu)
+{
+  using namespace cuvs::neighbors::cagra::detail::multi_cta_search;
+  // The threads of a launch.
+  const auto threads = [](min_k_device device, std::uint64_t num_queries, std::uint64_t min_k) {
+    min_k_request request;
+    request.num_queries  = num_queries;
+    request.min_k        = min_k;
+    request.dataset_size = 5000000;
+    request.device       = device;
+    const auto plan      = plan_min_k(request);
+    const auto launch    = num_queries * plan.num_walks;
+    // Few thread blocks have the faster kind, with more threads and registers for each.
+    if (launch <= device.num_sms && num_queries <= device.num_sms / 2) {
+      EXPECT_EQ(plan.block_size, 512u);
+      EXPECT_EQ(plan.registers, kMinKRegisters[0]);
+    }
+    return launch * plan.block_size;
+  };
+  const min_k_device small{70, 1536, 65536, 9e5}, large{188, 1536, 65536, 9e5};
+  const min_k_device fast{188, 1536, 65536, 9e6}, registers{188, 2048, 131072, 9e6};
+  EXPECT_LT(threads(small, 1, 100000), threads(large, 1, 100000));
+  EXPECT_LT(threads(small, 64, 10000), threads(large, 64, 10000));
+  EXPECT_LT(threads(large, 64, 10000), threads(fast, 64, 10000));
+  EXPECT_LT(threads(fast, 64, 10000), threads(registers, 64, 10000));
+  // One walk for each of many queries.
+  EXPECT_EQ(threads(small, 1000, 100), 1000u * 256);
+}
+
+// A search is planned for the GPU that it runs on.
+TEST(CagraMinKPlan, ReadsTheGpu)
+{
+  raft::device_resources res;
+  const int id       = raft::resource::get_device_id(res);
+  const auto& device = cuvs::neighbors::cagra::detail::multi_cta_search::get_min_k_device(res);
+  cudaDeviceProp properties;
+  RAFT_CUDA_TRY(cudaGetDeviceProperties(&properties, id));
+  int registers = 0, memory_clock = 0;
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&registers, cudaDevAttrMaxRegistersPerMultiprocessor, id));
+  RAFT_CUDA_TRY(cudaDeviceGetAttribute(&memory_clock, cudaDevAttrMemoryClockRate, id));
+  EXPECT_EQ(device.num_sms, static_cast<uint32_t>(properties.multiProcessorCount));
+  EXPECT_EQ(device.threads_per_sm, static_cast<uint32_t>(properties.maxThreadsPerMultiProcessor));
+  EXPECT_EQ(device.registers_per_sm, static_cast<uint32_t>(registers));
+  // In bytes per microsecond: 10 GB/s to 50 TB/s, unless the device does not report its memory.
+  if (memory_clock > 0 && properties.memoryBusWidth > 0) {
+    EXPECT_GT(device.bytes_per_us, 1e4);
+    EXPECT_LT(device.bytes_per_us, 5e7);
+  }
+}
+
+// A search is planned with the parameters of its caller.
+TEST(CagraMinKPlan, TakesTheSearchParams)
+{
+  using namespace cuvs::neighbors::cagra::detail::multi_cta_search;
+  const min_k_device device{148, 2048, 65536, 8e6};
+  cagra::search_params params;
+  params.min_k       = 3000;
+  params.max_queries = 1000;
+  const auto request = make_min_k_request(params, 5000000, 64, 514, true, device);
+  EXPECT_EQ(request.num_queries, 1000u);
+  EXPECT_EQ(request.min_k, 3000u);
+  EXPECT_EQ(request.dataset_size, 5000000u);
+  EXPECT_EQ(request.graph_degree, 64u);
+  EXPECT_EQ(request.row_bytes, 514u);
+  EXPECT_TRUE(request.two_hop);
+  EXPECT_EQ(request.device.num_sms, 148u);
+  EXPECT_EQ(request.device.threads_per_sm, 2048u);
+  EXPECT_EQ(request.device.registers_per_sm, 65536u);
+  EXPECT_EQ(request.device.bytes_per_us, 8e6);
+  // The defaults leave the launch to the plan.
+  EXPECT_EQ(request.num_walks, 0u);
+  EXPECT_EQ(request.block_size, 0u);
+  EXPECT_EQ(request.max_iterations, 0u);
+  // Given values stay as they are.
+  params.search_width      = 7;
+  params.thread_block_size = 128;
+  params.max_iterations    = 9;
+  const auto plan          = plan_min_k(make_min_k_request(params, 5000000, 64, 514, true, device));
+  EXPECT_EQ(plan.num_walks, 7u);
+  EXPECT_EQ(plan.block_size, 128u);
+  EXPECT_EQ(plan.max_iterations, 9u);
+}
+
+// What every plan of a launch with min_k must hold (search_multi_cta_min_k.hpp).
+TEST(CagraMinKPlan, RandomPlans)
+{
+  using namespace cuvs::neighbors::cagra::detail::multi_cta_search;
+  std::mt19937_64 gen(7);
+  const auto any = [&gen](std::uint64_t first, std::uint64_t last) {
+    return first + gen() % (last - first + 1);
+  };
+  for (int i = 0; i < 200000; i++) {
+    min_k_request request;
+    request.min_k           = std::uint64_t{1} << any(0, 20);
+    request.min_k           = any(request.min_k, 2 * request.min_k - 1);
+    request.num_queries     = any(1, any(0, 1) ? 4 : 10000);
+    request.dataset_size    = any(1, std::uint64_t{1} << any(4, 32)) - 1 + any(1, 32);
+    request.row_bytes       = static_cast<std::uint32_t>(any(0, std::uint64_t{1} << any(3, 14)));
+    request.graph_degree    = 8u << any(0, 7);
+    request.two_hop         = any(0, 1) == 1;
+    request.num_walks       = any(0, 3) == 0 ? static_cast<std::uint32_t>(any(1, 300)) : 0;
+    request.block_size      = any(0, 1) ? 0 : 64u << any(0, 4);
+    request.max_iterations  = any(0, 1) ? 0 : any(1, 100);
+    auto& device            = request.device;
+    device.num_sms          = static_cast<std::uint32_t>(any(1, 200));
+    device.threads_per_sm   = static_cast<std::uint32_t>(any(2, 4) * 512);
+    device.registers_per_sm = any(0, 1) ? 65536 : 131072;
+    device.bytes_per_us     = static_cast<double>(any(0, 3) * any(1, 10000000));
+    const auto plan         = plan_min_k(request);
+    SCOPED_TRACE("min_k " + std::to_string(request.min_k) + ", " +
+                 std::to_string(request.num_queries) + " queries, " +
+                 std::to_string(device.num_sms) + " multiprocessors, " +
+                 std::to_string(request.dataset_size) + " rows, degree " +
+                 std::to_string(request.graph_degree) + ", " + std::to_string(plan.num_walks) +
+                 " walks, " + std::to_string(plan.scored_words) + " words of scored rows");
+    ASSERT_GE(plan.num_walks, 1u);
+    ASSERT_GE(plan.block_size, 64u);
+    ASSERT_GE(plan.max_iterations, 1u);
+    if (request.num_walks > 0) {
+      ASSERT_EQ(plan.num_walks, request.num_walks);
+    } else {
+      // The walks of a query run at the same time, and each has rows to write when it arrives.
+      ASSERT_LE(plan.num_walks, device.resident_blocks(plan.block_size, plan.registers));
+      ASSERT_LE((plan.num_walks - 1) * std::uint64_t{kMinKListSize}, request.min_k);
+    }
+    if (request.block_size > 0) { ASSERT_EQ(plan.block_size, request.block_size); }
+    if (request.block_size == 0) { ASSERT_TRUE(plan.block_size == 256 || plan.block_size == 512); }
+    ASSERT_TRUE(plan.registers == kMinKRegisters[0] || plan.registers == kMinKRegisters[1]);
+    // A multiprocessor has the registers of a thread block, or the launch fails.
+    ASSERT_LE(plan.block_size * plan.registers, device.registers_per_sm);
+    // Neither a few walks for each query nor as many as run at the same time have a lower estimated
+    // time, with any thread block that the plan could choose.
+    const double least =
+      min_k_time_us(request, plan.block_size, plan.registers, std::uint64_t{plan.num_walks});
+    for (const std::uint32_t block_size : {256u, 512u}) {
+      if (request.block_size > 0 && block_size != 256) { continue; }
+      const auto block = request.block_size > 0 ? request.block_size : block_size;
+      for (const auto registers : kMinKRegisters) {
+        if (block * registers > device.registers_per_sm) { continue; }
+        const std::uint64_t at_once = device.resident_blocks(block, registers);
+        const std::uint64_t most    = std::min(at_once, request.min_k / kMinKListSize + 1);
+        const std::uint64_t round   = at_once / request.num_queries;
+        for (const auto walks : {std::uint64_t{1}, std::uint64_t{2}, std::uint64_t{5}, round}) {
+          const auto num_walks = std::clamp<std::uint64_t>(walks, 1, most);
+          ASSERT_LE(
+            least,
+            min_k_time_us(
+              request, block, registers, request.num_walks > 0 ? request.num_walks : num_walks));
+        }
+      }
+    }
+    if (request.max_iterations > 0) { ASSERT_EQ(plan.max_iterations, request.max_iterations); }
+    // The neighbors of the parents of a step have their entries in shared memory.
+    ASSERT_GE(plan.max_parents, 1u);
+    ASSERT_LE(plan.max_parents, kMinKMaxParents);
+    if (request.two_hop) {
+      ASSERT_LE(plan.max_parents * request.graph_degree, min_k_bridge_slots(request.graph_degree));
+    }
+    // Every row has a bit in the table. It is its own, or there are many bits for each row that the
+    // query returns.
+    const std::uint64_t last_row = request.dataset_size - 1;
+    for (std::uint64_t row : {std::uint64_t{0}, any(0, last_row), last_row}) {
+      const auto bit = min_k_scored_bit(static_cast<std::uint32_t>(row), plan.scored_shift);
+      ASSERT_LT(bit / 32, plan.scored_words);
+      if (plan.scored_shift == 0) { ASSERT_EQ(bit, row); }
+    }
+    ASSERT_LE(plan.scored_words, (request.dataset_size + 31) / 32);
+    if (plan.scored_shift > 0) { ASSERT_GE(plan.scored_words, request.min_k / 2); }
+  }
+}
+
+// A query returns at most one row per bit of its table of scored rows. In the smaller table rows
+// share bits, but those that a filter can pass together share few: none of consecutive rows, up to
+// a quarter of the bits, and at most one in four of the rows at a fixed distance from each other,
+// for every distance up to 3,000.
+TEST(CagraMinKPlan, RowsThatShareBits)
+{
+  using namespace cuvs::neighbors::cagra::detail::multi_cta_search;
+  for (std::uint32_t min_k : {100, 1000, 10000}) {
+    min_k_request request;
+    request.num_queries  = 64;
+    request.min_k        = min_k;
+    request.dataset_size = 1000000000;
+    request.two_hop      = true;
+    request.device       = min_k_device{148, 2048, 65536, 8e6};
+    const auto plan      = plan_min_k(request);
+    ASSERT_GT(plan.scored_shift, 0u);
+    const std::uint32_t table_size = plan.scored_words * 32;
+    std::vector<std::uint32_t> last_use(table_size, 0);
+    std::uint32_t use   = 0;
+    const auto num_bits = [&](std::uint32_t first, std::uint32_t distance, std::uint32_t num_rows) {
+      use++;
+      std::uint32_t count = 0;
+      for (std::uint32_t i = 0; i < num_rows; i++) {
+        auto& last = last_use[min_k_scored_bit(first + i * distance, plan.scored_shift)];
+        count += last != use;
+        last = use;
+      }
+      return count;
+    };
+    for (std::uint32_t block : {1, 2, 3, 77, 1000}) {
+      ASSERT_EQ(num_bits(block * table_size, 1, table_size), table_size);
+      for (std::uint32_t before : {1, 7, 50, 128, 200, 255}) {
+        // Consecutive rows from the end of the previous block on.
+        const auto first = block * table_size - table_size / 1024 * before;
+        ASSERT_EQ(num_bits(first, 1, table_size / 4), table_size / 4);
+      }
+    }
+    for (std::uint32_t distance = 1; distance <= 3000; distance++) {
+      ASSERT_GE(num_bits(0, distance, 2 * min_k), 2 * min_k / 4 * 3);
+    }
+  }
+}
+
+// search_params::min_k: every query has at least min_k rows, in any order, if so many rows pass its
+// filter. The clusters overlap, so the rows that pass a filter are connected.
+class CagraMinKTest : public CagraFilterTwoHopAllSlotsTest {
+ protected:
+  explicit CagraMinKTest(int64_t n_dim = 16, float cluster_sigma = 1.0f)
+    : CagraFilterTwoHopAllSlotsTest(n_dim, cluster_sigma)
+  {
+  }
+
+  cagra::search_params min_k_params(uint32_t min_k) const
+  {
+    auto params           = two_hop_params();
+    params.itopk_size     = 32;  // has no part in a search with min_k
+    params.max_iterations = 0;
+    params.min_k          = min_k;
+    return params;
+  }
+
+  // A filter that passes one row in `every`, whatever its cluster.
+  int add_sparse_filter(int64_t every)
+  {
+    std::vector<uint32_t> words((n_rows + 31) / 32, 0u);
+    for (int64_t i = 0; i < n_rows; i += every) {
+      words[i / 32] |= 1u << (i % 32);
+    }
+    return add_filter(std::move(words));
+  }
+};
+
+class CagraMinKOddWidthTest : public CagraMinKTest {
+ protected:
+  CagraMinKOddWidthTest() : CagraMinKTest(17) {}
+};
+
+// The clusters of 100 rows are far apart, and the graph hardly connects them.
+class CagraMinKSeparateClustersTest : public CagraMinKTest {
+ protected:
+  CagraMinKSeparateClustersTest() : CagraMinKTest(16, 0.05f) {}
+};
+
+// From one row to half of those that pass, with as many columns and with more, without a filter and
+// with filters that pass nine rows in ten (wide), one in ten (0) and one in 50. max_queries gives
+// the plans of one query per launch, of the 32 queries of the test, and of a launch that fills the
+// GPU.
+TEST_F(CagraMinKTest, ReturnsAtLeastMinKRows)
+{
+  const int wide = add_wide_filter(), sparse = add_sparse_filter(50);
+  cuvs::neighbors::filtering::none_sample_filter no_filter;
+  for (auto const& [min_k, columns] : std::vector<std::pair<uint32_t, int64_t>>{
+         {1, 1}, {10, 10}, {10, 30}, {100, 100}, {200, 1000}, {1000, 1000}, {9000, 9000}}) {
+    for (int f : {-1, wide, 0, sparse}) {
+      if (min_k > (f == sparse ? 200u : f == 0 ? 1000u : 9000u)) { continue; }
+      for (size_t max_queries : {0, 1, 10000}) {
+        SCOPED_TRACE("min_k " + std::to_string(min_k) + ", " + std::to_string(columns) +
+                     " columns, filter " + std::to_string(f) + ", max_queries " +
+                     std::to_string(max_queries));
+        auto params        = min_k_params(min_k);
+        params.max_queries = max_queries;
+        const auto found   = f < 0 ? search_slots(params, no_filter, columns)
+                                   : search_slots(params, filter(f), columns);
+        const auto result  = check(found, [f](int64_t) { return f; }, 10);
+        EXPECT_GE(result.min_filled, static_cast<int64_t>(min_k));
+      }
+    }
+  }
+}
+
+// The rows are those near the query, and nearer to it with fewer walks, of which each writes more.
+// search_width gives their number, which depends on the GPU otherwise. Walks that start late find
+// the query complete, so on a busy GPU 32 walks can do as well as two, but not better.
+// MoreRowsThanPass checks that so many walks run.
+TEST_F(CagraMinKTest, FewerWalksFindNearerRows)
+{
+  const int wide = add_wide_filter();
+  cuvs::neighbors::filtering::none_sample_filter no_filter;
+  for (int f : {-1, wide, 0}) {
+    const auto recall = [&](size_t num_walks) {
+      auto params         = min_k_params(1000);
+      params.search_width = num_walks;
+      const auto found =
+        f < 0 ? search_slots(params, no_filter, 1000) : search_slots(params, filter(f), 1000);
+      return check(found, [f](int64_t) { return f; }, 10).recall;
+    };
+    const double few = recall(2), many = recall(32);
+    EXPECT_GE(few, 0.6) << "filter " << f;
+    EXPECT_GT(few + 0.05, many) << "filter " << f;
+  }
+}
+
+// A walk that has scored all rows that it can reach starts again at other random rows, so that the
+// query has min_k rows although each walk reaches only a few clusters.
+TEST_F(CagraMinKSeparateClustersTest, WalksStartAgain)
+{
+  cuvs::neighbors::filtering::none_sample_filter no_filter;
+  for (size_t max_queries : {1, 10000}) {
+    auto params        = min_k_params(1000);
+    params.max_queries = max_queries;
+    EXPECT_GE(check(
+                search_slots(params, filter(0), 1000), [](int64_t) { return 0; }, 10)
+                .min_filled,
+              1000)
+      << "max_queries " << max_queries;
+    EXPECT_GE(check(
+                search_slots(params, no_filter, 1000), [](int64_t) { return -1; }, 10)
+                .min_filled,
+              1000)
+      << "max_queries " << max_queries << ", no filter";
+  }
+}
+
+// The rows that pass are two groups of 500, far apart, that are next to each other in the words of
+// the filter. A walk that has returned all rows of one group starts again in the other.
+TEST_F(CagraMinKTest, GroupsSideBySide)
+{
+  constexpr int64_t n_groups = 40;  // row i belongs to group i % n_groups
+  std::mt19937 gen(99);
+  std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+  std::normal_distribution<float> noise(0.0f, 0.05f);
+  std::vector<float> centers(n_groups * n_dim);
+  for (auto& x : centers) {
+    x = uniform(gen);
+  }
+  std::vector<uint32_t> words((n_rows + 31) / 32, 0u);
+  for (int64_t i = 0; i < n_rows; i++) {
+    for (int64_t d = 0; d < n_dim; d++) {
+      host_rows[i * n_dim + d] = centers[(i % n_groups) * n_dim + d] + noise(gen);
+    }
+    if (i % n_groups < 2) { words[i / 32] |= 1u << (i % 32); }
+  }
+  raft::copy(dataset->data_handle(),
+             host_rows.data(),
+             host_rows.size(),
+             raft::resource::get_cuda_stream(res));
+  build_index();
+  const int f = add_filter(std::move(words));
+  for (size_t max_queries : {1, 10000}) {
+    auto params        = min_k_params(600);
+    params.max_queries = max_queries;
+    const auto result = check(search_slots(params, filter(f), 600), [f](int64_t) { return f; }, 10);
+    EXPECT_GE(result.min_filled, 600) << "max_queries " << max_queries;
+  }
+}
+
+// More rows than pass the filter, and rows that no walk may find: the search ends, with every row
+// at most once, and the other columns are empty.
+TEST_F(CagraMinKTest, MoreRowsThanPass)
+{
+  const int sparse = add_sparse_filter(50);  // 400 rows
+  for (int64_t columns : {400, 3000}) {
+    for (size_t max_iterations : {0, 1, 20}) {
+      SCOPED_TRACE(std::to_string(columns) + " columns, max_iterations " +
+                   std::to_string(max_iterations));
+      auto params           = min_k_params(static_cast<uint32_t>(columns));
+      params.max_iterations = max_iterations;
+      if (max_iterations == 1) { params.search_width = 2; }
+      const auto result = check(
+        search_slots(params, filter(sparse), columns), [sparse](int64_t) { return sparse; }, 10);
+      EXPECT_GE(result.min_filled, 32);
+      if (max_iterations == 0) { EXPECT_GE(result.min_filled, 350); }
+      // The first step of a walk keeps at most 32 random rows.
+      if (max_iterations == 1) { EXPECT_LE(result.min_filled, 2 * 32); }
+    }
+  }
+}
+
+// Six rows pass, or none: each query returns all of them once.
+TEST_F(CagraMinKTest, FewOrNoPassingRows)
+{
+  std::vector<uint32_t> words((n_rows + 31) / 32, 0u);
+  for (auto row : {4203, 4217, 4230, 4244, 4268, 4291}) {
+    words[row / 32] |= 1u << (row % 32);
+  }
+  const int few  = add_filter(std::move(words));
+  const int none = add_filter(std::vector<uint32_t>((n_rows + 31) / 32, 0u));
+  for (int64_t columns : {100, 2048}) {
+    const auto params = min_k_params(100);
+    const auto result =
+      check(search_slots(params, filter(few), columns), [few](int64_t) { return few; }, 6);
+    EXPECT_EQ(result.recall, 1.0) << columns << " columns";
+    EXPECT_EQ(result.min_filled, 6) << columns << " columns";
+    const auto empty = search_slots(params, filter(none), columns);
+    EXPECT_EQ(std::count(empty.ids.begin(), empty.ids.end(), invalid_row), n_queries * columns);
+  }
+}
+
+// One bitset per query, batches of five queries, and 64-bit indices: each batch writes its own rows
+// of the output. Empty columns hold 0xffffffff in both index types (see check).
+TEST_F(CagraMinKTest, QueryBitsetsFollowBatchOffset)
+{
+  const int wide = add_wide_filter();
+  auto filter_of = [wide](int64_t q) { return q % 3 == 2 ? wide : int(q % 3); };
+  auto pointers  = query_pointers(filter_of);
+  for (int64_t columns : {300, 2048}) {
+    auto params          = min_k_params(300);
+    params.max_queries   = 5;
+    params.query_bitsets = as_query_bitsets(pointers);
+    const auto narrow    = check(search_slots(params, filter(0), columns), filter_of, 10);
+    const auto wide_ids  = check(search_slots<int64_t>(params, filter(0), columns), filter_of, 10);
+    EXPECT_GE(narrow.min_filled, 300) << columns << " columns";
+    EXPECT_GE(wide_ids.min_filled, 300) << columns << " columns";
+  }
+}
+
+// Queries of 17 floats, where the rows of the dataset have a pitch of 20: launches of several
+// queries read each query at its own row.
+TEST_F(CagraMinKOddWidthTest, QueryBitsetsFollowBatchOffset)
+{
+  auto filter_of       = [](int64_t q) { return static_cast<int>(q % 2); };
+  auto pointers        = query_pointers(filter_of);
+  auto params          = min_k_params(300);
+  params.query_bitsets = as_query_bitsets(pointers);
+  for (size_t max_queries : {0, 5}) {
+    params.max_queries = max_queries;
+    EXPECT_GE(check(search_slots(params, filter(0), 300), filter_of, 10).min_filled, 300)
+      << "max_queries " << max_queries;
+  }
+}
+
+// Given numbers of walks, thread block and team sizes. The parameters for bridges, stepping stones
+// and low latency have no part in a search with min_k.
+TEST_F(CagraMinKTest, GivenSizes)
+{
+  struct sizes {
+    size_t search_width, thread_block_size, team_size;
+    uint32_t bridges;
+    float stone_gate;
+    bool low_latency;
+  };
+  for (auto const& s : {sizes{1, 64, 4, 0, 0, false},
+                        sizes{7, 64, 16, 0, 0, false},
+                        sizes{1, 256, 8, 0, 0, true},
+                        sizes{40, 512, 0, 0, 0, false},
+                        sizes{2, 1024, 32, 0, 0, false},
+                        sizes{1, 0, 0, 8, 0, true},
+                        sizes{3, 0, 0, 8, 1.0f, false},
+                        sizes{1, 64, 0, 32, 0, false}}) {
+    SCOPED_TRACE("search_width " + std::to_string(s.search_width) + ", thread_block_size " +
+                 std::to_string(s.thread_block_size) + ", team_size " +
+                 std::to_string(s.team_size) + ", " + std::to_string(s.bridges) +
+                 " bridges, stone gate " + std::to_string(s.stone_gate));
+    auto params                = min_k_params(300);
+    params.search_width        = s.search_width;
+    params.thread_block_size   = s.thread_block_size;
+    params.team_size           = s.team_size;
+    params.two_hop_bridges     = s.bridges;
+    params.two_hop_stone_gate  = s.stone_gate;
+    params.two_hop_low_latency = s.low_latency;
+    const auto result = check(search_slots(params, filter(0), 500), [](int64_t) { return 0; }, 10);
+    EXPECT_GE(result.min_filled, 300);
+  }
+}
+
+// AUTO selects MULTI_CTA for min_k, also for a large batch without a filter, for which it selects
+// SINGLE_CTA otherwise, and PASSING_TWO_HOP for every filter.
+TEST_F(CagraMinKTest, AutoSelectsMultiCta)
+{
+  auto params             = min_k_params(100);
+  params.algo             = cagra::search_algo::AUTO;
+  params.filter_expansion = cagra::filter_expansion_mode::AUTO;
+  params.max_queries      = 10000;
+  EXPECT_GE(check(
+              search_slots(params, cuvs::neighbors::filtering::none_sample_filter{}, 100),
+              [](int64_t) { return -1; },
+              10)
+              .min_filled,
+            100);
+  for (int f : {0, add_filter(uniform_filter_words(10, 42))}) {
+    EXPECT_GE(
+      check(search_slots(params, filter(f), 100), [f](int64_t) { return f; }, 10).min_filled, 100);
+  }
+}
+
+// One row in 50 has values that are not numbers, and so has its distance. The search still returns
+// each row at most once.
+TEST_F(CagraMinKTest, RowsThatAreNotNumbers)
+{
+  const int wide = add_wide_filter();
+  const std::vector<float> not_numbers(n_dim, std::numeric_limits<float>::quiet_NaN());
+  for (int64_t row = 7; row < n_rows; row += 50) {
+    raft::copy(dataset->data_handle() + row * n_dim,
+               not_numbers.data(),
+               n_dim,
+               raft::resource::get_cuda_stream(res));
+  }
+  raft::resource::sync_stream(res);
+  cuvs::neighbors::filtering::none_sample_filter no_filter;
+  for (int f : {-1, wide}) {
+    for (size_t max_queries : {1, 10000}) {
+      auto params        = min_k_params(1000);
+      params.max_queries = max_queries;
+      const auto found =
+        f < 0 ? search_slots(params, no_filter, 1000) : search_slots(params, filter(f), 1000);
+      for (int64_t q = 0; q < n_queries; q++) {
+        std::set<uint32_t> rows(found.ids.begin() + q * 1000, found.ids.begin() + (q + 1) * 1000);
+        EXPECT_EQ(rows.count(invalid_row), 0u) << "query " << q << ", filter " << f;
+        EXPECT_EQ(rows.size(), 1000u) << "query " << q << ", filter " << f;
+      }
+    }
+  }
+}
+
+// The distances of an inner product index are negated by the search and restored afterwards; those
+// of empty columns are the worst inner product (see check).
+TEST_F(CagraMinKTest, InnerProduct)
+{
+  cagra::index_params index_params;
+  index_params.metric                    = cuvs::distance::DistanceType::InnerProduct;
+  index_params.graph_degree              = 32;
+  index_params.intermediate_graph_degree = 64;
+  auto ip_index                          = cagra::build(res, index_params, padded->view);
+  for (int64_t columns : {100, 2048}) {
+    const auto result = check(
+      search_slots(min_k_params(100), filter(0), columns, ip_index),
+      [](int64_t) { return 0; },
+      10,
+      true);
+    EXPECT_GE(result.min_filled, 100) << columns << " columns";
+  }
+}
+
+// Filters and results are over source rows. Empty columns are not mapped to a source row.
+TEST_F(CagraMinKTest, SourceIndices)
+{
+  // Node i of the graph is row n_rows - 1 - i of the source dataset.
+  std::vector<uint32_t> source(n_rows);
+  for (int64_t i = 0; i < n_rows; i++) {
+    source[i] = static_cast<uint32_t>(n_rows - 1 - i);
+  }
+  index->update_source_indices(
+    res, raft::make_host_vector_view<const uint32_t, int64_t>(source.data(), n_rows));
+  std::vector<uint32_t> source_words((n_rows + 31) / 32, 0u);
+  for (int64_t node = 0; node < n_rows; node++) {
+    if (passes(0, node)) { source_words[source[node] / 32] |= 1u << (source[node] % 32); }
+  }
+  const int source_filter = add_filter(std::move(source_words));
+  // check() works on rows of the dataset, which are the graph nodes here.
+  for (int64_t columns : {300, 2048}) {
+    const auto result = check(
+      search_slots<int64_t>(min_k_params(300), filter(source_filter), columns),
+      [](int64_t) { return 0; },
+      10,
+      false,
+      [](int64_t id) { return n_rows - 1 - id; });
+    EXPECT_GE(result.min_filled, 300) << columns << " columns";
+  }
+}
+
+// min_k must fail, not be ignored, in every search that does not support it.
+TEST_F(CagraMinKTest, RejectsOtherSearches)
+{
+  constexpr int64_t columns = 300;
+  auto rejects              = [&](cagra::search_params const& params,
+                     cuvs::neighbors::filtering::base_filter const& sample_filter,
+                     std::string const& what) {
+    expect_rejected([&] { search_slots(params, sample_filter, columns); }, what, "min_k");
+  };
+  cuvs::neighbors::filtering::none_sample_filter no_filter;
+  const auto params = min_k_params(100);
+
+  auto changed  = params;
+  changed.min_k = columns + 1;
+  rejects(changed, filter(0), "min_k above the number of columns");
+  rejects(changed, no_filter, "min_k above the number of columns without a filter");
+  changed             = params;
+  changed.select_topk = false;
+  rejects(changed, filter(0), "select_topk = false");
+  changed                  = params;
+  changed.filter_expansion = cagra::filter_expansion_mode::SCORE_ALL;
+  rejects(changed, filter(0), "SCORE_ALL");
+  for (auto algo : {cagra::search_algo::SINGLE_CTA, cagra::search_algo::MULTI_KERNEL}) {
+    changed      = params;
+    changed.algo = algo;
+    rejects(changed, filter(0), "another algorithm");
+    rejects(changed, no_filter, "another algorithm without a filter");
+  }
+  for (auto algo : {cagra::search_algo::MULTI_CTA, cagra::search_algo::AUTO}) {
+    changed            = params;
+    changed.algo       = algo;
+    changed.persistent = true;
+    rejects(changed, filter(0), "persistent");
+  }
+
+  auto neighbors     = raft::make_device_matrix<uint32_t, int64_t>(res, n_queries, columns);
+  auto distances     = raft::make_device_matrix<float, int64_t>(res, n_queries, columns);
+  auto partition_ids = raft::make_device_matrix<uint32_t, int64_t>(res, n_queries, columns);
+  const auto q       = raft::make_const_mdspan(queries->view());
+  std::vector<const cagra::index<float, uint32_t>*> partitions{&*index, &*index};
+  std::vector<cuvs::core::bitset_view<uint32_t, int64_t>> partition_bitsets(
+    2, cuvs::core::bitset_view<uint32_t, int64_t>(bits[0].data_handle(), n_rows));
+  expect_rejected(
+    [&] {
+      cagra::search(res,
+                    params,
+                    partitions,
+                    q,
+                    partition_ids.view(),
+                    neighbors.view(),
+                    distances.view(),
+                    partition_bitsets);
+    },
+    "multi-partition search",
+    "min_k");
+  for (size_t n_children : {1, 2}) {
+    cuvs::neighbors::composite::composite_index<float, uint32_t> composite(
+      std::vector<cagra::device_padded_index<float, uint32_t>*>(n_children, &*index));
+    expect_rejected(
+      [&] { composite.search(res, params, q, neighbors.view(), distances.view(), filter(0)); },
+      "composite index search",
+      "min_k");
+  }
+
+  // The searches of an iterative build need their neighbors in order.
+  cagra::graph_build_params::iterative_search_params build_search;
+  build_search.min_k = 10;
+  cagra::index_params index_params;
+  index_params.graph_degree              = 32;
+  index_params.intermediate_graph_degree = 64;
+  index_params.graph_build_params        = build_search;
+  expect_rejected(
+    [&] { cagra::build(res, index_params, padded->view); }, "an iterative build", "min_k");
+}
+
+// k-means can look for the nearest centroid of a row with a search for one neighbor.
+TEST_F(CagraMinKTest, RejectsKMeans)
+{
+  cuvs::cluster::kmeans::params params;
+  params.init                   = cuvs::cluster::kmeans::params::InitMethod::Random;
+  params.n_clusters             = 100;
+  params.use_ann_for_assignment = true;
+  params.ann_params.emplace();
+  params.ann_params->search_params.min_k = 1;
+  auto centroids = raft::make_device_matrix<float, int64_t>(res, params.n_clusters, n_dim);
+  float inertia  = 0;
+  int64_t n_iter = 0;
+  expect_rejected(
+    [&] {
+      cuvs::cluster::kmeans::fit(res,
+                                 params,
+                                 raft::make_const_mdspan(dataset->view()),
+                                 std::nullopt,
+                                 centroids.view(),
+                                 raft::make_host_scalar_view(&inertia),
+                                 raft::make_host_scalar_view(&n_iter));
+    },
+    "k-means",
+    "min_k");
+}
+
 // The launcher selects the resident variant of the small multi-CTA entry point only when it runs
 // the grid in fewer waves of thread blocks. The cases are the 64-query grids of itopk_size 1536 (48
 // blocks a query, 3,072 blocks) and 2048 (64 a query, 4,096), as in k = 300 and k = 1000
@@ -2827,7 +3507,8 @@ TEST(CagraMultiCtaResidentVariant, PrefersFewerWaves)
 // The kernel entry point that each multi-CTA launcher runs
 // (search_multi_cta_kernel_launcher_jit.cuh) by thread block size (small: at most
 // kSmallBlockMaxThreads threads), variant and traversal (PASSING_TWO_HOP with or without stepping
-// stones, or SCORE_ALL), and the register cap of its link.
+// stones, or SCORE_ALL), and the register cap of its link. With search_params::min_k, each
+// traversal is linked with both caps of kMinKRegisters.
 struct multi_cta_launcher_case {
   bool small;
   bool resident;
@@ -2835,6 +3516,7 @@ struct multi_cta_launcher_case {
   bool stones;
   const char* entry_point;
   const char* max_registers;
+  uint32_t min_k_registers = 0;
 };
 
 constexpr multi_cta_launcher_case multi_cta_launcher_cases[] = {
@@ -2847,12 +3529,17 @@ constexpr multi_cta_launcher_case multi_cta_launcher_cases[] = {
   {true, true, false, false, "search_multi_cta_small_score_all", "32"},
   {true, true, true, false, "search_multi_cta_small_two_hop", "32"},
   {true, true, true, true, "search_multi_cta_small_stones", "32"},
+  {false, false, false, false, "search_multi_cta_min_k_score_all", "96", 96},
+  {false, false, false, false, "search_multi_cta_min_k_score_all", "64", 64},
+  {false, false, true, false, "search_multi_cta_min_k_two_hop", "96", 96},
+  {false, false, true, false, "search_multi_cta_min_k_two_hop", "64", 64},
 };
 
 std::string describe(multi_cta_launcher_case const& c)
 {
   return std::string(c.small ? "small" : "up to 1024 threads") + (c.resident ? ", resident" : "") +
-         (c.two_hop ? ", PASSING_TWO_HOP" : ", SCORE_ALL") + (c.stones ? " with stones" : "");
+         (c.two_hop ? ", PASSING_TWO_HOP" : ", SCORE_ALL") + (c.stones ? " with stones" : "") +
+         (c.min_k_registers > 0 ? ", min_k with " + std::to_string(c.min_k_registers) : "");
 }
 
 // The multi-CTA planner of a launcher, with its link options (protected in the planner).
@@ -2874,7 +3561,8 @@ struct multi_cta_planner_of : detail::multi_cta_search::CagraMultiCtaSearchPlann
                                  c.small,
                                  c.resident,
                                  c.two_hop,
-                                 c.stones)
+                                 c.stones,
+                                 c.min_k_registers)
   {
   }
 
@@ -2936,7 +3624,9 @@ TEST(CagraMultiCtaEntryPoints, EachLinkKeepsOnlyTheKernelItRuns)
                                        "search_multi_cta_two_hop",
                                        "search_multi_cta_small_two_hop",
                                        "search_multi_cta_stones",
-                                       "search_multi_cta_small_stones"};
+                                       "search_multi_cta_small_stones",
+                                       "search_multi_cta_min_k_score_all",
+                                       "search_multi_cta_min_k_two_hop"};
   std::string code;
   for (auto const& name : names) {
     code += "extern \"C\" __global__ void " + name + "(int* out) { out[threadIdx.x] = 1; }\n";
