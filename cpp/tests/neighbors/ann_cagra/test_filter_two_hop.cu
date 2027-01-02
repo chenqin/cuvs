@@ -2987,8 +2987,8 @@ TEST(CagraMinKPlan, RandomPlans)
 
 // A query returns at most one row per bit of its table of scored rows. In the smaller table rows
 // share bits, but those that a filter can pass together share few: none of consecutive rows, up to
-// a quarter of the bits, and at most one in four of the rows at a fixed distance from each other,
-// for every distance up to 3,000.
+// half of the bits, and in each of these samples at most one in eight of the rows at a fixed
+// distance from each other, in two ranges, or with the same label.
 TEST(CagraMinKPlan, RowsThatShareBits)
 {
   using namespace cuvs::neighbors::cagra::detail::multi_cta_search;
@@ -3003,27 +3003,64 @@ TEST(CagraMinKPlan, RowsThatShareBits)
     ASSERT_GT(plan.scored_shift, 0u);
     const std::uint32_t table_size = plan.scored_words * 32;
     std::vector<std::uint32_t> last_use(table_size, 0);
-    std::uint32_t use   = 0;
-    const auto num_bits = [&](std::uint32_t first, std::uint32_t distance, std::uint32_t num_rows) {
+    std::uint32_t use = 0;
+    // Of num_rows rows from each of the first ones on.
+    const auto num_bits = [&](std::initializer_list<std::uint32_t> first_rows,
+                              std::uint32_t distance,
+                              std::uint32_t num_rows) {
       use++;
       std::uint32_t count = 0;
-      for (std::uint32_t i = 0; i < num_rows; i++) {
-        auto& last = last_use[min_k_scored_bit(first + i * distance, plan.scored_shift)];
-        count += last != use;
-        last = use;
+      for (const auto first : first_rows) {
+        for (std::uint32_t i = 0; i < num_rows; i++) {
+          auto& last = last_use[min_k_scored_bit(first + i * distance, plan.scored_shift)];
+          count += last != use;
+          last = use;
+        }
       }
       return count;
     };
     for (std::uint32_t block : {1, 2, 3, 77, 1000}) {
-      ASSERT_EQ(num_bits(block * table_size, 1, table_size), table_size);
+      ASSERT_EQ(num_bits({block * table_size}, 1, table_size), table_size);
       for (std::uint32_t before : {1, 7, 50, 128, 200, 255}) {
         // Consecutive rows from the end of the previous block on.
         const auto first = block * table_size - table_size / 1024 * before;
-        ASSERT_EQ(num_bits(first, 1, table_size / 4), table_size / 4);
+        ASSERT_EQ(num_bits({first}, 1, table_size / 2), table_size / 2);
       }
     }
     for (std::uint32_t distance = 1; distance <= 3000; distance++) {
-      ASSERT_GE(num_bits(0, distance, 2 * min_k), 2 * min_k / 4 * 3);
+      ASSERT_GE(num_bits({0}, distance, 2 * min_k), 2 * min_k / 8 * 7) << "distance " << distance;
+    }
+    // Two ranges of consecutive rows, anywhere: a tenant whose rows came in two batches.
+    std::mt19937 random(min_k);
+    for (int i = 0; i < 1000; i++) {
+      const std::uint32_t first  = random() % 400000000;
+      const std::uint32_t second = first + min_k + random() % 400000000;
+      ASSERT_GE(num_bits({first, second}, 1, min_k), 2 * min_k / 8 * 7)
+        << "rows from " << first << " and " << second << " on";
+    }
+    // Rows of one label in two of many files with 2^20 to 2^30 rows each.
+    for (int i = 0; i < 2000; i++) {
+      const std::uint32_t file_bits = 20 + i % 11;
+      const std::uint32_t num_files = std::uint32_t{1} << (32 - file_bits);
+      const std::uint32_t distance  = std::uint32_t{1} << random() % 7;
+      const std::uint32_t place     = random() % ((std::uint32_t{1} << 20) - min_k * distance);
+      const std::uint32_t file      = random() % num_files;
+      const std::uint32_t other     = (file + 1 + random() % (num_files - 1)) % num_files;
+      ASSERT_GE(
+        num_bits({(file << file_bits) + place, (other << file_bits) + place}, distance, min_k),
+        2 * min_k / 8 * 7)
+        << "every " << distance << "th row from row " << place << " on, in files " << file
+        << " and " << other << " of 2^" << file_bits << " rows";
+    }
+    // Labels that were given to the rows in turn: each of them, in an index of a few blocks.
+    for (std::uint32_t num_labels : {32, 48, 64, 100, 128, 256, 512, 1024}) {
+      for (std::uint32_t num_blocks : {2, 3, 5}) {
+        const std::uint32_t num_rows = num_blocks * table_size / num_labels;
+        for (std::uint32_t label = 0; label < num_labels; label++) {
+          ASSERT_GE(num_bits({label}, num_labels, num_rows), num_rows / 8 * 7)
+            << "label " << label << " of " << num_labels;
+        }
+      }
     }
   }
 }

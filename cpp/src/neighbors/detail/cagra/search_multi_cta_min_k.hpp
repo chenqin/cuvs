@@ -70,19 +70,29 @@ inline constexpr uint64_t kMinKBitsPerRow = 16;
  * The bit of `row` in the table of scored rows. With a `shift` of 0 it is the row's own. Otherwise
  * the table has 2^(32 - shift) bits, and rows share them. But rows that a filter can pass together
  * share few:
- *   - Of consecutive rows, as many as a quarter of the bits, no two share one. A block of as many
- *     rows as there are bits has each bit once, and the bits of the next block begin 0.62 of the
- *     table further on.
- *   - Rows at a fixed distance from each other, such as every 227th, share hardly more than random
- *     ones, because each block has its rows in another order within a sixteenth of the table.
+ *   - Of consecutive rows, as many as half of the bits, no two share one. A block of as many rows
+ *     as there are bits, from a multiple of that number on, has each bit once, and its first half
+ *     has those of the first half.
+ *   - Rows of several ranges, rows at the same places of several files, or rows at a fixed
+ *     distance from each other such as every 32nd or every 227th share hardly more than random
+ *     ones, whichever row is the first: each half of a block has its rows in an order of its own.
+ *
+ * An order that only flips or adds bits is not enough. It keeps every 32nd row at every 32nd bit,
+ * and two blocks can then have all of these bits in common. Nor is one multiplier that depends on
+ * the half: halves a power of two apart could have the same. So both depend on it, on different
+ * bits of its scrambled number.
  */
 constexpr uint32_t min_k_scored_bit(uint32_t row, uint32_t shift)
 {
   if (shift == 0) { return row; }
-  const uint32_t mask  = ~uint32_t{0} >> shift;
-  const uint32_t block = (row >> (32 - shift)) * 0x9e3779b1u;  // 2^32 times 0.618
-  const uint32_t order = ((block ^ (block >> 15)) * 0x9e3779b1u) >> (shift + 4);
-  return (((row & mask) ^ order) + (block >> shift)) & mask;
+  constexpr uint32_t kGolden = 0x9e3779b1u;  // 2^32 times 0.618
+  const uint32_t half        = uint32_t{1} << (31 - shift);
+  uint32_t random            = (row >> (31 - shift)) * kGolden;
+  random ^= random >> 15;
+  uint32_t order = (row ^ (random >> 9)) & (half - 1);
+  order          = ((order ^ (order >> 5)) * (kGolden ^ (random >> 16 << 1))) & (half - 1);
+  order          = (order ^ (order >> 7)) * (random | 1u);
+  return (row & half) | (order & (half - 1));
 }
 
 /** 32-bit words of memory per query. */
