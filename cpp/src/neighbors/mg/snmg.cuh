@@ -48,6 +48,22 @@ namespace cuvs::neighbors::snmg::detail {
 using namespace cuvs::neighbors;
 using namespace raft;
 
+/**
+ * Clears the expected pass rate of the index on every GPU. No multi-GPU search reads it. And a file
+ * has these indices one after another: a reader from before there were rates would take the rate of
+ * one for the start of the next.
+ */
+template <typename AnnIndexType, typename T, typename IdxT>
+void clear_expected_pass_rates(mg_index<AnnIndexType, T, IdxT>& index)
+{
+  if constexpr (std::is_same<AnnIndexType, cagra::device_padded_index<T, IdxT>>::value ||
+                std::is_same<AnnIndexType, cagra::device_standard_index<T, IdxT>>::value) {
+    for (auto& ann_if : index.ann_interfaces_) {
+      if (ann_if.index_.has_value()) { ann_if.index_->update_expected_pass_rate(0.0f); }
+    }
+  }
+}
+
 // local index deserialization and distribution
 template <typename AnnIndexType, typename T, typename IdxT>
 void deserialize_and_distribute(const raft::resources& clique,
@@ -60,6 +76,7 @@ void deserialize_and_distribute(const raft::resources& clique,
     auto& ann_if                   = index.ann_interfaces_.emplace_back();
     cuvs::neighbors::deserialize(dev_res, ann_if, filename);
   }
+  clear_expected_pass_rates(index);
 }
 
 // MG index deserialization
@@ -176,6 +193,7 @@ void build(const raft::resources& clique,
     // Restore original OpenMP settings
     cuvs::core::omp::set_nested(saved_nested);
   }
+  clear_expected_pass_rates(index);
 }
 
 template <typename AnnIndexType, typename T, typename IdxT>

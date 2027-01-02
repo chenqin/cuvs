@@ -19,8 +19,9 @@
 namespace cuvs::neighbors::cagra::detail::min_k_scan {
 
 /** A search whose filtering rate is not given counts the rows that pass the filter if its walks are
- * estimated to take at least this time in microseconds, or if it expects to scan. */
-inline constexpr double kCountFromUs = 250;
+ * estimated to take at least this time in microseconds, or if it expects to scan. The count takes
+ * about 20 us for a filter of 5 million rows. */
+inline constexpr double kCountFromUs = 100;
 
 /** A scan of several tiles takes the limit of a query from a sample. With fewer rows than this for
  * each tile to find, the limit would be too far off, so the query is left to the walks. */
@@ -90,5 +91,52 @@ inline double walks_time_us(multi_cta_search::min_k_request request, uint64_t nu
   return 26 + multi_cta_search::min_k_time_us(
                 request, launch.block_size, launch.registers, launch.num_walks);
 }
+
+/** The estimated times of a search with min_k in microseconds, for each way to do it. */
+struct time_estimate {
+  scan_request scan;                      // with the queries of the search
+  multi_cta_search::min_k_request walks;  // with the queries for which a launch is planned
+
+  /** `num_rows`: the number of rows that pass the filter, here and below. */
+  [[nodiscard]] double of_walks(uint64_t num_rows) const
+  {
+    const uint64_t launches = (scan.num_queries + walks.num_queries - 1) / walks.num_queries;
+    return launches * walks_time_us(walks, num_rows);
+  }
+
+  /** If a launch of walks is planned for more queries than the search has, other searches are
+   * expected to run at the same time. Then the GPU has the walks of all of them, or a scan for each
+   * of them. */
+  [[nodiscard]] double of_scan(uint64_t num_rows) const
+  {
+    scan_request request = scan;
+    request.num_rows     = num_rows;
+    const double searches =
+      static_cast<double>(walks.num_queries) / static_cast<double>(scan.num_queries);
+    return std::max(1.0, searches) * scan_time_us(request);
+  }
+
+  [[nodiscard]] bool scan_is_faster(uint64_t num_rows) const
+  {
+    return of_scan(num_rows) < of_walks(num_rows);
+  }
+
+  /**
+   * Whether the search should count the rows that pass its filter, which takes time as well. It
+   * should if the scan is faster with the expected number of them: that of the given filtering rate
+   * or, without one (below 0), that of the pass rate that the index expects (0: not known, so every
+   * row). As a filter can pass far fewer rows than the index expects, it also should if no
+   * filtering rate is given and the walks take so long that the time to count hardly matters.
+   */
+  [[nodiscard]] bool is_worth_counting(float filtering_rate, float expected_pass_rate) const
+  {
+    const bool given       = filtering_rate >= 0.0f && filtering_rate < 1.0f;
+    const double pass_rate = given                       ? 1.0 - filtering_rate
+                             : expected_pass_rate > 0.0f ? expected_pass_rate
+                                                         : 1.0;
+    const auto num_rows    = static_cast<uint64_t>(pass_rate * scan.dataset_size);
+    return scan_is_faster(num_rows) || (!given && of_walks(num_rows) >= kCountFromUs);
+  }
+};
 
 }  // namespace cuvs::neighbors::cagra::detail::min_k_scan

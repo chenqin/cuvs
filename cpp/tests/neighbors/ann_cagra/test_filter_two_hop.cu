@@ -650,11 +650,11 @@ class CagraFilterTwoHopAllSlotsTest : public CagraFilterTwoHopTest {
 
   // The filter passes nine clusters in ten, 18,000 rows: more than the result slots of any search
   // below.
-  int add_wide_filter()
+  int add_wide_filter(int64_t left_out = 0)
   {
     std::vector<uint32_t> words((n_rows + 31) / 32, 0u);
     for (int64_t i = 0; i < n_rows; i++) {
-      if ((i / per_cluster) % 10 != 0) { words[i / 32] |= 1u << (i % 32); }
+      if ((i / per_cluster) % 10 != left_out) { words[i / 32] |= 1u << (i % 32); }
     }
     return add_filter(std::move(words));
   }
@@ -3077,7 +3077,12 @@ TEST(CagraMinKPlan, RowsThatShareBits)
 TEST(CagraPassRateDegree, NeverLargerForAHigherRate)
 {
   using cuvs::neighbors::cagra::detail::graph_degree_for_pass_rate;
-  static_assert(graph_degree_for_pass_rate(1.0f) <= graph_degree_for_pass_rate(0.0001f));
+  // The degrees in the documentation of index_params::expected_pass_rate
+  static_assert(graph_degree_for_pass_rate(1.0f) == 32);
+  static_assert(graph_degree_for_pass_rate(0.03f) == 32);
+  static_assert(graph_degree_for_pass_rate(0.0299f) == 48);
+  static_assert(graph_degree_for_pass_rate(0.01f) == 48);
+  static_assert(graph_degree_for_pass_rate(0.0099f) == 64);
   std::uint32_t last = 64;
   for (int i = 1; i <= 10000; i++) {
     const float rate  = static_cast<float>(i) / 10000;
@@ -3093,26 +3098,66 @@ TEST(CagraPassRateDegree, NeverLargerForAHigherRate)
 TEST(CagraPassRateDegree, KeepsSettingsOfNNDescent)
 {
   using nn_descent_params = cagra::graph_build_params::nn_descent_params;
-  const auto settings_for = [](float pass_rate, size_t degree) {
+  const auto settings_for = [](float pass_rate, size_t degree, size_t factor) {
     cagra::index_params params;
     params.expected_pass_rate = pass_rate;
     nn_descent_params settings(degree);
-    settings.max_iterations   = 7;
-    params.graph_build_params = settings;
-    const auto chosen         = detail::with_degrees_for_pass_rate(params);
-    const auto kept           = std::get<nn_descent_params>(chosen.graph_build_params);
+    settings.intermediate_graph_degree = factor * degree;
+    settings.max_iterations            = 7;
+    params.graph_build_params          = settings;
+    const auto chosen                  = detail::with_degrees_for_pass_rate(params);
+    const auto kept                    = std::get<nn_descent_params>(chosen.graph_build_params);
     EXPECT_EQ(kept.max_iterations, 7u);
+    EXPECT_EQ(kept.intermediate_graph_degree, factor * kept.graph_degree) << "rate " << pass_rate;
     return std::pair(kept.graph_degree, chosen.intermediate_graph_degree);
   };
   const size_t default_degree = cagra::index_params{}.intermediate_graph_degree;
-  for (float pass_rate : {0.001f, 0.02f, 0.05f, 1.0f}) {
-    const auto [degree, intermediate_degree] = settings_for(pass_rate, default_degree);
-    EXPECT_EQ(intermediate_degree, 2 * detail::graph_degree_for_pass_rate(pass_rate));
-    EXPECT_EQ(degree, intermediate_degree) << "rate " << pass_rate;
+  for (size_t factor : {2, 3}) {
+    for (float pass_rate : {0.001f, 0.02f, 0.05f, 1.0f}) {
+      const auto [degree, intermediate_degree] = settings_for(pass_rate, default_degree, factor);
+      EXPECT_EQ(intermediate_degree, 2 * detail::graph_degree_for_pass_rate(pass_rate));
+      EXPECT_EQ(degree, intermediate_degree) << "rate " << pass_rate;
+    }
+    // Settings for another degree than that of the index, which the build reports, stay as they
+    // are.
+    EXPECT_EQ(settings_for(0.05f, 100, factor).first, 100u);
+    EXPECT_EQ(settings_for(0.0f, default_degree, factor).first, default_degree);
   }
-  // Settings for another degree than that of the index, which the build reports, stay as they are.
-  EXPECT_EQ(settings_for(0.05f, 100).first, 100u);
-  EXPECT_EQ(settings_for(0.0f, default_degree).first, default_degree);
+}
+
+// If all parts of a merged index have a pass rate, it gets the lowest one, and the degree that the
+// parts have in common. What the caller gives comes first.
+TEST(CagraPassRateDegree, MergeTakesTheRateAndTheDegreeOfItsParts)
+{
+  struct merge_case {
+    float given_rate;
+    size_t given_degree;
+    std::vector<std::pair<float, size_t>> parts;
+    float rate;
+    size_t degree, intermediate_degree;
+  };
+  for (const auto& c :
+       std::vector<merge_case>{{0, 64, {{0, 32}, {0, 32}}, 0, 64, 128},
+                               {0, 64, {{0.05f, 32}, {0, 32}}, 0, 64, 128},
+                               {0, 64, {}, 0, 64, 128},
+                               {0.02f, 64, {{0.05f, 32}, {0.05f, 32}}, 0.02f, 48, 96},
+                               {0, 64, {{0.05f, 64}, {0.05f, 64}}, 0.05f, 64, 128},
+                               {0, 64, {{0.1f, 32}, {0.05f, 32}}, 0.05f, 32, 64},
+                               {0, 64, {{0.05f, 16}, {0.1f, 16}}, 0.05f, 16, 32},
+                               {0, 64, {{0.1f, 32}, {0.02f, 48}}, 0.02f, 48, 96},
+                               {0, 64, {{0.1f, 20}, {0.1f, 40}}, 0.1f, 32, 64},
+                               {0, 20, {{0.05f, 32}, {0.05f, 32}}, 0.05f, 20, 128}}) {
+    cagra::index_params params;
+    params.expected_pass_rate = c.given_rate;
+    params.graph_degree       = c.given_degree;
+    const auto merged         = detail::params_for_merge(params, c.parts);
+    SCOPED_TRACE("given " + std::to_string(c.given_rate) + " and degree " +
+                 std::to_string(c.given_degree) + ", expected " + std::to_string(c.rate) +
+                 " and degree " + std::to_string(c.degree));
+    EXPECT_EQ(merged.expected_pass_rate, c.rate);
+    EXPECT_EQ(merged.graph_degree, c.degree);
+    EXPECT_EQ(merged.intermediate_graph_degree, c.intermediate_degree);
+  }
 }
 
 // index_params::expected_pass_rate: the degrees that the library chooses for it, and the index that
@@ -3300,8 +3345,8 @@ TEST_F(CagraPassRateTest, KeptByExtend)
   EXPECT_EQ(idx.expected_pass_rate(), rate);
 }
 
-// A merged index has the rate of its parameters or, if these give none, the one that all of its
-// parts have. Its degree is the one for that rate.
+// A merged index has the rate of its parameters, and the degree for it. If these give none, it has
+// the lowest rate of its parts, if all have one, and the degree of its parts.
 TEST_F(CagraPassRateTest, Merge)
 {
   constexpr int64_t part_rows = num_rows / 2;
@@ -3312,17 +3357,20 @@ TEST_F(CagraPassRateTest, Merge)
   const auto merged_view = cuvs::neighbors::make_device_padded_dataset_view(
     res, raft::make_const_mdspan(merged_rows.view()));
 
+  const size_t of_parts = first.graph_degree();
+  const auto for_rate   = [](float r) { return size_t{detail::graph_degree_for_pass_rate(r)}; };
   struct rates {
     float first, second, given, expected;
+    size_t degree;
   };
   for (auto algo : {cagra::merge_algo::AUTO, cagra::merge_algo::REBUILD}) {
-    for (auto const& r : {rates{0, 0, 0, 0},
-                          rates{0, 0, rate, rate},
-                          rates{rate, rate, 0, rate},
-                          rates{rate, rate, 0.05f, 0.05f},
-                          rates{rate, 0.05f, 0, 0},
-                          rates{rate, 0, 0, 0},
-                          rates{0, rate, 0, 0}}) {
+    for (auto const& r : {rates{0, 0, 0, 0, of_parts},
+                          rates{0, 0, rate, rate, for_rate(rate)},
+                          rates{rate, rate, 0, rate, of_parts},
+                          rates{rate, rate, 0.05f, 0.05f, for_rate(0.05f)},
+                          rates{rate, 0.05f, 0, 0.05f, of_parts},
+                          rates{rate, 0, 0, 0, of_parts},
+                          rates{0, rate, 0, 0, of_parts}}) {
       SCOPED_TRACE("algorithm " + std::to_string(static_cast<int>(algo)) + ", rates " +
                    std::to_string(r.first) + " and " + std::to_string(r.second) + ", given " +
                    std::to_string(r.given));
@@ -3333,10 +3381,30 @@ TEST_F(CagraPassRateTest, Merge)
       const auto merged = cagra::merge(res, params_for(r.given), parts, merged_view, merge_params);
       EXPECT_EQ(merged.size(), num_rows);
       EXPECT_EQ(merged.expected_pass_rate(), r.expected);
-      EXPECT_EQ(merged.graph_degree(),
-                r.expected > 0 ? detail::graph_degree_for_pass_rate(r.expected)
-                               : cagra::index_params{}.graph_degree);
+      EXPECT_EQ(merged.graph_degree(), r.degree);
     }
+  }
+}
+
+// A part that was built for a rate can have a lower degree than one that was not. Merged, its rows
+// need more neighbors than they have.
+TEST_F(CagraPassRateTest, MergeOfPartsWithDifferentDegrees)
+{
+  constexpr int64_t part_rows = num_rows / 2;
+  for (float first_rate : {0.05f, 0.02f}) {
+    auto first  = cagra::build(res, params_for(first_rate), rows(0, part_rows));
+    auto second = cagra::build(res, cagra::index_params{}, rows(part_rows, part_rows));
+    ASSERT_LT(first.graph_degree(), second.graph_degree());
+    std::vector<index_type*> parts{&first, &second};
+    auto merged_rows  = raft::make_device_matrix<float, int64_t>(res, num_rows, n_dim);
+    const auto merged = cagra::merge(res,
+                                     cagra::index_params{},
+                                     parts,
+                                     cuvs::neighbors::make_device_padded_dataset_view(
+                                       res, raft::make_const_mdspan(merged_rows.view())));
+    EXPECT_EQ(merged.size(), num_rows);
+    EXPECT_EQ(merged.expected_pass_rate(), 0.0f);
+    EXPECT_EQ(merged.graph_degree(), second.graph_degree());
   }
 }
 
@@ -3651,6 +3719,22 @@ TEST_F(CagraMinKTest, QueryBitsetsFollowBatchOffset)
   }
 }
 
+// A scan has one filter for all queries. So a search with a bitset for each of them walks, also if
+// it asks for so many rows that it would be scanned otherwise.
+TEST_F(CagraMinKTest, QueryBitsetsAreNotScanned)
+{
+  const int first = add_wide_filter(1);
+  add_wide_filter(2);
+  add_wide_filter(3);
+  auto filter_of       = [first](int64_t q) { return first + static_cast<int>(q % 3); };
+  auto pointers        = query_pointers(filter_of);
+  auto params          = min_k_params(9000);
+  params.algo          = cagra::search_algo::AUTO;
+  params.query_bitsets = as_query_bitsets(pointers);
+  const auto result    = check(search_slots(params, filter(first), 9000), filter_of, 10);
+  EXPECT_EQ(result.min_filled, 9000);
+}
+
 // Queries of 17 floats, where the rows of the dataset have a pitch of 20: launches of several
 // queries read each query at its own row.
 TEST_F(CagraMinKOddWidthTest, QueryBitsetsFollowBatchOffset)
@@ -3722,6 +3806,14 @@ TEST_F(CagraMinKTest, ScansOnlyWithAuto)
       }
     }
   }
+  // A scan does not use these parameters. A value that is not valid is an error all the same.
+  auto params              = min_k_params(12000);
+  params.algo              = cagra::search_algo::AUTO;
+  params.thread_block_size = 100;
+  expect_rejected([&] { search_slots(params, no_filter, 12000); }, "100 threads", "thread_block");
+  params.thread_block_size     = 0;
+  params.hashmap_max_fill_rate = 2;
+  expect_rejected([&] { search_slots(params, no_filter, 12000); }, "a fill rate of 2", "fill_rate");
 }
 
 // AUTO selects MULTI_CTA or a scan for min_k, also for a large batch without a filter, for which it
@@ -3932,21 +4024,34 @@ TEST(CagraMinKScanPlan, TilesHaveEveryRowOnce)
         const auto tiles = min_k_scan::make_plan(num_rows, num_queries, 512, cache_bytes);
         ASSERT_GE(tiles.num_tiles, 1u);
         if (tiles.num_tiles > 1) { ASSERT_GE(tiles.tile_rows, min_k_scan::kMinTileRows / 2); }
-        ASSERT_LT(tiles.first_tile_rows() - tiles.tile_rows, tiles.num_tiles);
         std::vector<char> seen(num_rows, 0);
+        uint64_t rows_left = num_rows;
         for (uint32_t tile = 0; tile < tiles.num_tiles; tile++) {
-          const uint64_t rows = tile == 0 ? tiles.first_tile_rows() : tiles.tile_rows;
+          const uint64_t rows = tiles.rows_of_tile(tile);
+          ASSERT_TRUE(rows == tiles.tile_rows || rows == tiles.tile_rows + 1) << rows;
+          ASSERT_LE(rows, tiles.rows_of_tile(0));
+          // The first tile, which gets its columns last, and those from this one on
+          ASSERT_EQ(tiles.rows_left(tile), rows_left + (tile > 0 ? tiles.rows_of_tile(0) : rows));
+          rows_left -= rows;
+          // A tile has one of every num_tiles rows in a row, and each of them as often as others.
+          std::vector<uint64_t> chosen(tiles.num_tiles, 0);
           for (uint64_t i = 0; i < rows; i++) {
             const uint64_t place = min_k_scan::place_of_row(tiles, tile, i);
             ASSERT_LT(place, num_rows);
             ASSERT_EQ(seen[place], 0) << "row " << i << " of tile " << tile;
             seen[place] = 1;
-            if (i < tiles.tile_rows) { ASSERT_EQ(place / tiles.num_tiles, i); }
+            if (i < tiles.tile_rows) {
+              ASSERT_EQ(place / tiles.num_tiles, i);
+              chosen[place % tiles.num_tiles]++;
+            }
+          }
+          const double expected = static_cast<double>(tiles.tile_rows) / tiles.num_tiles;
+          for (uint64_t count : chosen) {
+            ASSERT_NEAR(count, expected, tiles.num_tiles > 1 ? 7 * std::sqrt(expected) : 0);
           }
         }
+        ASSERT_EQ(rows_left, 0u);
         ASSERT_EQ(std::count(seen.begin(), seen.end(), 1), static_cast<int64_t>(num_rows));
-        ASSERT_EQ(tiles.rows_left(tiles.num_tiles), tiles.first_tile_rows());
-        ASSERT_EQ(tiles.rows_left(1), num_rows);
       }
     }
   }
@@ -3963,7 +4068,7 @@ int64_t rows_missing_after_tiles(const std::vector<uint32_t>& keys,
     return keys[min_k_scan::place_of_row(tiles, tile, i)];
   };
   // As first_limits_kernel does it: bins for the keys with the ranks that limits may have
-  std::vector<uint32_t> first(tiles.first_tile_rows());
+  std::vector<uint32_t> first(tiles.rows_of_tile(0));
   for (uint64_t i = 0; i < first.size(); i++) {
     first[i] = key_at(0, i);
   }
@@ -3982,7 +4087,7 @@ int64_t rows_missing_after_tiles(const std::vector<uint32_t>& keys,
   }
   for (uint32_t tile = 1; tile < tiles.num_tiles; tile++) {
     min_k_scan::set_limit(state, rows_up_to.data(), tiles, tile, min_k);
-    for (uint64_t i = 0; i < tiles.tile_rows; i++) {
+    for (uint64_t i = 0; i < tiles.rows_of_tile(tile); i++) {
       state.num_found += min_k_scan::within_limit(state, key_at(tile, i), static_cast<uint32_t>(i));
     }
   }
@@ -3990,7 +4095,8 @@ int64_t rows_missing_after_tiles(const std::vector<uint32_t>& keys,
 }
 
 // The tiles after the first one return about as many rows as they have to. The rest comes from the
-// first tile, which has about one of every num_tiles wanted rows.
+// first tile, which has about one of every num_tiles wanted rows. This holds for hundreds of tiles,
+// and if the rows that cannot be divided evenly, those at the end, are much nearer than the others.
 TEST(CagraMinKScanPlan, LimitsTakeAboutTheRowsThatAreMissing)
 {
   namespace min_k_scan = detail::min_k_scan;
@@ -4003,16 +4109,20 @@ TEST(CagraMinKScanPlan, LimitsTakeAboutTheRowsThatAreMissing)
 
   std::mt19937 gen(6);
   std::normal_distribution<float> normal;
-  for (uint64_t num_rows : {100000, 1000000}) {
+  for (uint64_t num_rows : {100000, 1000000, 5000413}) {
     const auto tiles = min_k_scan::make_plan(num_rows, 1024, 512, 0);
     std::vector<uint32_t> keys(num_rows);
-    for (auto& key : keys) {
-      key = min_k_scan::key_of(20 + normal(gen));
-    }
-    for (uint32_t min_k : {1000, 10000, 50000}) {
-      const double wanted = static_cast<double>(min_k) / tiles.num_tiles;
-      EXPECT_NEAR(rows_missing_after_tiles(keys, tiles, min_k), wanted, 8 * std::sqrt(wanted) + 8)
-        << min_k << " of " << num_rows << " rows";
+    for (bool last_are_nearest : {false, true}) {
+      for (uint64_t i = 0; i < num_rows; i++) {
+        const bool is_last = i >= tiles.num_tiles * tiles.tile_rows;
+        keys[i] = min_k_scan::key_of((last_are_nearest && is_last ? 10 : 20) + normal(gen));
+      }
+      for (uint32_t min_k : {1000, 10000, 50000, 250000}) {
+        if (min_k < min_k_scan::kMinRowsPerTile * tiles.num_tiles || min_k > num_rows) { continue; }
+        const double wanted = static_cast<double>(min_k) / tiles.num_tiles;
+        EXPECT_NEAR(rows_missing_after_tiles(keys, tiles, min_k), wanted, 8 * std::sqrt(wanted) + 8)
+          << min_k << " of " << num_rows << " rows, the last are nearest " << last_are_nearest;
+      }
     }
   }
 }
@@ -4037,7 +4147,7 @@ TEST(CagraMinKScanPlan, LimitsWithManyRowsAtTheSameDistance)
         for (double wanted : {1 - 1.1 * share, 1 - 0.9 * share, 1 - 0.5 * share, 1 - 0.1 * share}) {
           const auto min_k     = static_cast<uint32_t>(wanted * num_rows);
           const auto missing   = rows_missing_after_tiles(keys, tiles, min_k);
-          const auto available = static_cast<int64_t>(tiles.first_tile_rows());
+          const auto available = static_cast<int64_t>(tiles.rows_of_tile(0));
           EXPECT_LE(missing, available) << min_k << " of " << num_rows << " rows, " << share;
           EXPECT_GE(missing, available / 2) << min_k << " of " << num_rows << " rows, " << share;
         }
@@ -4046,58 +4156,134 @@ TEST(CagraMinKScanPlan, LimitsWithManyRowsAtTheSameDistance)
   }
 }
 
-// What AUTO chooses for a search with min_k on the GPU of the measurements.
-TEST(CagraMinKScanPlan, ScansForManyRowsOfManyQueries)
+// A query that wants nearly all rows gets them, although no tile is quite like the first one.
+TEST(CagraMinKScanPlan, LimitsThatLeaveOutFewRows)
 {
   namespace min_k_scan = detail::min_k_scan;
-  auto scans           = [](uint64_t num_queries,
-                  uint64_t min_k,
-                  uint64_t num_rows,
-                  uint64_t dataset_size,
-                  double bytes_per_us = 800064) {
-    min_k_scan::scan_request scan;
-    scan.num_queries  = num_queries;
-    scan.min_k        = min_k;
-    scan.num_rows     = num_rows;
-    scan.dataset_size = dataset_size;
-    scan.dim          = 256;
-    scan.row_bytes    = 512;
-    scan.value_bytes  = 2;
-    scan.filtered     = num_rows < dataset_size;
-    scan.device       = {82, 1536, 65536, bytes_per_us};
-    scan.cache_bytes  = 64 << 20;
-    detail::multi_cta_search::min_k_request walks;
-    walks.num_queries  = num_queries;
-    walks.min_k        = min_k;
-    walks.dataset_size = dataset_size;
-    walks.row_bytes    = 512;
-    walks.graph_degree = 32;
-    walks.two_hop      = scan.filtered;
-    walks.device       = scan.device;
-    return min_k_scan::scan_time_us(scan) < min_k_scan::walks_time_us(walks, num_rows);
-  };
+  std::mt19937 gen(10);
+  std::vector<uint32_t> keys(20000);
+  const auto tiles = min_k_scan::make_plan(keys.size(), 1024, 512, 0);
+  ASSERT_EQ(tiles.num_tiles, 3u);
+  const auto available = static_cast<int64_t>(tiles.rows_of_tile(0));
+  for (int query = 0; query < 300; query++) {
+    for (auto& key : keys) {
+      key = static_cast<uint32_t>(gen());
+    }
+    for (uint32_t left_out : {1, 10, 40, 100}) {
+      const auto min_k = static_cast<uint32_t>(keys.size()) - left_out;
+      EXPECT_LE(rows_missing_after_tiles(keys, tiles, min_k), available) << left_out;
+    }
+  }
+}
+
+/** The estimates for a search of 5 million rows of 256 halves on the GPU of the measurements. */
+detail::min_k_scan::time_estimate min_k_estimate(uint64_t num_queries,
+                                                 uint64_t min_k,
+                                                 bool filtered)
+{
+  detail::min_k_scan::time_estimate estimate;
+  auto& scan         = estimate.scan;
+  scan.num_queries   = num_queries;
+  scan.min_k         = min_k;
+  scan.dataset_size  = 5000000;
+  scan.dim           = 256;
+  scan.row_bytes     = 512;
+  scan.value_bytes   = 2;
+  scan.filtered      = filtered;
+  scan.device        = {82, 1536, 65536, 800064};
+  scan.cache_bytes   = 64 << 20;
+  auto& walks        = estimate.walks;
+  walks.num_queries  = num_queries;
+  walks.min_k        = min_k;
+  walks.dataset_size = scan.dataset_size;
+  walks.row_bytes    = scan.row_bytes;
+  walks.graph_degree = 32;
+  walks.two_hop      = filtered;
+  walks.device       = scan.device;
+  return estimate;
+}
+
+// What AUTO chooses for a search with min_k.
+TEST(CagraMinKScanPlan, ScansForManyRowsOfManyQueries)
+{
+  namespace min_k_scan   = detail::min_k_scan;
   constexpr uint64_t all = 5000000;
-  EXPECT_FALSE(scans(1, 1000, all, all));
-  EXPECT_FALSE(scans(64, 1000, all, all));
-  EXPECT_FALSE(scans(1, 10000, all / 25, all));
-  EXPECT_FALSE(scans(64, 1000, all / 25, all));
-  EXPECT_TRUE(scans(64, 1000000, all, all));
-  EXPECT_TRUE(scans(1000, 100000, all / 25, all));
-  EXPECT_TRUE(scans(64, 10000, all / 200, all));
-  // Too few rows for each tile of a scan
-  EXPECT_FALSE(scans(1000000, 300, all, all));
+  EXPECT_FALSE(min_k_estimate(1, 1000, false).scan_is_faster(all));
+  EXPECT_FALSE(min_k_estimate(64, 1000, false).scan_is_faster(all));
+  EXPECT_TRUE(min_k_estimate(64, 1000000, false).scan_is_faster(all));
+  EXPECT_FALSE(min_k_estimate(1, 10000, true).scan_is_faster(all / 25));
+  EXPECT_FALSE(min_k_estimate(64, 1000, true).scan_is_faster(all / 25));
+  EXPECT_TRUE(min_k_estimate(1000, 100000, true).scan_is_faster(all / 25));
+  EXPECT_TRUE(min_k_estimate(64, 10000, true).scan_is_faster(all / 200));
   // All rows that pass the filter: no walk is sure to find the last ones.
-  EXPECT_TRUE(scans(1, 1000, 1000, all));
-  EXPECT_TRUE(scans(1, 1000, 0, all));
+  EXPECT_TRUE(min_k_estimate(1, 1000, true).scan_is_faster(1000));
+  EXPECT_TRUE(min_k_estimate(1, 1000, true).scan_is_faster(0));
+  // Other searches at the same time: a launch of walks for 64 queries, or a scan for each query
+  auto shared              = min_k_estimate(1, 10000, true);
+  shared.walks.num_queries = 64;
+  EXPECT_LT(min_k_scan::scan_time_us(min_k_estimate(1, 10000, true).scan),
+            shared.of_walks(all / 25));
+  EXPECT_FALSE(shared.scan_is_faster(all / 25));
+  // Several launches of walks
+  auto parts              = min_k_estimate(1000, 1000, true);
+  const double in_one     = parts.of_walks(all / 25);
+  parts.walks.num_queries = 64;
+  EXPECT_GT(parts.of_walks(all / 25), in_one);
+
   // A device that does not report its memory bandwidth
-  EXPECT_FALSE(scans(64, 1000000, all, all, 0));
+  auto unknown                = min_k_estimate(64, 1000000, false);
+  unknown.scan.device         = {82, 1536, 65536, 0};
+  unknown.walks.device        = unknown.scan.device;
+  constexpr double not_at_all = std::numeric_limits<double>::infinity();
+  EXPECT_EQ(unknown.of_scan(all), not_at_all);
+  // Too few rows for each tile of a scan to find
+  auto request     = min_k_estimate(1000, 1000, false).scan;
+  request.num_rows = all;
+  const auto tiles =
+    min_k_scan::make_plan(all, 1000, request.dim * request.value_bytes, request.cache_bytes);
+  request.min_k = min_k_scan::kMinRowsPerTile * tiles.num_tiles;
+  EXPECT_LT(min_k_scan::scan_time_us(request), not_at_all);
+  request.min_k--;
+  EXPECT_EQ(min_k_scan::scan_time_us(request), not_at_all);
+}
+
+// A search with a filter counts the rows that pass if a scan is faster with as many as its
+// filtering rate says. Without this rate it takes the pass rate that the index expects, and also
+// counts if the walks take long.
+TEST(CagraMinKScanPlan, CountsTheRowsThatPassIfItCanMatter)
+{
+  constexpr uint64_t all = 5000000;
+  constexpr float none   = -1;
+  const auto one         = min_k_estimate(1, 1000, true);
+  const auto few         = min_k_estimate(8, 3000, true);
+  const auto some        = min_k_estimate(64, 1000, true);
+  const auto many        = min_k_estimate(1000, 1000, true);
+  ASSERT_FALSE(some.scan_is_faster(all / 25));
+  ASSERT_TRUE(some.scan_is_faster(all / 500));
+  ASSERT_FALSE(many.scan_is_faster(all / 25));
+  ASSERT_LT(one.of_walks(all), detail::min_k_scan::kCountFromUs);
+  ASSERT_LT(few.of_walks(all), detail::min_k_scan::kCountFromUs);
+  ASSERT_GT(many.of_walks(all), 3 * detail::min_k_scan::kCountFromUs);
+  EXPECT_FALSE(some.is_worth_counting(0.96f, 0));
+  EXPECT_TRUE(some.is_worth_counting(0.998f, 0));
+  EXPECT_FALSE(some.is_worth_counting(0.96f, 0.002f));
+  EXPECT_TRUE(some.is_worth_counting(0.998f, 0.04f));
+  EXPECT_FALSE(few.is_worth_counting(none, 0));
+  EXPECT_TRUE(few.is_worth_counting(none, 0.001f));
+  EXPECT_FALSE(many.is_worth_counting(0.96f, 0));
+  EXPECT_TRUE(many.is_worth_counting(none, 0.04f));
+  EXPECT_TRUE(many.is_worth_counting(none, 0));
+  EXPECT_FALSE(one.is_worth_counting(none, 0));
+  EXPECT_FALSE(one.is_worth_counting(none, 0.04f));
+  // No row passes: not a rate to expect anything from
+  EXPECT_FALSE(one.is_worth_counting(1.0f, 0));
 }
 
 // A search with min_k and search_algo::AUTO that scans the rows, as it does for so many of them. In
 // the graph of this index, each row has only itself as a neighbor: walks would return rows at
 // random.
 struct min_k_scan_case {
-  int64_t num_rows                    = 20000;
+  int64_t num_rows                    = 20001;
   int64_t dim                         = 16;
   int64_t num_queries                 = 64;
   int64_t min_k                       = 8000;
@@ -4106,11 +4292,17 @@ struct min_k_scan_case {
   bool rate_given                     = true;  // false: the search counts the rows that pass
   cuvs::distance::DistanceType metric = cuvs::distance::DistanceType::L2Expanded;
   bool source_indices                 = false;
-  bool padded_queries                 = false;
-  int64_t filter_bits                 = 0;  // 0: as many as the ids need
-  bool not_numbers                    = false;
-  float min_recall                    = 1;
+  int64_t filter_bits                 = 0;      // 0: as many as the ids need
+  bool not_numbers                    = false;  // in one of 50 rows
+  bool whole_numbers                  = false;  // as values: many rows at the same distance
 };
+
+/** Whether AUTO can choose a scan: not on a device that does not report its memory bandwidth. */
+bool min_k_can_scan()
+{
+  raft::device_resources res;
+  return detail::multi_cta_search::get_min_k_device(res).bytes_per_us > 0;
+}
 
 template <typename T, typename OutputIdxT>
 void check_min_k_scan(const min_k_scan_case& c)
@@ -4121,30 +4313,30 @@ void check_min_k_scan(const min_k_scan_case& c)
                " columns, pass rate " + std::to_string(c.pass_rate) + ", metric " +
                std::to_string(static_cast<int>(c.metric)) + ", source indices " +
                std::to_string(c.source_indices) + ", " + std::to_string(8 * sizeof(OutputIdxT)) +
-               "-bit indices");
+               "-bit indices, whole numbers " + std::to_string(c.whole_numbers));
   raft::device_resources res;
   const auto stream = raft::resource::get_cuda_stream(res);
   std::mt19937 gen(7);
   std::normal_distribution<float> normal;
-  auto random_rows = [&](int64_t n, int64_t width) {
-    std::vector<T> rows(n * width, T(0));
+  auto random_rows = [&](int64_t n) {
+    std::vector<T> rows(n * c.dim);
     for (int64_t i = 0; i < n; i++) {
       for (int64_t d = 0; d < c.dim; d++) {
-        const float x = normal(gen) + 0.5f * static_cast<float>(i % 3);
+        float x = normal(gen) + 0.5f * static_cast<float>(i % 3);
+        if (c.whole_numbers) { x = std::round(x); }
         if constexpr (std::is_same_v<T, int8_t>) {
-          rows[i * width + d] = static_cast<T>(std::clamp(30 * x, -128.0f, 127.0f));
+          rows[i * c.dim + d] = static_cast<T>(std::clamp(30 * x, -128.0f, 127.0f));
         } else if constexpr (std::is_same_v<T, uint8_t>) {
-          rows[i * width + d] = static_cast<T>(std::clamp(30 * x + 100, 0.0f, 255.0f));
+          rows[i * c.dim + d] = static_cast<T>(std::clamp(30 * x + 100, 0.0f, 255.0f));
         } else {
-          rows[i * width + d] = static_cast<T>(x);
+          rows[i * c.dim + d] = static_cast<T>(x);
         }
       }
     }
     return rows;
   };
-  const int64_t width = c.padded_queries ? cagra_required_row_width<T>(c.dim) : c.dim;
-  auto rows           = random_rows(c.num_rows, c.dim);
-  const auto queries  = random_rows(c.num_queries, width);
+  auto rows          = random_rows(c.num_rows);
+  const auto queries = random_rows(c.num_queries);
   if constexpr (!std::is_integral_v<T>) {
     for (int64_t i = 11; c.not_numbers && i < c.num_rows; i += 50) {
       rows[i * c.dim] = static_cast<T>(std::numeric_limits<float>::quiet_NaN());
@@ -4176,16 +4368,19 @@ void check_min_k_scan(const min_k_scan_case& c)
   for (int64_t i = 0; i < num_bits; i++) {
     if (uniform(gen) < c.pass_rate) { words[i / 32] |= 1u << (i % 32); }
   }
+  // What comes after the last bit has no meaning.
+  if (num_bits % 32 != 0) { words.back() |= ~0u << (num_bits % 32); }
   auto device_words = raft::make_device_vector<uint32_t, int64_t>(res, words.size());
   raft::copy(device_words.data_handle(), words.data(), words.size(), stream);
 
   cagra::search_params params;
-  params.algo  = cagra::search_algo::AUTO;
-  params.min_k = static_cast<uint32_t>(c.min_k);
+  params.algo             = cagra::search_algo::AUTO;
+  params.filter_expansion = cagra::filter_expansion_mode::PASSING_TWO_HOP;
+  params.min_k            = static_cast<uint32_t>(c.min_k);
   if (c.pass_rate < 1 && c.rate_given) {
     params.filtering_rate = static_cast<float>(std::min(1 - c.pass_rate, 0.999));
   }
-  auto device_queries = raft::make_device_matrix<T, int64_t>(res, c.num_queries, width);
+  auto device_queries = raft::make_device_matrix<T, int64_t>(res, c.num_queries, c.dim);
   raft::copy(device_queries.data_handle(), queries.data(), queries.size(), stream);
   auto device_ids  = raft::make_device_matrix<OutputIdxT, int64_t>(res, c.num_queries, c.columns);
   auto device_dist = raft::make_device_matrix<float, int64_t>(res, c.num_queries, c.columns);
@@ -4216,7 +4411,9 @@ void check_min_k_scan(const min_k_scan_case& c)
   const bool inner_product = c.metric == cuvs::distance::DistanceType::InnerProduct;
   const bool cosine        = c.metric == cuvs::distance::DistanceType::CosineExpanded;
   double least_recall      = 1;
+  uint32_t num_tiles       = 1;
   std::vector<double> expected(c.num_rows), ranked;
+  std::vector<char> seen(c.num_rows);
   for (int64_t q = 0; q < c.num_queries; q += std::max<int64_t>(1, c.num_queries / 40)) {
     ranked.clear();
     double largest = 1;
@@ -4224,7 +4421,7 @@ void check_min_k_scan(const min_k_scan_case& c)
       double l2 = 0, product = 0, row_norm = 0, query_norm = 0;
       for (int64_t d = 0; d < c.dim; d++) {
         const double x = static_cast<float>(rows[i * c.dim + d]);
-        const double y = static_cast<float>(queries[q * width + d]);
+        const double y = static_cast<float>(queries[q * c.dim + d]);
         l2 += (x - y) * (x - y);
         product += x * y;
         row_norm += x * x;
@@ -4239,6 +4436,16 @@ void check_min_k_scan(const min_k_scan_case& c)
         ranked.push_back(std::isnan(rank) ? std::numeric_limits<double>::infinity() : rank);
       }
     }
+    if (q == 0) {
+      const int64_t batches =
+        raft::div_rounding_up_safe<int64_t>(c.num_queries, detail::min_k_scan::kMaxBatchQueries);
+      num_tiles = detail::min_k_scan::make_plan(
+                    ranked.size(),
+                    raft::div_rounding_up_safe<int64_t>(c.num_queries, batches),
+                    cagra_required_row_width<T>(c.dim) * std::max<size_t>(sizeof(T), 2),
+                    raft::resource::get_device_properties(res).l2CacheSize)
+                    .num_tiles;
+    }
     const auto wanted      = std::min<int64_t>(c.min_k, ranked.size());
     const double tolerance = 2e-5 * largest;
     double last            = 0;
@@ -4246,7 +4453,7 @@ void check_min_k_scan(const min_k_scan_case& c)
       std::nth_element(ranked.begin(), ranked.begin() + wanted - 1, ranked.end());
       last = ranked[wanted - 1];
     }
-    std::set<int64_t> seen;
+    std::fill(seen.begin(), seen.end(), 0);
     int64_t near = 0;
     for (int64_t j = 0; j < c.columns; j++) {
       const auto id        = static_cast<int64_t>(found[q * c.columns + j]);
@@ -4259,7 +4466,8 @@ void check_min_k_scan(const min_k_scan_case& c)
       const int64_t i = c.source_indices ? c.num_rows - id / 2 : id;
       ASSERT_TRUE(i >= 0 && i < c.num_rows && ids[i] == id) << "query " << q << ", id " << id;
       ASSERT_TRUE(passes(i)) << "query " << q << ", row " << i;
-      ASSERT_TRUE(seen.insert(i).second) << "query " << q << " has row " << i << " twice";
+      ASSERT_EQ(seen[i], 0) << "query " << q << " has row " << i << " twice";
+      seen[i]           = 1;
       const double rank = inner_product ? -expected[i] : expected[i];
       if (std::isnan(rank)) {
         ASSERT_TRUE(std::isnan(distance)) << "query " << q << ", row " << i;
@@ -4274,13 +4482,15 @@ void check_min_k_scan(const min_k_scan_case& c)
         std::min(least_recall, static_cast<double>(near) / static_cast<double>(wanted));
     }
   }
-  EXPECT_GE(least_recall, c.min_recall);
+  // One tile: exactly the nearest rows. With several ones, a scan may miss a few of them.
+  EXPECT_GE(least_recall, num_tiles == 1 ? 1.0 : 0.95) << num_tiles << " tiles";
 }
 
-// One tile: exactly the nearest rows, of every type of rows and ids, with each metric and filter.
+// Every type of rows and ids, with each metric and filter.
 TEST(CagraMinKScan, ReturnsTheNearestRows)
 {
   using cuvs::distance::DistanceType;
+  if (!min_k_can_scan()) { GTEST_SKIP() << "This device does not report its memory bandwidth."; }
   for (auto metric :
        {DistanceType::L2Expanded, DistanceType::InnerProduct, DistanceType::CosineExpanded}) {
     for (double pass_rate : {1.0, 0.5}) {
@@ -4293,7 +4503,6 @@ TEST(CagraMinKScan, ReturnsTheNearestRows)
         check_min_k_scan<float, uint32_t>(c);
         c.dim = 17;
         check_min_k_scan<half, int64_t>(c);
-        c.padded_queries = true;
         check_min_k_scan<int8_t, uint32_t>(c);
         c.dim = 3;
         check_min_k_scan<uint8_t, int64_t>(c);
@@ -4305,13 +4514,14 @@ TEST(CagraMinKScan, ReturnsTheNearestRows)
 // All rows that pass the filter if there are fewer than min_k, and no row if none pass.
 TEST(CagraMinKScan, FewerRowsThanMinK)
 {
+  if (!min_k_can_scan()) { GTEST_SKIP() << "This device does not report its memory bandwidth."; }
   for (double pass_rate : {1.0, 0.1, 0.001, 0.0}) {
     for (int64_t num_queries : {1, 64}) {
       min_k_scan_case c;
       c.pass_rate   = pass_rate;
       c.num_queries = num_queries;
-      c.min_k       = 20000;
-      c.columns     = 20000;
+      c.min_k       = c.num_rows;
+      c.columns     = c.num_rows;
       if (num_queries == 1) { c.dim = 17; }  // the query is no multiple of 16 bytes
       check_min_k_scan<float, uint32_t>(c);
     }
@@ -4321,6 +4531,7 @@ TEST(CagraMinKScan, FewerRowsThanMinK)
 // Rows without a bit in the filter do not pass. Rows with values that are not numbers are the last.
 TEST(CagraMinKScan, ShortFiltersAndRowsThatAreNotNumbers)
 {
+  if (!min_k_can_scan()) { GTEST_SKIP() << "This device does not report its memory bandwidth."; }
   min_k_scan_case c;
   c.pass_rate   = 0.9;
   c.filter_bits = 12345;
@@ -4330,28 +4541,57 @@ TEST(CagraMinKScan, ShortFiltersAndRowsThatAreNotNumbers)
   c.filter_bits = 0;
   c.not_numbers = true;
   check_min_k_scan<half, uint32_t>(c);
-  c.min_k   = 19000;  // some of the rows that are not numbers as well
+  c.min_k   = 19000;  // all rows that pass
   c.columns = 20000;
   check_min_k_scan<float, int64_t>(c);
 }
 
-// Several tiles, and more queries than one matrix product takes: the limits leave out few of the
-// nearest rows. Here the walks would take so long that the search counts the rows that pass.
+// Several tiles, and more queries than one matrix product takes. The search counts the rows that
+// pass, as the walks would take long.
 TEST(CagraMinKScan, ManyRowsAndQueries)
 {
+  using cuvs::distance::DistanceType;
+  if (!min_k_can_scan()) { GTEST_SKIP() << "This device does not report its memory bandwidth."; }
+  for (auto metric :
+       {DistanceType::L2Expanded, DistanceType::InnerProduct, DistanceType::CosineExpanded}) {
+    min_k_scan_case c;
+    c.metric      = metric;
+    c.rate_given  = false;
+    c.num_rows    = 100001;
+    c.dim         = 8;
+    c.num_queries = 1101;
+    c.min_k       = 15000;
+    c.columns     = 15001;
+    check_min_k_scan<half, uint32_t>(c);
+    c.pass_rate      = 0.6;
+    c.source_indices = true;
+    c.filter_bits    = 150001;  // not for one of four source indices
+    check_min_k_scan<float, int64_t>(c);
+  }
+}
+
+// The same with many rows at the same distance, or at one that is not a number, and with min_k up
+// to nearly all rows that pass.
+TEST(CagraMinKScan, ManyRowsAtTheSameDistance)
+{
+  if (!min_k_can_scan()) { GTEST_SKIP() << "This device does not report its memory bandwidth."; }
   min_k_scan_case c;
-  c.rate_given  = false;
-  c.num_rows    = 200000;
-  c.dim         = 8;
-  c.num_queries = 1100;
-  c.min_recall  = 0.9f;
-  for (double pass_rate : {1.0, 0.4}) {
-    for (int64_t min_k : {5000, 30000}) {
-      c.pass_rate = pass_rate;
-      c.min_k     = min_k;
-      c.columns   = min_k;
-      check_min_k_scan<half, uint32_t>(c);
-    }
+  c.num_rows      = 100001;
+  c.dim           = 4;
+  c.num_queries   = 300;
+  c.pass_rate     = 0.9;
+  c.whole_numbers = true;
+  for (int64_t min_k : {5000, 70000}) {
+    c.min_k   = min_k;
+    c.columns = min_k;
+    check_min_k_scan<half, uint32_t>(c);
+  }
+  c.whole_numbers = false;
+  c.not_numbers   = true;
+  for (int64_t min_k : {86000, 89000}) {  // about 88,200 of those that pass are numbers
+    c.min_k   = min_k;
+    c.columns = min_k;
+    check_min_k_scan<float, uint32_t>(c);
   }
 }
 

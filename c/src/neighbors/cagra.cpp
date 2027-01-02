@@ -147,16 +147,6 @@ static void with_index_by_layout(sg_cagra_c_api_index_box* box,
 template <typename T>
 static void destroy_typed_addr(void* ptr);
 
-/** The expected pass rate of the indices if it is the same for all of them, or else 0. */
-template <typename T, cuvs::neighbors::ann_dataset_view DatasetViewT>
-static float common_expected_pass_rate(
-  std::vector<cuvs::neighbors::cagra::index<T, uint32_t, DatasetViewT>*> const& index_ptrs)
-{
-  auto const rate = index_ptrs.front()->expected_pass_rate();
-  auto const same = [rate](auto const* idx) { return idx->expected_pass_rate() == rate; };
-  return std::all_of(index_ptrs.begin(), index_ptrs.end(), same) ? rate : 0.0f;
-}
-
 template <typename T, cuvs::neighbors::ann_dataset_view DatasetViewT>
 static void merge_indices_for_layout(
   raft::resources* res_ptr,
@@ -245,12 +235,16 @@ static void merge_indices_for_layout(
 
     auto owner      = std::make_unique<host_owner_t>(std::move(matrix));
     auto view       = std::as_const(*owner).view();
-    // As in merge(), a rate that all inputs have counts as given. build() does not see the inputs.
-    auto build_params = params_cpp;
-    if (build_params.expected_pass_rate == 0.0f) {
-      build_params.expected_pass_rate = common_expected_pass_rate<T, DatasetViewT>(index_ptrs);
+    // As in merge(): the degrees for the pass rate are chosen here, build() does not see the
+    // inputs.
+    std::vector<std::pair<float, std::size_t>> parts;
+    for (auto const* index : index_ptrs) {
+      parts.emplace_back(index->expected_pass_rate(), index->graph_degree());
     }
-    auto merged_idx = cuvs::neighbors::cagra::build(*res_ptr, build_params, view);
+    auto build_params     = cuvs::neighbors::cagra::detail::params_for_merge(params_cpp, parts);
+    float const pass_rate = std::exchange(build_params.expected_pass_rate, 0.0f);
+    auto merged_idx       = cuvs::neighbors::cagra::build(*res_ptr, build_params, view);
+    merged_idx.update_expected_pass_rate(pass_rate);
     auto* holder =
       new cuvs_cagra_c_api_index_lifetime_holder<T, host_view_t>{std::move(merged_idx)};
     bind_index_lifetime_holder_to_C_index<T, host_view_t>(
@@ -979,8 +973,13 @@ void _search(cuvsResources_t res,
         using filter_mdspan_type = raft::device_vector_view<std::uint32_t, int64_t, raft::row_major>;
         auto removed_indices_tensor = reinterpret_cast<DLManagedTensor*>(filter.addr);
         auto removed_indices = cuvs::core::from_dlpack<filter_mdspan_type>(removed_indices_tensor);
-        cuvs::core::bitset_view<std::uint32_t, int64_t> removed_indices_bitset(
-          removed_indices, idx.dataset().n_rows());
+        // The source indices of an index can be larger than its number of rows. A search with min_k
+        // that scans passes only rows whose bit is in the view, so the view has all of the bits.
+        int64_t const num_bits = search_params.min_k > 0 && idx.source_indices().has_value()
+                                   ? removed_indices.extent(0) * 32
+                                   : static_cast<int64_t>(idx.dataset().n_rows());
+        cuvs::core::bitset_view<std::uint32_t, int64_t> removed_indices_bitset(removed_indices,
+                                                                               num_bits);
         auto bitset_filter_obj = cuvs::neighbors::filtering::bitset_filter(removed_indices_bitset);
         cuvs::neighbors::cagra::search(*res_ptr,
                                        search_params,

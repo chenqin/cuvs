@@ -148,4 +148,31 @@ TEST(mg_cagra, rejects_traversal_codes)
   }
 }
 
+// An expected pass rate sets the degree of the index on each GPU. These indices do not keep it, so
+// that the file of a multi-GPU index is the same as before there were rates.
+TEST(mg_cagra, expected_pass_rate_sets_the_degree)
+{
+  raft::device_resources_snmg clique;
+  constexpr int64_t n_rows = 1000, dim = 16;
+  std::mt19937 rng(123);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  std::vector<float> rows(n_rows * dim);
+  for (auto& v : rows) {
+    v = dist(rng);
+  }
+  auto dataset =
+    raft::make_host_matrix_view<const float, int64_t, raft::row_major>(rows.data(), n_rows, dim);
+  for (auto mode : {REPLICATED, SHARDED}) {
+    cuvs::neighbors::mg_index_params<cagra::index_params> params;
+    params.mode               = mode;
+    params.expected_pass_rate = 0.05f;
+    auto index =
+      cagra::build(clique, params, cuvs::neighbors::make_host_padded_dataset_view(dataset));
+    for (auto const& ann_if : index.ann_interfaces_) {
+      EXPECT_EQ(ann_if.index_->graph_degree(), 32u);
+      EXPECT_EQ(ann_if.index_->expected_pass_rate(), 0.0f);
+    }
+  }
+}
+
 }  // namespace cuvs::neighbors::mg

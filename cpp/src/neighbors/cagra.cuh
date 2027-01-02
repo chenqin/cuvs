@@ -690,21 +690,18 @@ auto merge(raft::resources const& handle,
            const cuvs::neighbors::filtering::base_filter& row_filter)
   -> cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT>
 {
-  auto merged_params = params;
-  if (params.expected_pass_rate == 0.0f && !indices.empty() && indices.front() != nullptr) {
-    // The searches of the merged index are those of its parts. So a rate that all parts have counts
-    // as given, and the merged index gets the degree that the parts got for it.
-    float const first = indices.front()->expected_pass_rate();
-    bool const common = std::all_of(indices.begin(), indices.end(), [first](auto const* index) {
-      return index != nullptr && index->expected_pass_rate() == first;
-    });
-    if (common) { merged_params.expected_pass_rate = first; }
+  std::vector<std::pair<float, size_t>> parts;
+  for (auto const* index : indices) {
+    if (index != nullptr) {
+      parts.emplace_back(index->expected_pass_rate(), index->graph_degree());
+    }
   }
-  merged_params = detail::with_degrees_for_pass_rate(merged_params);
+  auto merged_params    = detail::params_for_merge(params, parts);
+  float const pass_rate = std::exchange(merged_params.expected_pass_rate, 0.0f);
 
   auto merged = cagra::detail::merge<T, IdxT, DatasetViewT>(
     handle, merged_params, indices, merged_dataset, merge_params, row_filter);
-  merged.update_expected_pass_rate(merged_params.expected_pass_rate);
+  merged.update_expected_pass_rate(pass_rate);
   return merged;
 }
 

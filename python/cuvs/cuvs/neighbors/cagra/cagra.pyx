@@ -730,9 +730,12 @@ cdef class SearchParams:
         when possible. For a bitset filter, each search call then counts
         the bits of the bitset and waits for the result, unless
         filter_expansion is "passing_two_hop", which does not compute the
-        rate. "passing_two_hop" uses a rate given here only on an index
-        with source indices, where its automatic two_hop_bridges takes the
-        number of bridges from it.
+        rate. "passing_two_hop" uses a rate given here on an index with
+        source indices, where its automatic two_hop_bridges takes the
+        number of bridges from it. And a search with min_k and the
+        algorithm "auto" takes the rate for its choice between walks and a
+        scan. If it is not given, the search may count the rows that pass
+        the filter (see min_k).
     filter_expansion: str, default = "score_all"
         String denoting how a filtered search traverses the graph.
         Valid values for filter_expansion: ["score_all",
@@ -760,7 +763,8 @@ cdef class SearchParams:
               nodes that pass the filter, each the nearest of up to
               num_random_samplings such nodes. itopk_size is not increased
               according to filtering_rate, and the filtering rate of a bitset
-              filter is not computed.
+              filter is not computed, except with min_k and the algorithm
+              "auto".
 
         passing_two_hop is intended for filters that pass a small fraction
         of the dataset, where score_all computes most distances for nodes
@@ -778,8 +782,9 @@ cdef class SearchParams:
 
         passing_two_hop is implemented by both the multi_cta and single_cta
         algorithms (including persistent search). It selects multi_cta when
-        algo is "auto", unless persistent is set. multi_kernel ignores it and
-        logs a warning. The value has no effect on a search without a filter.
+        algo is "auto", unless persistent is set, or a scan with min_k.
+        multi_kernel ignores it and logs a warning. The value has no effect on
+        a search without a filter.
 
     query_bitsets: int or CUDA array interface compliant array, optional
         Per-query filter bitsets for multi_cta search. Either the device
@@ -952,11 +957,18 @@ cdef class SearchParams:
         that are farthest from the query. It is the faster way when many
         queries ask for more than a few percent of the rows that pass. The
         estimate needs the fraction of rows that pass. A given filtering_rate
-        tells it. Otherwise the search counts them, except when its walks take
-        hardly longer than the count. To tell, it expects that the
-        expected_pass_rate of the index passes or, if the index has none, every
-        row. With "multi_cta", a search_width above 1 or a given max_iterations
-        it always walks.
+        tells it. Otherwise the search counts them and waits for the result,
+        unless it expects its walks to take less than about 0.1 ms. To tell, it
+        expects that the expected_pass_rate of the index passes or, if the
+        index has none, every row.
+
+        It always walks with "multi_cta", with a search_width above 1, with a
+        given max_iterations, with query_bitsets, with a filter other than a
+        bitset, on compressed rows, and on a GPU that does not report its
+        memory bandwidth. With "sqeuclidean", use "multi_cta" or subtract the
+        mean from rows and queries if the rows are about 100 times farther from
+        the origin than from each other: a scan computes their distances from
+        norms and products, which is less exact then.
 
         Only the algorithms "auto" and "multi_cta" support it, without a filter
         or with filter_expansion "passing_two_hop". Every other search fails

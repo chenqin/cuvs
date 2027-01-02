@@ -99,7 +99,7 @@ inline constexpr uint32_t kTraversalInt8ConstantNorm = 1u;
  * time on filters whose passing rows are clustered. The initial random seed nodes are random nodes
  * that pass the filter, each the nearest of up to `num_random_samplings` such nodes. The search
  * does not increase `itopk_size` according to `filtering_rate`, and does not compute the filtering
- * rate of a `filtering::bitset_filter`.
+ * rate of a `filtering::bitset_filter`, except with `search_params::min_k` and `algo` = AUTO.
  *
  * `PASSING_TWO_HOP` is intended for filters that pass a small fraction of the dataset, where
  * `SCORE_ALL` computes most distances for nodes that are filtered out. The search only moves
@@ -124,7 +124,8 @@ inline constexpr uint32_t kTraversalInt8ConstantNorm = 1u;
  * the clustered filters for which it uses `PASSING_TWO_HOP`.
  *
  * The MULTI_CTA and SINGLE_CTA search algorithms implement `PASSING_TWO_HOP` (AUTO selects
- * MULTI_CTA unless `persistent` is set). Multi-partition search always uses `SCORE_ALL`.
+ * MULTI_CTA unless `persistent` is set; with `search_params::min_k` it may scan the rows that pass
+ * instead). Multi-partition search always uses `SCORE_ALL`.
  */
 enum class filter_expansion_mode {
   /** Compute the distance to every neighbor of a parent node; remove filtered-out nodes. */
@@ -229,16 +230,19 @@ struct search_params : cuvs::neighbors::search_params {
    * bitset, except on an index with source indices and for filters other than a bitset filter with
    * standard 32-bit packing (`filtering::bitset_filter`): there it uses the rate when the rate is
    * in (0, 1), and follows every bridge otherwise (see `two_hop_bridges`).
+   *
+   * A search with `min_k` and `algo` = AUTO takes the rate for its choice between walks and a scan.
+   * If the rate is not given, it may count the rows that pass the filter (see `min_k`).
    */
   float filtering_rate = -1.0;
 
   /**
    * How a filtered search traverses the graph (see `filter_expansion_mode`).
    *
-   * `PASSING_TWO_HOP` is implemented by both MULTI_CTA and SINGLE_CTA (including persistent search).
-   * When `algo` is AUTO, it selects MULTI_CTA unless `persistent` is set. MULTI_KERNEL ignores it
-   * and logs a warning. Multi-partition search always uses `SCORE_ALL`. The value has no effect on
-   * a search without a filter.
+   * `PASSING_TWO_HOP` is implemented by both MULTI_CTA and SINGLE_CTA (including persistent
+   * search). When `algo` is AUTO, it selects MULTI_CTA unless `persistent` is set, or a scan with
+   * `min_k`. MULTI_KERNEL ignores it and logs a warning. Multi-partition search always uses
+   * `SCORE_ALL`. The value has no effect on a search without a filter.
    */
   filter_expansion_mode filter_expansion = filter_expansion_mode::SCORE_ALL;
 
@@ -565,7 +569,8 @@ struct search_params : cuvs::neighbors::search_params {
    *     the threads and registers of each, its memory bandwidth, and the size of a row. Few queries
    *     get many walks each, and many queries few. When several threads search on the same GPU at
    *     the same time with few queries each, it can help to set `max_queries` to the number of
-   *     queries of all of them: compare both.
+   *     queries of all of them: compare both. Leave it at 0 for calls that run one after another:
+   *     a call with fewer queries than its launch is planned for takes longer.
    *   - A `search_width` above 1 sets the number of walks per query. With fewer walks each of them
    *     writes more rows, so the rows of the query are nearer to it, and a call with few queries
    *     takes longer.
@@ -573,10 +578,12 @@ struct search_params : cuvs::neighbors::search_params {
    *     than `min_k` rows then. 0 sets no such limit.
    *   - Memory: a query has a table with a bit per row of the index or, if that is less, 16 to 32
    *     bits per row that its walks are expected to score. In the smaller table rows share bits,
-   *     and the walks pass over a few percent of the rows, those whose bit another one has set.
-   *   - The first search of a process links its kernels, which can take a second or two. Searches
-   *     with and without a filter have different ones. Run one search before the latency of a call
-   *     matters.
+   *     and the walks pass over a few percent of the rows, those whose bit another one has set. A
+   *     scan has 4 bytes for each row that passes the filter, and buffers of up to about 100 MB.
+   *   - The first search of a process that walks links its kernels, which can take a second or
+   *     two. Searches with and without a filter have different ones. Run one search with `algo` =
+   *     MULTI_CTA before the latency of a call matters: with AUTO it may be a scan, which links
+   *     none of them.
    *
    * Instead of a top-K search: for large K with PASSING_TWO_HOP, if the caller can take unordered
    * candidates, consider `min_k` at 10 to 30 times K. It avoids the top-K selection and can be
@@ -592,15 +599,23 @@ struct search_params : cuvs::neighbors::search_params {
    *   - A scan returns exactly `min_k` rows for each query, or all rows that pass if there are
    *     fewer. They are the nearest ones, except that a scan of many rows can miss a few of those
    *     that are farthest from the query: it learns from a sample how far away the last one is.
-   *     Its distances come from the norms and the products of rows and queries, in 32-bit floats.
-   *     So the L2Expanded distance of a row very near the query is less exact than that of a walk.
+   *   - The distances of a scan come from the norms and the products of rows and queries, in 32-bit
+   *     floats. With L2Expanded, they and the choice of the rows get less exact than those of walks
+   *     when the rows are much farther from the origin than from each other. From about 100 times
+   *     as far on, subtract the mean from rows and queries, or set `algo` to MULTI_CTA.
    *   - The estimate needs the fraction of the rows that pass the filter. A given `filtering_rate`
-   *     tells it. Otherwise the search counts the rows that pass, except when its walks take hardly
-   *     longer than the count. To tell, it expects that `index::expected_pass_rate()` of the rows
-   *     pass or, if the index has none, all of them.
+   *     tells it. Otherwise the search counts the rows that pass and waits for the result, unless
+   *     it expects its walks to take less than about 0.1 ms, of which the count would be a large
+   *     part. To tell, it expects that `index::expected_pass_rate()` of the rows pass or, if the
+   *     index has none, all of them. So give `filtering_rate` for calls with few queries whose
+   *     filters pass hardly any row.
+   *   - A scan takes up to 1,024 queries at a time, whatever `max_queries` is. With a `max_queries`
+   *     above the queries of the call, the estimates are for that many queries at the same time.
    *   - A search always walks with `algo` = MULTI_CTA, with a `search_width` above 1, with a given
-   *     `max_iterations`, with `query_bitsets` or `traversal` codes, on compressed rows, and with a
-   *     metric other than L2Expanded, InnerProduct and CosineExpanded.
+   *     `max_iterations`, with `query_bitsets` or `traversal` codes, with a filter other than a
+   *     `filtering::bitset_filter` with standard 32-bit packing, on compressed rows, with a metric
+   *     other than L2Expanded, InnerProduct and CosineExpanded, and on a GPU that does not report
+   *     its memory bandwidth.
    *
    * Only `cagra::search` of a single index supports `min_k`, with `algo` = AUTO or MULTI_CTA and
    * without a filter or with `PASSING_TWO_HOP` (`filter_expansion` = AUTO selects it). Every other
@@ -889,8 +904,10 @@ struct index_params : cuvs::neighbors::index_params {
    * Other values stay as given. For a graph degree of 64, leave this field at 0 and call
    * `index::update_expected_pass_rate` after the build.
    *
-   * The index remembers the fraction, see `index::expected_pass_rate()`. It supports all other
-   * searches too, but its degree is not chosen for them.
+   * The index remembers the fraction, see `index::expected_pass_rate()`. From it, a search with
+   * `min_k` and `algo` = AUTO tells whether it is worth to count the rows that pass its filter. The
+   * index supports all other searches too, but its degree is not chosen for them. A multi-GPU index
+   * has the degree, but does not remember the fraction: its searches do not support `min_k`.
    *
    * @code{.cpp}
    *   index_params.expected_pass_rate = 0.05f;  // the filters pass about 5% of the rows
@@ -4041,7 +4058,9 @@ struct merge_params {
  *
  * `merge_params` selects the algorithm and defaults to `merge_algo::AUTO`. AUTO runs Fastener only
  * after a non-mutating preflight validates every input and option; otherwise it calls the existing
- * rebuild implementation. REBUILD always preserves every input dataset.
+ * rebuild implementation. It also rebuilds if Fastener fails, for lack of device memory or because
+ * the input indices have too low a degree for `index_params::graph_degree`. REBUILD always
+ * preserves every input dataset.
  *
  * Fastener supports unfiltered, uncompressed `float`, `half`, `int8_t`, and `uint8_t`
  * indices using L2Expanded and `uint32_t` graph IDs. Fastener uses `root_fanout` at the first
@@ -4055,9 +4074,10 @@ struct merge_params {
  * The caller owns `merged_dataset` and must keep it alive for the lifetime of the returned index,
  * which holds only a view of it.
  *
- * With an `expected_pass_rate` in `params`, the degrees are chosen as in `build`. Without one, the
- * rate of the input indices counts as given if it is the same for all of them. The returned index
- * keeps the rate.
+ * With an `expected_pass_rate` in `params`, the degrees are chosen as in `build`. Without one, but
+ * with one in every input index, the lowest of these counts as given, and a `graph_degree` of 64
+ * becomes the graph degree of the input indices if that is the same for all of them. The returned
+ * index keeps the rate.
  *
  * @note This API only supports physical merge (`merge_strategy = MERGE_STRATEGY_PHYSICAL`).
  * All input indices must use the same dataset layout (device padded or device standard), and must

@@ -1,6 +1,8 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+ * Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
  */
 #pragma once
 
@@ -288,6 +290,7 @@ auto preflight_fastener(
 
   uint64_t rows             = 0;
   uint64_t max_input_degree = 0;
+  uint64_t min_input_degree = std::numeric_limits<uint64_t>::max();
   result.offsets.reserve(indices.size() + 1);
   result.offsets.push_back(0);
 
@@ -325,6 +328,7 @@ auto preflight_fastener(
     }
     rows += input_rows;
     max_input_degree = std::max<uint64_t>(max_input_degree, static_cast<uint64_t>(graph.extent(1)));
+    min_input_degree = std::min<uint64_t>(min_input_degree, static_cast<uint64_t>(graph.extent(1)));
     result.offsets.push_back(static_cast<int64_t>(rows));
   }
 
@@ -351,7 +355,7 @@ auto preflight_fastener(
   if (params.graph_degree == 0 || static_cast<uint64_t>(params.graph_degree) >= rows) {
     return reject("graph_degree must be positive and smaller than the combined row count");
   }
-  if (static_cast<uint64_t>(params.graph_degree) > max_input_degree + scaffold_degree) {
+  if (static_cast<uint64_t>(params.graph_degree) > min_input_degree + scaffold_degree) {
     return reject("graph_degree exceeds the input graph plus scaffold capacity");
   }
   // The appended candidate graph is sorted by launch_sort_knn_graph, whose kernel capacity is
@@ -520,16 +524,22 @@ auto merge(raft::resources const& handle,
 
   if (merge_params.algo == cagra::merge_algo::AUTO) {
     // Preflight validates shapes and configured limits, but it cannot know whether the temporary
-    // GEMM workspaces and the candidate graph will all fit at run time. Fastener never mutates its
-    // inputs -- it only reads them and allocates its own temporaries -- so the rebuild is free to
-    // run on the same indices after a failed attempt has unwound. Explicit FASTENER still surfaces
-    // the failure rather than silently doing something much slower.
+    // GEMM workspaces and the candidate graph will all fit at run time. Nor can it know whether
+    // every row gets enough neighbors: inputs whose degree is below the final one, such as those
+    // built for an expected pass rate, can be short of them. Fastener never mutates its inputs --
+    // it only reads them and allocates its own temporaries -- so the rebuild is free to run on the
+    // same indices after a failed attempt has unwound. Explicit FASTENER still surfaces the failure
+    // rather than silently doing something much slower.
     try {
       return merge_fastener<T, IdxT, DatasetViewT>(
         handle, params, merge_params, indices, merged_dataset, preflight);
     } catch (std::bad_alloc const& failure) {
       RAFT_LOG_WARN("Fastener cagra::merge could not allocate (%s); falling back to rebuild",
                     failure.what());
+      return merge_rebuild<T, IdxT, DatasetViewT>(
+        handle, params, indices, merged_dataset, row_filter);
+    } catch (raft::logic_error const& failure) {
+      RAFT_LOG_WARN("Fastener cagra::merge failed (%s); falling back to rebuild", failure.what());
       return merge_rebuild<T, IdxT, DatasetViewT>(
         handle, params, indices, merged_dataset, row_filter);
     }

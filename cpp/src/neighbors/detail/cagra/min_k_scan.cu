@@ -56,12 +56,11 @@ struct scan_arrays {
   const uint32_t* ids;     // the source indices, or nullptr
   float* row_norms;        // of the rows of the tile
   float* query_norms;      // [num_queries]
-  float* first_distances;  // to the rows of the first tile, [num_queries, first_stride]
-  uint32_t first_stride;   // a multiple of 4, as tile_stride
-  float* products;         // of the other tiles, [num_queries, tile_stride]
-  uint32_t tile_stride;
-  query_state* states;   // [num_queries]
-  uint32_t* rows_up_to;  // see set_limit(), [num_queries, kNumBins]
+  float* first_distances;  // to the rows of the first tile, [num_queries, stride]
+  float* products;         // of the other tiles, [num_queries, stride]
+  uint32_t stride;         // a multiple of 4
+  query_state* states;     // [num_queries]
+  uint32_t* rows_up_to;    // see set_limit(), [num_queries, kNumBins]
 
   __device__ uint32_t row(uint32_t tile, uint64_t i) const
   {
@@ -273,8 +272,7 @@ struct query_block {
 /** Turns the products of a query and the rows of the first tile into distances. */
 __device__ void compute_first_distances(const scan_arrays& scan, uint32_t query, uint32_t num_rows)
 {
-  auto* distances =
-    reinterpret_cast<float4*>(scan.first_distances + uint64_t{query} * scan.first_stride);
+  auto* distances = reinterpret_cast<float4*>(scan.first_distances + uint64_t{query} * scan.stride);
   const auto* row_norms  = reinterpret_cast<const float4*>(scan.row_norms);
   const float query_norm = scan.query_norms[query];
   for (uint32_t i = threadIdx.x; i < raft::div_rounding_up_unsafe(num_rows, 4u); i += blockDim.x) {
@@ -385,15 +383,12 @@ RAFT_KERNEL first_limits_kernel(const scan_arrays scan)
 {
   __shared__ query_block shared;
   const uint32_t query    = blockIdx.x;
-  const uint32_t num_rows = scan.tiles.first_tile_rows();
+  const uint32_t num_rows = scan.tiles.rows_of_tile(0);
   compute_first_distances(scan, query, num_rows);
   __syncthreads();
   const auto ranks  = ranks_of_limits(scan.tiles, scan.min_k);
-  const auto window = count_by_key(scan.first_distances + uint64_t{query} * scan.first_stride,
-                                   num_rows,
-                                   ranks.low,
-                                   ranks.high,
-                                   &shared);
+  const auto window = count_by_key(
+    scan.first_distances + uint64_t{query} * scan.stride, num_rows, ranks.low, ranks.high, &shared);
   uint32_t* const rows_up_to = scan.rows_up_to + uint64_t{query} * kNumBins;
   for (uint32_t bin = threadIdx.x; bin < kNumBins; bin += blockDim.x) {
     rows_up_to[bin] = shared.bins[bin];
@@ -402,7 +397,9 @@ RAFT_KERNEL first_limits_kernel(const scan_arrays scan)
 }
 
 /** Writes the rows of a tile that are within the limits. A block has one query and a part of the
- * tile, and reserves columns for all of its rows at once. */
+ * tile, and reserves columns for all of its rows at once. Most rows are farther away: a thread
+ * first finds out which ones are within, and then computes the distances of these once more. So it
+ * needs few registers, and many blocks run at the same time. */
 template <typename OutputIdxT>
 RAFT_KERNEL take_kernel(const scan_arrays scan,
                         uint32_t tile,
@@ -412,30 +409,29 @@ RAFT_KERNEL take_kernel(const scan_arrays scan,
 {
   __shared__ uint32_t warp_sums[kBlockSize / kWarpSize];
   __shared__ uint32_t first_column;
-  constexpr uint32_t kFours = kTakeRows / kBlockSize / 4;  // of rows, for each thread
-  const uint32_t query      = blockIdx.y;
-  const auto num_rows       = static_cast<uint32_t>(scan.tiles.tile_rows);
-  const uint32_t first      = blockIdx.x * kTakeRows + threadIdx.x * 4 * kFours;
-  const auto* products =
-    reinterpret_cast<const float4*>(scan.products + uint64_t{query} * scan.tile_stride + first);
-  const auto* row_norms   = reinterpret_cast<const float4*>(scan.row_norms + first);
-  const float query_norm  = scan.query_norms[query];
-  const query_state state = scan.states[query];
-  float d[4 * kFours];
-  uint32_t taken = 0;
+  constexpr uint32_t kFours   = kTakeRows / kBlockSize / 4;  // of rows, for each thread
+  const uint32_t query        = blockIdx.y;
+  const auto num_rows         = static_cast<uint32_t>(scan.tiles.rows_of_tile(tile));
+  const uint32_t first        = blockIdx.x * kTakeRows + threadIdx.x * 4 * kFours;
+  const float* const products = scan.products + uint64_t{query} * scan.stride;
+  const float query_norm      = scan.query_norms[query];
+  const query_state state     = scan.states[query];
+  uint32_t taken              = 0;
 #pragma unroll
   for (uint32_t i = 0; i < kFours; i++) {
-    const bool present = first + 4 * i < num_rows;
-    const float4 p     = present ? products[i] : make_float4(0, 0, 0, 0);
-    const float4 n     = present ? row_norms[i] : make_float4(0, 0, 0, 0);
-    d[4 * i]           = scan.distance(p.x, n.x, query_norm);
-    d[4 * i + 1]       = scan.distance(p.y, n.y, query_norm);
-    d[4 * i + 2]       = scan.distance(p.z, n.z, query_norm);
-    d[4 * i + 3]       = scan.distance(p.w, n.w, query_norm);
+    const uint32_t row = first + 4 * i;
+    if (row < num_rows) {
+      const float4 p   = *reinterpret_cast<const float4*>(products + row);
+      const float4 n   = *reinterpret_cast<const float4*>(scan.row_norms + row);
+      const float d[4] = {scan.distance(p.x, n.x, query_norm),
+                          scan.distance(p.y, n.y, query_norm),
+                          scan.distance(p.z, n.z, query_norm),
+                          scan.distance(p.w, n.w, query_norm)};
 #pragma unroll
-    for (uint32_t j = 4 * i; j < 4 * i + 4; j++) {
-      const bool within = first + j < num_rows && within_limit(state, key_of(d[j]), first + j);
-      taken |= static_cast<uint32_t>(within) << j;
+      for (uint32_t j = 0; j < 4; j++) {
+        const bool within = row + j < num_rows && within_limit(state, key_of(d[j]), row + j);
+        taken |= static_cast<uint32_t>(within) << (4 * i + j);
+      }
     }
   }
   const auto sum = sum_over_block(__popc(taken), warp_sums);
@@ -445,13 +441,11 @@ RAFT_KERNEL take_kernel(const scan_arrays scan,
   uint32_t column = first_column + sum.before;
   neighbors += uint64_t{query} * num_columns;
   distances += uint64_t{query} * num_columns;
-#pragma unroll
-  for (uint32_t j = 0; j < 4 * kFours; j++) {
-    if (((taken >> j) & 1) && column < scan.min_k) {
-      neighbors[column] = scan.template id<OutputIdxT>(tile, first + j);
-      distances[column] = d[j];
-      column++;
-    }
+  for (; taken != 0 && column < scan.min_k; taken &= taken - 1) {
+    const uint32_t row = first + __ffs(taken) - 1;
+    neighbors[column]  = scan.template id<OutputIdxT>(tile, row);
+    distances[column]  = scan.distance(products[row], scan.row_norms[row], query_norm);
+    column++;
   }
 }
 
@@ -484,8 +478,8 @@ RAFT_KERNEL fill_kernel(const scan_arrays scan,
 {
   __shared__ query_block shared;
   const uint32_t query               = blockIdx.x;
-  const uint32_t num_rows            = scan.tiles.first_tile_rows();
-  const float* const first_distances = scan.first_distances + uint64_t{query} * scan.first_stride;
+  const uint32_t num_rows            = scan.tiles.rows_of_tile(0);
+  const float* const first_distances = scan.first_distances + uint64_t{query} * scan.stride;
   neighbors += uint64_t{query} * num_columns;
   distances += uint64_t{query} * num_columns;
   uint32_t found = 0;
@@ -632,28 +626,25 @@ void search(raft::resources const& res,
   scan_arrays scan{};
   scan.tiles =
     make_plan(passing.num_rows, batch_size, padded_dim * sizeof(value_type), cache_bytes);
-  scan.metric             = dataset.metric;
-  scan.min_k              = static_cast<uint32_t>(std::min<uint64_t>(min_k, passing.num_rows));
-  scan.ids                = dataset.ids;
-  const uint64_t num_rows = scan.tiles.first_tile_rows();
-  scan.first_stride = static_cast<uint32_t>(raft::round_up_safe<uint64_t>(num_rows, kProductRows));
-  scan.tile_stride =
-    static_cast<uint32_t>(raft::round_up_safe<uint64_t>(scan.tiles.tile_rows, kProductRows));
+  scan.metric = dataset.metric;
+  scan.min_k  = static_cast<uint32_t>(std::min<uint64_t>(min_k, passing.num_rows));
+  scan.ids    = dataset.ids;
+  scan.stride =
+    static_cast<uint32_t>(raft::round_up_safe<uint64_t>(scan.tiles.rows_of_tile(0), kProductRows));
 
   // One allocation for everything, as a device may take long for each
   const bool sampled = scan.tiles.num_tiles > 1;
   memory_parts parts;
-  const auto rows_at        = parts.add<value_type>(uint64_t{scan.first_stride} * padded_dim);
+  const auto rows_at        = parts.add<value_type>(uint64_t{scan.stride} * padded_dim);
   const auto queries_at     = parts.add<value_type>(uint64_t{product_queries} * padded_dim);
-  const auto row_norms_at   = parts.add<float>(scan.first_stride);
+  const auto row_norms_at   = parts.add<float>(scan.stride);
   const auto query_norms_at = parts.add<float>(product_queries);
-  const auto first_at       = parts.add<float>(uint64_t{product_queries} * scan.first_stride);
-  const auto products_at =
-    parts.add<float>(sampled ? uint64_t{product_queries} * scan.tile_stride : 0);
-  const auto states_at = parts.add<query_state>(sampled ? batch_size : 0);
-  const auto up_to_at  = parts.add<uint32_t>(sampled ? uint64_t{batch_size} * kNumBins : 0);
-  const auto places_at = parts.add<uint32_t>(passing.first_places.size());
-  const auto list_at   = parts.add<uint32_t>(filtered ? passing.num_rows : 0);
+  const auto first_at       = parts.add<float>(uint64_t{product_queries} * scan.stride);
+  const auto products_at = parts.add<float>(sampled ? uint64_t{product_queries} * scan.stride : 0);
+  const auto states_at   = parts.add<query_state>(sampled ? batch_size : 0);
+  const auto up_to_at    = parts.add<uint32_t>(sampled ? uint64_t{batch_size} * kNumBins : 0);
+  const auto places_at   = parts.add<uint32_t>(passing.first_places.size());
+  const auto list_at     = parts.add<uint32_t>(filtered ? passing.num_rows : 0);
   rmm::device_uvector<std::byte> buffer(parts.bytes, stream, memory);
   auto* const rows       = reinterpret_cast<value_type*>(buffer.data() + rows_at);
   auto* const query_rows = reinterpret_cast<value_type*>(buffer.data() + queries_at);
@@ -699,19 +690,18 @@ void search(raft::resources const& res,
         num_products,
         scan.query_norms);
     RAFT_CUDA_TRY(cudaPeekAtLastError());
-    for (uint32_t tile = 0; tile < scan.tiles.num_tiles && num_rows > 0; tile++) {
-      const auto tile_rows = static_cast<uint32_t>(tile == 0 ? num_rows : scan.tiles.tile_rows);
+    for (uint32_t tile = 0; tile < scan.tiles.num_tiles && passing.num_rows > 0; tile++) {
+      const auto tile_rows = static_cast<uint32_t>(scan.tiles.rows_of_tile(tile));
       const uint32_t grid  = raft::div_rounding_up_safe(tile_rows, kBlockRows) + (tile > 0 ? 1 : 0);
       copy_rows_kernel<T, value_type>
         <<<grid, kBlockSize, 0, stream.get()>>>(scan, dataset, tile, tile_rows, rows, padded_dim);
       RAFT_CUDA_TRY(cudaPeekAtLastError());
-      const float one       = 1;
-      const float zero      = 0;
-      const uint32_t stride = tile == 0 ? scan.first_stride : scan.tile_stride;
+      const float one  = 1;
+      const float zero = 0;
       RAFT_CUBLAS_TRY(cublasGemmEx(cublas,
                                    CUBLAS_OP_T,
                                    CUBLAS_OP_N,
-                                   static_cast<int>(stride),
+                                   static_cast<int>(scan.stride),
                                    static_cast<int>(num_products),
                                    static_cast<int>(padded_dim),
                                    &one,
@@ -724,7 +714,7 @@ void search(raft::resources const& res,
                                    &zero,
                                    tile == 0 ? scan.first_distances : scan.products,
                                    CUDA_R_32F,
-                                   static_cast<int>(stride),
+                                   static_cast<int>(scan.stride),
                                    CUBLAS_COMPUTE_32F,
                                    CUBLAS_GEMM_DEFAULT));
       if (tile > 0) {

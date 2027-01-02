@@ -13,6 +13,27 @@
 #include <cuvs/neighbors/ivf_pq.hpp>
 #include <cuvs/neighbors/nn_descent.hpp>
 #include <utility>
+#include <vector>
+
+namespace cuvs::neighbors::cagra::detail {
+
+index_params params_for_merge(index_params params,
+                              const std::vector<std::pair<float, size_t>>& rates_and_degrees)
+{
+  size_t graph_degree = 0;
+  if (params.expected_pass_rate == 0.0f && !rates_and_degrees.empty()) {
+    const auto& [rate, degree] = rates_and_degrees.front();
+    params.expected_pass_rate  = rate;
+    graph_degree               = degree;
+    for (const auto& [other_rate, other_degree] : rates_and_degrees) {
+      params.expected_pass_rate = std::min(params.expected_pass_rate, other_rate);
+      if (other_degree != degree) { graph_degree = 0; }
+    }
+  }
+  return with_degrees_for_pass_rate(params, graph_degree);
+}
+
+}  // namespace cuvs::neighbors::cagra::detail
 
 namespace cuvs::neighbors::cagra::helpers {
 namespace {

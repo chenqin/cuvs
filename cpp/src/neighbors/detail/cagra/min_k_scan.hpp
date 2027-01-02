@@ -38,18 +38,20 @@ inline constexpr uint64_t kMinTileRows = 8192;
 
 /** The tiles of a scan. */
 struct plan {
-  uint64_t num_rows  = 0;  // that pass the filter
-  uint32_t num_tiles = 1;
-  uint64_t tile_rows = 0;  // of each tile but the first one, which also has those that are left
+  uint64_t num_rows     = 0;  // that pass the filter
+  uint32_t num_tiles    = 1;
+  uint32_t larger_tiles = 0;  // the first ones, which have one row more than the others
+  uint64_t tile_rows    = 0;  // of each of the others
 
-  [[nodiscard]] constexpr uint64_t first_tile_rows() const
+  [[nodiscard]] constexpr uint64_t rows_of_tile(uint32_t tile) const
   {
-    return num_rows - (num_tiles - 1) * tile_rows;
+    return tile_rows + (tile < larger_tiles ? 1 : 0);
   }
   /** Rows of the first tile and of all tiles from `tile` on. */
   [[nodiscard]] constexpr uint64_t rows_left(uint32_t tile) const
   {
-    return first_tile_rows() + (num_tiles - tile) * tile_rows;
+    const uint32_t larger = tile < larger_tiles ? larger_tiles - tile : 0;
+    return rows_of_tile(0) + (num_tiles - tile) * tile_rows + larger;
   }
 };
 
@@ -66,21 +68,22 @@ constexpr plan make_plan(uint64_t num_rows,
   const uint64_t bytes = uint64_t{row_bytes} + uint64_t{sizeof(float)} * num_queries;
   const uint64_t rows  = std::max(kMinTileRows, cache_bytes / 2 / bytes);
   plan result;
-  result.num_rows  = num_rows;
-  result.num_tiles = static_cast<uint32_t>(std::max<uint64_t>(1, (num_rows + rows - 1) / rows));
-  result.tile_rows = num_rows / result.num_tiles;
+  result.num_rows     = num_rows;
+  result.num_tiles    = static_cast<uint32_t>(std::max<uint64_t>(1, (num_rows + rows - 1) / rows));
+  result.larger_tiles = static_cast<uint32_t>(num_rows % result.num_tiles);
+  result.tile_rows    = num_rows / result.num_tiles;
   return result;
 }
 
 /**
  * The place, among all rows that pass the filter, of row `i` of a tile. Each tile has one of every
- * `num_tiles` rows in a row, at a random place among them. So every tile is a sample of all rows,
- * whatever order they are in. The first tile also has the rows that are left at the end.
+ * `num_tiles` rows in a row, at a random place among them, and at most one of the rows that are
+ * left at the end. So every tile is a sample of all rows, whatever order they are in.
  */
 constexpr uint64_t place_of_row(const plan& tiles, uint32_t tile, uint64_t i)
 {
   const uint64_t n = tiles.num_tiles;
-  if (i >= tiles.tile_rows) { return n * tiles.tile_rows + (i - tiles.tile_rows); }
+  if (i >= tiles.tile_rows) { return n * tiles.tile_rows + tile; }
   uint32_t random = static_cast<uint32_t>(i) * 0x9e3779b1u;
   random          = (random ^ (random >> 15)) * 0x85ebca77u;
   random ^= random >> 13;
@@ -139,24 +142,22 @@ struct query_state {
   key_window window;     // of the bins
 };
 
+/** A limit that leaves out fewer rows of a tile than this is not set: it leaves out none. */
+inline constexpr float kFewestLeftOut = 100;
+
 /**
  * The rank, among `first_rows` rows of the first tile, up to which their distances are within the
  * limit. It is that of the last of `wanted` rows, if the first tile is like the other rows:
  * `rows_left` counts both.
  *
- * Where it is not, the other tiles return too few rows, and the first one makes up for them as long
- * as it has rows. That is so unless a query wants nearly all rows. Then the rank is as much higher
- * as it takes to have enough with five standard deviations.
+ * It is not quite like them, so a tile may return fewer rows than it should. The later tiles and,
+ * at the end, the first one make up for them, as long as they have rows that were to be left out.
+ * So there have to be enough of these. If not, this tile leaves out none and the later ones more.
  */
 _RAFT_HOST_DEVICE inline float rank_of_limit(float wanted, float rows_left, float first_rows)
 {
-  if (wanted >= rows_left) { return first_rows; }
-  const float rank   = wanted / rows_left * first_rows;
-  const float spread = sqrtf(rank * (1 - wanted / rows_left));
-  const float spare  = (first_rows - rank) * (first_rows / rows_left);
-  const float more   = 5 * spread - spare;
-  const float result = more > 0 ? rank + more : rank;
-  return result < first_rows ? result : first_rows;
+  const float rank = wanted / rows_left * first_rows;
+  return rank + kFewestLeftOut < first_rows ? rank : first_rows;
 }
 
 /** The lowest and the highest rank for which set_limit() may need the bins. */
@@ -166,12 +167,14 @@ struct rank_range {
 };
 _RAFT_HOST_DEVICE inline rank_range ranks_of_limits(const plan& tiles, uint32_t min_k)
 {
-  const auto first_rows = static_cast<float>(tiles.first_tile_rows());
+  const auto first_rows = static_cast<float>(tiles.rows_of_tile(0));
   const float rank =
     rank_of_limit(static_cast<float>(min_k), static_cast<float>(tiles.num_rows), first_rows);
   const float spread = 6 * sqrtf(rank) + 3;
-  const float low    = rank - spread;
   const float high   = rank + spread;
+  // Not the very first rows: these can be much nearer than the others, as a query that is itself a
+  // row, and the bins that cover them would be wide.
+  const float low = rank - spread > rank / 4 ? rank - spread : rank / 4;
   return {low > 1 ? static_cast<uint32_t>(low) : 1,
           static_cast<uint32_t>(high < first_rows ? high : first_rows)};
 }
@@ -183,7 +186,7 @@ _RAFT_HOST_DEVICE inline rank_range ranks_of_limits(const plan& tiles, uint32_t 
 _RAFT_HOST_DEVICE inline void set_limit(
   query_state& state, const uint32_t* rows_up_to, const plan& tiles, uint32_t tile, uint32_t min_k)
 {
-  const auto first_rows = static_cast<float>(tiles.first_tile_rows());
+  const auto first_rows = static_cast<float>(tiles.rows_of_tile(0));
   const auto rows_left  = static_cast<float>(tiles.rows_left(tile));
   const auto missing    = static_cast<float>(state.num_found < min_k ? min_k - state.num_found : 0);
   // Rows of the tiles so far, including the first one, for each row that the first one predicts.
@@ -208,7 +211,7 @@ _RAFT_HOST_DEVICE inline void set_limit(
     state.limit_share  = static_cast<uint32_t>(part * 4294967040.0f);
   }
   state.limit_rank = rank;
-  state.num_expected += rank * (static_cast<float>(tiles.tile_rows) / first_rows);
+  state.num_expected += rank * (static_cast<float>(tiles.rows_of_tile(tile)) / first_rows);
 }
 
 /** Whether row `i` of a tile, at a distance with the given key, is within the limit of a query. */

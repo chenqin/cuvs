@@ -106,6 +106,35 @@ struct lightweight_uvector {
   }
 };
 
+/**
+ * What is wrong with those parameters whose valid values are the same for every search, or an empty
+ * string. search_plan_impl::check_params() checks the others.
+ */
+inline std::string invalid_params(const search_params& params)
+{
+  std::string error_message = "";
+  if (params.thread_block_size != 0 && params.thread_block_size != 64 &&
+      params.thread_block_size != 128 && params.thread_block_size != 256 &&
+      params.thread_block_size != 512 && params.thread_block_size != 1024) {
+    error_message += "`thread_block_size` must be 0, 64, 128, 256 or 512. " +
+                     std::to_string(params.thread_block_size) + " has been given.";
+  }
+  if (std::isnan(params.two_hop_stone_gate)) {
+    // 0: automatic, above 0: the gate, below 0: no stepping stones.
+    error_message += "`two_hop_stone_gate` must be a number, not NaN.";
+  }
+  if (params.hashmap_min_bitlen > 20) {
+    error_message += "`hashmap_min_bitlen` must be equal to or smaller than 20. " +
+                     std::to_string(params.hashmap_min_bitlen) + " has been given.";
+  }
+  if (params.hashmap_max_fill_rate < 0.1 || params.hashmap_max_fill_rate >= 0.9) {
+    error_message +=
+      "`hashmap_max_fill_rate` must be equal to or greater than 0.1 and smaller than 0.9. " +
+      std::to_string(params.hashmap_max_fill_rate) + " has been given.";
+  }
+  return error_message;
+}
+
 struct search_plan_impl_base : public search_params {
   int64_t dataset_size;
   int64_t dim;
@@ -593,7 +622,7 @@ struct search_plan_impl : public search_plan_impl_base {
 
   inline void check_params()
   {
-    std::string error_message = "";
+    std::string error_message = invalid_params(*this);
 
     if (itopk_size > 1024) {
       if ((algo == search_algo::MULTI_CTA) || (algo == search_algo::MULTI_KERNEL)) {
@@ -606,19 +635,10 @@ struct search_plan_impl : public search_plan_impl_base {
         algo != search_algo::MULTI_KERNEL) {
       error_message += "An invalid kernel mode has been given: " + std::to_string((int)algo) + "";
     }
-    if (thread_block_size != 0 && thread_block_size != 64 && thread_block_size != 128 &&
-        thread_block_size != 256 && thread_block_size != 512 && thread_block_size != 1024) {
-      error_message += "`thread_block_size` must be 0, 64, 128, 256 or 512. " +
-                       std::to_string(thread_block_size) + " has been given.";
-    }
     if (filter_expansion != filter_expansion_mode::SCORE_ALL &&
         filter_expansion != filter_expansion_mode::PASSING_TWO_HOP) {
       error_message += "An invalid filter expansion mode has been given: " +
                        std::to_string(static_cast<int>(filter_expansion)) + "";
-    }
-    if (std::isnan(two_hop_stone_gate)) {
-      // 0: automatic, above 0: the gate, below 0: no stepping stones.
-      error_message += "`two_hop_stone_gate` must be a number, not NaN.";
     }
     if (query_bitsets != nullptr && algo != search_algo::MULTI_CTA) {
       // Only the MULTI_CTA kernel reads query_bitsets. The other kernels would apply the bitset
@@ -667,15 +687,6 @@ struct search_plan_impl : public search_plan_impl_base {
                          ") must not be larger than the number of result columns (" +
                          std::to_string(topk) + ").";
       }
-    }
-    if (hashmap_min_bitlen > 20) {
-      error_message += "`hashmap_min_bitlen` must be equal to or smaller than 20. " +
-                       std::to_string(hashmap_min_bitlen) + " has been given.";
-    }
-    if (hashmap_max_fill_rate < 0.1 || hashmap_max_fill_rate >= 0.9) {
-      error_message +=
-        "`hashmap_max_fill_rate` must be equal to or greater than 0.1 and smaller than 0.9. " +
-        std::to_string(hashmap_max_fill_rate) + " has been given.";
     }
     if constexpr (!std::is_same<SAMPLE_FILTER_T,
                                 cuvs::neighbors::filtering::none_sample_filter>::value) {

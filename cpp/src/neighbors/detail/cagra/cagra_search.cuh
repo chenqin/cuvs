@@ -216,8 +216,10 @@ bool scan_min_k_if_faster(raft::resources const& res,
                                             cuvs::neighbors::filtering::none_sample_filter>) {
     const auto num_rows    = static_cast<uint64_t>(row_dataset.n_rows());
     const auto num_queries = static_cast<uint64_t>(queries.extent(0));
-    // A given number of walks or of their steps is for walks.
+    // A given number of walks or of their steps is for walks. What is not valid, their plan
+    // reports.
     if (params.search_width > 1 || params.max_iterations > 0 || !params.select_topk ||
+        params.hashmap_mode == hash_mode::SMALL || !invalid_params(params).empty() ||
         params.query_bitsets != nullptr ||
         static_cast<int64_t>(params.min_k) > neighbors.extent(1) || num_queries == 0 ||
         !min_k_scan::supports(index.metric())) {
@@ -236,7 +238,8 @@ bool scan_min_k_if_faster(raft::resources const& res,
     }
 
     const cudaDeviceProp& device = raft::resource::get_device_properties(res);
-    min_k_scan::scan_request scan;
+    min_k_scan::time_estimate estimate;
+    auto& scan        = estimate.scan;
     scan.num_queries  = num_queries;
     scan.min_k        = params.min_k;
     scan.dataset_size = num_rows;
@@ -246,40 +249,29 @@ bool scan_min_k_if_faster(raft::resources const& res,
     scan.filtered     = kFiltered;
     scan.device       = multi_cta_search::get_min_k_device(res);
     scan.cache_bytes  = static_cast<uint64_t>(std::max(0, device.l2CacheSize));
-    auto walks        = multi_cta_search::make_min_k_request(params,
-                                                      num_rows,
-                                                      static_cast<uint32_t>(index.graph_degree()),
-                                                      scan.row_bytes,
-                                                      kFiltered,
-                                                      scan.device);
-    // The walks run in launches of max_queries queries.
+    if (scan.device.bytes_per_us <= 0) { return false; }  // see scan_time_us()
+    estimate.walks =
+      multi_cta_search::make_min_k_request(params,
+                                           num_rows,
+                                           static_cast<uint32_t>(index.graph_degree()),
+                                           scan.row_bytes,
+                                           kFiltered,
+                                           scan.device);
+    // As the walks' plan does it
     const uint64_t most = static_cast<uint64_t>(std::max(1, device.maxGridSize[1]));
-    walks.num_queries = std::min(params.max_queries == 0 ? most : params.max_queries, num_queries);
-    const auto num_launches = raft::div_rounding_up_safe<uint64_t>(num_queries, walks.num_queries);
-    const auto scan_is_faster = [&](uint64_t passing) {
-      scan.num_rows = passing;
-      return min_k_scan::scan_time_us(scan) <
-             num_launches * min_k_scan::walks_time_us(walks, passing);
-    };
+    estimate.walks.num_queries =
+      params.max_queries == 0 ? std::min(most, num_queries) : params.max_queries;
+    const uint32_t* ids = nullptr;
+    if (index.source_indices().has_value()) { ids = index.source_indices()->data_handle(); }
     min_k_scan::passing_rows passing;
     passing.num_rows = num_rows;
     if (kFiltered) {
-      // Counting the rows that pass the filter takes time as well. So the search does it only if
-      // the scan is faster with the expected number of them or, as the filter may pass others than
-      // the index expects, if the walks take so long that the time to count hardly matters.
-      const double given    = params.filtering_rate >= 0.0f ? 1.0 - params.filtering_rate : 0.0;
-      const double of_index = index.expected_pass_rate() > 0 ? index.expected_pass_rate() : 1.0;
-      const auto expected   = static_cast<uint64_t>((given > 0 ? given : of_index) * num_rows);
-      if (!scan_is_faster(expected) &&
-          (given > 0 ||
-           num_launches * min_k_scan::walks_time_us(walks, expected) < min_k_scan::kCountFromUs)) {
+      if (!estimate.is_worth_counting(params.filtering_rate, index.expected_pass_rate())) {
         return false;
       }
+      passing = min_k_scan::count_passing_rows(res, filter, num_rows, ids);
     }
-    const uint32_t* ids = nullptr;
-    if (index.source_indices().has_value()) { ids = index.source_indices()->data_handle(); }
-    if (kFiltered) { passing = min_k_scan::count_passing_rows(res, filter, num_rows, ids); }
-    if (!scan_is_faster(passing.num_rows)) { return false; }
+    if (!estimate.scan_is_faster(passing.num_rows)) { return false; }
 
     RAFT_LOG_DEBUG("# min_k = %u: exact scan of %lu rows", params.min_k, passing.num_rows);
     const auto rows = row_dataset.data_const_view();
