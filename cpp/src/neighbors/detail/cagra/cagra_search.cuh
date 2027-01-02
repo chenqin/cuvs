@@ -238,18 +238,18 @@ bool scan_min_k_if_faster(raft::resources const& res,
     }
 
     const cudaDeviceProp& device = raft::resource::get_device_properties(res);
+    const uint32_t dim           = row_dataset.dim();
     min_k_scan::time_estimate estimate;
     auto& scan        = estimate.scan;
     scan.num_queries  = num_queries;
     scan.min_k        = params.min_k;
     scan.dataset_size = num_rows;
-    scan.dim          = row_dataset.dim();
-    scan.row_bytes    = scan.dim * sizeof(T);
+    scan.dim          = cuvs::neighbors::cagra_required_row_width<T>(dim);
     scan.value_bytes  = std::is_same_v<T, float> ? 4 : 2;
+    scan.row_bytes    = dim * sizeof(T);
     scan.filtered     = kFiltered;
     scan.device       = multi_cta_search::get_min_k_device(res);
     scan.cache_bytes  = static_cast<uint64_t>(std::max(0, device.l2CacheSize));
-    if (scan.device.bytes_per_us <= 0) { return false; }  // see scan_time_us()
     estimate.walks =
       multi_cta_search::make_min_k_request(params,
                                            num_rows,
@@ -271,7 +271,7 @@ bool scan_min_k_if_faster(raft::resources const& res,
       }
       passing = min_k_scan::count_passing_rows(res, filter, num_rows, ids);
     }
-    if (!estimate.scan_is_faster(passing.num_rows)) { return false; }
+    if (!estimate.should_scan(passing.num_rows)) { return false; }
 
     RAFT_LOG_DEBUG("# min_k = %u: exact scan of %lu rows", params.min_k, passing.num_rows);
     const auto rows = row_dataset.data_const_view();
@@ -279,7 +279,7 @@ bool scan_min_k_if_faster(raft::resources const& res,
       res,
       min_k_scan::dataset_rows<T>{rows.data_handle(),
                                   num_rows,
-                                  scan.dim,
+                                  dim,
                                   static_cast<uint32_t>(rows.stride(0)),
                                   dataset_norms,
                                   ids,

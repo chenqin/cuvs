@@ -579,11 +579,13 @@ struct search_params : cuvs::neighbors::search_params {
    *   - Memory: a query has a table with a bit per row of the index or, if that is less, 16 to 32
    *     bits per row that its walks are expected to score. In the smaller table rows share bits,
    *     and the walks pass over a few percent of the rows, those whose bit another one has set. A
-   *     scan has 4 bytes for each row that passes the filter, and buffers of up to about 100 MB.
+   *     scan has 4 bytes for each row that passes the filter, and buffers that grow with the L2
+   *     cache of the GPU: with 64 MB, up to about 65 MB for a few queries and 135 MB for 1,024, and
+   *     more only with rows wider than 8 KB.
    *   - The first search of a process that walks links its kernels, which can take a second or
    *     two. Searches with and without a filter have different ones. Run one search with `algo` =
    *     MULTI_CTA before the latency of a call matters: with AUTO it may be a scan, which links
-   *     none of them.
+   *     none of them. The first scan sets up cuBLAS, which takes up to 0.1 s.
    *
    * Instead of a top-K search: for large K with PASSING_TWO_HOP, if the caller can take unordered
    * candidates, consider `min_k` at 10 to 30 times K. It avoids the top-K selection and can be
@@ -592,30 +594,32 @@ struct search_params : cuvs::neighbors::search_params {
    *
    * Walks or a scan: with `algo` = AUTO, the search takes the way that it estimates to be faster on
    * its GPU, walks over the graph or a scan of the rows that pass the filter. The scan reads each
-   * of those rows once for all queries of the call and computes their distances as matrix products.
-   * Its time hardly depends on `min_k`, so it is the faster way when many queries ask for more than
+   * of those rows once for up to 1,024 queries and computes their distances as matrix products. Its
+   * time grows much less with `min_k`, so it is the faster way when many queries ask for more than
    * a few percent of the rows that pass. For few queries, and most of all for a single one, the
    * walks stay ahead for longer.
    *   - A scan returns exactly `min_k` rows for each query, or all rows that pass if there are
-   *     fewer. They are the nearest ones, except that a scan of many rows can miss a few of those
-   *     that are farthest from the query: it learns from a sample how far away the last one is.
+   *     fewer. They are the nearest ones, except that a scan of many rows can miss some of those
+   *     that are farthest from the query: it learns from a sample how far away the last one is. Of
+   *     the nearest 1,000 of 5 million rows it missed about one in ten, and of the nearest 10,000
+   *     one or two in a hundred.
    *   - The distances of a scan come from the norms and the products of rows and queries, in 32-bit
    *     floats. With L2Expanded, they and the choice of the rows get less exact than those of walks
    *     when the rows are much farther from the origin than from each other. From about 100 times
    *     as far on, subtract the mean from rows and queries, or set `algo` to MULTI_CTA.
    *   - The estimate needs the fraction of the rows that pass the filter. A given `filtering_rate`
-   *     tells it. Otherwise the search counts the rows that pass and waits for the result, unless
-   *     it expects its walks to take less than about 0.1 ms, of which the count would be a large
-   *     part. To tell, it expects that `index::expected_pass_rate()` of the rows pass or, if the
-   *     index has none, all of them. So give `filtering_rate` for calls with few queries whose
-   *     filters pass hardly any row.
+   *     tells it: the search then counts the rows that pass, and waits for the result, only if it
+   *     expects to scan. Without one, it does so unless it expects to walk for less than about 0.1
+   *     ms, of which the count would be a large part. To tell, it expects that
+   *     `index::expected_pass_rate()` of the rows pass or, if the index has none, all of them. So
+   *     give `filtering_rate` for calls with few queries whose filters pass hardly any row.
    *   - A scan takes up to 1,024 queries at a time, whatever `max_queries` is. With a `max_queries`
    *     above the queries of the call, the estimates are for that many queries at the same time.
    *   - A search always walks with `algo` = MULTI_CTA, with a `search_width` above 1, with a given
    *     `max_iterations`, with `query_bitsets` or `traversal` codes, with a filter other than a
    *     `filtering::bitset_filter` with standard 32-bit packing, on compressed rows, with a metric
    *     other than L2Expanded, InnerProduct and CosineExpanded, and on a GPU that does not report
-   *     its memory bandwidth.
+   *     its memory bandwidth, unless the queries want every row that passes.
    *
    * Only `cagra::search` of a single index supports `min_k`, with `algo` = AUTO or MULTI_CTA and
    * without a filter or with `PASSING_TWO_HOP` (`filter_expansion` = AUTO selects it). Every other

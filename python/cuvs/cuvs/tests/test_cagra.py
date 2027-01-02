@@ -334,6 +334,36 @@ def test_cagra_min_k(
         cagra.search(search_params, index, device_ndarray(queries), min_k - 1)
 
 
+def test_cagra_min_k_all_passing_rows(
+    n_rows=10000, n_cols=10, n_queries=100, n_passing=1000
+):
+    # Walks are not sure to find the last of the rows that pass the filter,
+    # so the search scans these rows
+    dataset = generate_data((n_rows, n_cols), np.float32)
+    queries = generate_data((n_queries, n_cols), np.float32)
+    passing = np.sort(np.random.permutation(n_rows)[:n_passing])
+    mask = np.zeros(n_rows, dtype=bool)
+    mask[passing] = True
+
+    index = cagra.build(cagra.IndexParams(), device_ndarray(dataset))
+
+    search_params = cagra.SearchParams(
+        filter_expansion="passing_two_hop",
+        filtering_rate=1 - n_passing / n_rows,
+        min_k=n_passing,
+    )
+    _, neighbors = cagra.search(
+        search_params,
+        index,
+        device_ndarray(queries),
+        n_passing + 10,
+        filter=filters.from_bitset(device_ndarray(pack_bitset(mask))),
+    )
+    for row in neighbors.copy_to_host():
+        assert np.array_equal(np.sort(row[:n_passing]), passing)
+        assert np.all(row[n_passing:] == np.iinfo(np.uint32).max)
+
+
 @pytest.mark.parametrize("build_algo", ["ivf_pq", "nn_descent"])
 def test_cagra_expected_pass_rate(
     build_algo, tmp_path, n_rows=10000, n_cols=10, n_queries=100, pass_rate=0.2

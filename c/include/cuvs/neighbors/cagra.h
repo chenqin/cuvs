@@ -840,20 +840,21 @@ struct cuvsCagraSearchParams {
    *
    * With `algo` = AUTO, the search takes the way that it estimates to be faster: walks over the
    * graph, or a scan of all rows that pass the filter by matrix products. A scan returns the
-   * nearest rows, in a time that hardly depends on `min_k`. Of many rows, it can miss a few of
+   * nearest rows, in a time that grows much less with `min_k`. Of many rows, it can miss some of
    * those that are farthest from the query. It is the faster way when many queries ask for more
    * than a few percent of the rows that pass. The estimate needs the fraction of rows that pass. A
-   * given `filtering_rate` tells it. Otherwise the search counts them and waits for the result,
-   * unless it expects its walks to take less than about 0.1 ms. To tell, it expects that the
-   * `expected_pass_rate` of the index passes or, if the index has none, every row.
+   * given `filtering_rate` tells it: the search then counts these rows, and waits for the result,
+   * only if it expects to scan. Without one, it does so unless it expects to walk for less than
+   * about 0.1 ms. To tell, it expects that the `expected_pass_rate` of the index passes or, if the
+   * index has none, every row.
    *
    * It always walks with `algo` = MULTI_CTA, with a `search_width` above 1, with a given
    * `max_iterations`, with `query_bitsets` or `traversal` codes, with a filter other than a BITSET,
    * on compressed rows, with a metric other than L2Expanded, InnerProduct and CosineExpanded, and
-   * on a GPU that does not report its memory bandwidth. With L2Expanded, set `algo` to MULTI_CTA or
-   * subtract the mean from rows and queries if the rows are about 100 times farther from the origin
-   * than from each other: a scan computes their distances from norms and products, which is less
-   * exact then.
+   * on a GPU that does not report its memory bandwidth, unless the queries want every row that
+   * passes. With L2Expanded, set `algo` to MULTI_CTA or subtract the mean from rows and queries if
+   * the rows are about 100 times farther from the origin than from each other: a scan computes
+   * their distances from norms and products, which is less exact then.
    *
    * Only cuvsCagraSearch supports it, with `algo` = AUTO or MULTI_CTA and, for a search with a
    * filter, with CUVS_CAGRA_FILTER_PASSING_TWO_HOP. Every other search fails when `min_k` is not 0.
@@ -1024,8 +1025,8 @@ CUVS_EXPORT cuvsError_t cuvsCagraIndexGetGraphDegree(cuvsCagraIndex_t index, int
  * @brief Get the expected pass rate of the CAGRA index
  *
  * This is the `expected_pass_rate` of the cuvsCagraIndexParams that the index was built or merged
- * with. An index that was merged without one has the rate of the input indices, if it is the same
- * for all of them. The index keeps it when a dataset is attached, when it is extended, and in its
+ * with. An index that was merged without one has the lowest rate of the input indices, if all of
+ * them have one. The index keeps it when a dataset is attached, when it is extended, and in its
  * file.
  *
  * @param[in] index CAGRA index

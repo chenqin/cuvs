@@ -59,7 +59,7 @@ passing_rows count_passing_rows(raft::resources const& res,
  * Writes at least `min_k` of the rows nearest to each query that pass the filter, or all if fewer
  * do, to the columns of `neighbors` and `distances`, in any order. They are the nearest ones, up to
  * the accuracy of the limit (see min_k_scan.hpp). The other columns get the largest index and
- * distance. The distances are those that the kernels of the walks compute, before the
+ * distance. The distances are those of the walks (L2Expanded: up to rounding), before the
  * post-processing of search_main().
  */
 template <typename T, typename OutputIdxT>

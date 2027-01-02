@@ -16,10 +16,10 @@
 //
 // Measured on one GPU with degrees from 16 to 64, 5 million rows of 256 dimensions in clusters,
 // filters that pass 0.5% to 100% of the rows, evenly or in whole clusters, and min_k from 1,000 to
-// 100,000. The order of the degrees did not depend on min_k. At a pass rate of 4% to 10%, searches
-// with degree 32 took 10% to 30% less time than with 48, and 13% to 34% less than with 64. Degree
-// 16 took still less, but returned far fewer of the nearest rows. Below 1%, most batches are
-// scanned (min_k_choice.hpp) and do not read the graph.
+// 100,000. For every min_k, searches with degree 32 took less time than with 48 and 64, at a pass
+// rate of 4% to 10% by 10% to 30% and by 13% to 34%. Degree 16 took still less there, but returned
+// far fewer of the nearest rows. Below 1%, most batches are scanned (min_k_choice.hpp) and do not
+// read the graph.
 //
 // This header includes only standard headers, so that the rule can be tested on any host.
 

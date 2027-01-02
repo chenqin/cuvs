@@ -953,22 +953,24 @@ cdef class SearchParams:
         With the algorithm "auto", the search takes the way that it estimates
         to be faster: walks over the graph, or a scan of all rows that pass the
         filter by matrix products. A scan returns the nearest rows, in a time
-        that hardly depends on min_k. Of many rows, it can miss a few of those
+        that grows much less with min_k. Of many rows, it can miss some of those
         that are farthest from the query. It is the faster way when many
         queries ask for more than a few percent of the rows that pass. The
         estimate needs the fraction of rows that pass. A given filtering_rate
-        tells it. Otherwise the search counts them and waits for the result,
-        unless it expects its walks to take less than about 0.1 ms. To tell, it
-        expects that the expected_pass_rate of the index passes or, if the
-        index has none, every row.
+        tells it: the search then counts these rows, and waits for the result,
+        only if it expects to scan. Without one, it does so unless it expects to
+        walk for less than about 0.1 ms. To tell, it expects that the
+        expected_pass_rate of the index passes or, if the index has none, every
+        row.
 
         It always walks with "multi_cta", with a search_width above 1, with a
         given max_iterations, with query_bitsets, with a filter other than a
         bitset, on compressed rows, and on a GPU that does not report its
-        memory bandwidth. With "sqeuclidean", use "multi_cta" or subtract the
-        mean from rows and queries if the rows are about 100 times farther from
-        the origin than from each other: a scan computes their distances from
-        norms and products, which is less exact then.
+        memory bandwidth, unless the queries want every row that passes. With
+        "sqeuclidean", use "multi_cta" or subtract the mean from rows and
+        queries if the rows are about 100 times farther from the origin than
+        from each other: a scan computes their distances from norms and
+        products, which is less exact then.
 
         Only the algorithms "auto" and "multi_cta" support it, without a filter
         or with filter_expansion "passing_two_hop". Every other search fails
