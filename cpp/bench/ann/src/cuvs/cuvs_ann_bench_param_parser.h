@@ -358,6 +358,20 @@ void parse_build_param(const nlohmann::json& conf, cuvs::neighbors::cagra::index
     params.variable_graph_degree_fraction = conf.at("variable_graph_degree_fraction");
   }
 
+  if (conf.contains("expected_pass_rate")) {
+    // The build chooses the degrees that are still at their defaults. The lambda deduces the type
+    // of the params, so that this also compiles with headers whose params lack the field.
+    const float expected_pass_rate = conf.at("expected_pass_rate").get<float>();
+    auto set_expected_pass_rate    = [&](auto& p_ref) {
+      if constexpr (requires { p_ref.expected_pass_rate; }) {
+        p_ref.expected_pass_rate = expected_pass_rate;
+      } else if (expected_pass_rate > 0) {
+        THROW("expected_pass_rate requires fork expected_pass_rate support");
+      }
+    };
+    set_expected_pass_rate(params);
+  }
+
   // Extract build-algo-specific parameters
   nlohmann::json ivf_pq_build_conf  = collect_conf_with_prefix(conf, "ivf_pq_build_");
   nlohmann::json ivf_pq_search_conf = collect_conf_with_prefix(conf, "ivf_pq_search_");

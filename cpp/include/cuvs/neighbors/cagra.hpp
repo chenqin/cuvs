@@ -592,9 +592,12 @@ struct search_params : cuvs::neighbors::search_params {
    *   - A scan returns exactly `min_k` rows for each query, or all rows that pass if there are
    *     fewer. They are the nearest ones, except that a scan of many rows can miss a few of those
    *     that are farthest from the query: it learns from a sample how far away the last one is.
-   *   - The estimate needs the fraction of the rows that pass the filter. It is 1 -
-   *     `filtering_rate` if that is given, and `index::expected_pass_rate()` otherwise. Without
-   *     either, the search counts the rows first, if its walks would take much longer than that.
+   *     Its distances come from the norms and the products of rows and queries, in 32-bit floats.
+   *     So the L2Expanded distance of a row very near the query is less exact than that of a walk.
+   *   - The estimate needs the fraction of the rows that pass the filter. A given `filtering_rate`
+   *     tells it. Otherwise the search counts the rows that pass, except when its walks take hardly
+   *     longer than the count. To tell, it expects that `index::expected_pass_rate()` of the rows
+   *     pass or, if the index has none, all of them.
    *   - A search always walks with `algo` = MULTI_CTA, with a `search_width` above 1, with a given
    *     `max_iterations`, with `query_bitsets` or `traversal` codes, on compressed rows, and with a
    *     metric other than L2Expanded, InnerProduct and CosineExpanded.
@@ -870,6 +873,33 @@ struct index_params : cuvs::neighbors::index_params {
   bool attach_dataset_on_build = true;
 
   /**
+   * The fraction of the rows that the filters of later searches are expected to pass, in (0, 1], or
+   * 0 (default) if it is not given.
+   *
+   * Set it for an index that serves candidate generation with filters (`search_params::min_k`). The
+   * graph degree with which these searches have the most throughput depends on how many rows pass
+   * the filter. With this fraction, `build` and `merge` choose the degrees that still have their
+   * default values, for the throughput of min_k searches whose filters pass about that fraction:
+   *
+   *  - `graph_degree`, if it is 64, becomes 32 for a fraction of at least 0.03, and 48 for one of
+   *    at least 0.01. Below that it stays at 64. `index::graph_degree()` tells the result.
+   *  - `intermediate_graph_degree`, if it is 128, becomes twice the chosen graph degree. If you set
+   *    another `graph_degree`, it stays at 128.
+   *
+   * Other values stay as given. For a graph degree of 64, leave this field at 0 and call
+   * `index::update_expected_pass_rate` after the build.
+   *
+   * The index remembers the fraction, see `index::expected_pass_rate()`. It supports all other
+   * searches too, but its degree is not chosen for them.
+   *
+   * @code{.cpp}
+   *   index_params.expected_pass_rate = 0.05f;  // the filters pass about 5% of the rows
+   *   auto index = cagra::build(res, index_params, dataset->view());
+   * @endcode
+   */
+  float expected_pass_rate = 0.0f;
+
+  /**
    * @brief Select the graph build algorithm and its parameters for a dataset.
    *
    * This is the main CAGRA build heuristic: it chooses between NN-descent and IVF-PQ based on the
@@ -1039,6 +1069,16 @@ struct CUVS_EXPORT index : cuvs::neighbors::index {
                                  : static_cast<IdxT>(graph_view_.extent(0));
   }
 
+  /**
+   * The fraction of the rows that the filters of searches are expected to pass.
+   *
+   * It is 0 if it is not given. See `index_params::expected_pass_rate`.
+   */
+  [[nodiscard]] constexpr inline auto expected_pass_rate() const noexcept -> float
+  {
+    return expected_pass_rate_;
+  }
+
   /** Non-owning dataset binding stored by the index. */
   [[nodiscard]] inline auto dataset() const noexcept -> DatasetViewT const& { return dataset_; }
 
@@ -1177,7 +1217,8 @@ struct CUVS_EXPORT index : cuvs::neighbors::index {
       mapping_fd_(std::move(other.mapping_fd_)),
       n_rows_(other.n_rows_),
       dim_(other.dim_),
-      graph_degree_(other.graph_degree_)
+      graph_degree_(other.graph_degree_),
+      expected_pass_rate_(other.expected_pass_rate_)
   {
     if constexpr (is_device_dataset_view_v<DatasetViewT>) {
       if (metric() == cuvs::distance::DistanceType::CosineExpanded) {
@@ -1233,6 +1274,22 @@ struct CUVS_EXPORT index : cuvs::neighbors::index {
                knn_graph.size(),
                raft::resource::get_cuda_stream(res));
     graph_view_ = graph_.view();
+  }
+
+  /**
+   * Change the fraction of the rows that the filters of searches are expected to pass.
+   *
+   * The graph stays as it is. Its degree was chosen when the index was built.
+   *
+   * @param[in] rate the fraction, in (0, 1], or 0 if it is not given
+   */
+  void update_expected_pass_rate(float rate)
+  {
+    RAFT_EXPECTS(rate >= 0.0f && rate <= 1.0f,
+                 "expected_pass_rate must be above 0 and at most 1, or 0 if it is not given, but "
+                 "it is %f",
+                 rate);
+    expected_pass_rate_ = rate;
   }
 
   /**
@@ -1427,9 +1484,10 @@ struct CUVS_EXPORT index : cuvs::neighbors::index {
   std::optional<cuvs::util::file_descriptor> mapping_fd_;
 
   CUVS_EXPORT void compute_dataset_norms_(raft::resources const& res);
-  size_t n_rows_       = 0;
-  size_t dim_          = 0;
-  size_t graph_degree_ = 0;
+  size_t n_rows_            = 0;
+  size_t dim_               = 0;
+  size_t graph_degree_      = 0;
+  float expected_pass_rate_ = 0.0f;
 };
 
 /** CAGRA index with the usual padded device dataset view (graph build output type). */
@@ -3990,11 +4048,16 @@ struct merge_params {
  * split and `lower_fanout` at every later split. Fanouts from 1 through 32, leader fractions in
  * (0, 1], leader caps through 8192, leaf sizes from 1 through 256, and leaf degrees from 1
  * through 8 are supported. The configured spill width times `leaf_degree` must not exceed 255.
- * `index_params::graph_degree` is the final output degree.
+ * `index_params::graph_degree` is the final output degree, unless an expected pass rate chooses
+ * another one (see below).
  *
  * Fastener copies the input datasets into `merged_dataset` and never mutates the input indices.
  * The caller owns `merged_dataset` and must keep it alive for the lifetime of the returned index,
  * which holds only a view of it.
+ *
+ * With an `expected_pass_rate` in `params`, the degrees are chosen as in `build`. Without one, the
+ * rate of the input indices counts as given if it is the same for all of them. The returned index
+ * keeps the rate.
  *
  * @note This API only supports physical merge (`merge_strategy = MERGE_STRATEGY_PHYSICAL`).
  * All input indices must use the same dataset layout (device padded or device standard), and must
@@ -5274,6 +5337,7 @@ auto convert_standard_to_padded_index(
   if (standard_idx.source_indices().has_value()) {
     out.update_source_indices(res, standard_idx.source_indices().value());
   }
+  out.update_expected_pass_rate(standard_idx.expected_pass_rate());
   return out;
 }
 

@@ -147,6 +147,10 @@ auto to_graph_only_index(const raft::resources& res, HostIndexT& host_index)
   } else {
     index.update_graph(res, host_index.graph());
   }
+  if constexpr (requires { host_index.expected_pass_rate(); }) {
+    // save() writes this index, and its file keeps the rate.
+    index.update_expected_pass_rate(host_index.expected_pass_rate());
+  }
   return index;
 }
 

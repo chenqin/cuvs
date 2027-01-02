@@ -20,6 +20,7 @@
 #include <raft/util/cuda_dev_essentials.cuh>
 
 #include "../../core/omp_wrapper.hpp"
+#include "../detail/cagra/cagra_helpers.hpp"
 #include <cuvs/distance/distance.hpp>
 #include <cuvs/neighbors/cagra.hpp>
 #include <cuvs/neighbors/common.hpp>
@@ -100,6 +101,12 @@ void build(const raft::resources& clique,
            const cuvs::neighbors::index_params* index_params,
            raft::host_matrix_view<const T, int64_t, row_major> index_dataset)
 {
+  // Checked here because an exception must not leave the OpenMP regions below.
+  if constexpr (std::is_same<AnnIndexType, cagra::device_padded_index<T, IdxT>>::value ||
+                std::is_same<AnnIndexType, cagra::device_standard_index<T, IdxT>>::value) {
+    cagra::detail::expect_valid_pass_rate(*static_cast<const cagra::index_params*>(index_params));
+  }
+
   if (index.mode_ == REPLICATED) {
     int64_t n_rows = index_dataset.extent(0);
     RAFT_LOG_DEBUG("REPLICATED BUILD: %d*%drows", index.num_ranks_, n_rows);

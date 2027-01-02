@@ -334,6 +334,75 @@ def test_cagra_min_k(
         cagra.search(search_params, index, device_ndarray(queries), min_k - 1)
 
 
+@pytest.mark.parametrize("build_algo", ["ivf_pq", "nn_descent"])
+def test_cagra_expected_pass_rate(
+    build_algo, tmp_path, n_rows=10000, n_cols=10, n_queries=100, pass_rate=0.2
+):
+    dataset = generate_data((n_rows, n_cols), np.float32)
+    build_params = cagra.IndexParams(
+        build_algo=build_algo, expected_pass_rate=pass_rate
+    )
+    assert np.isclose(build_params.expected_pass_rate, pass_rate)
+    index = cagra.build(build_params, device_ndarray(dataset))
+    assert np.isclose(index.expected_pass_rate, pass_rate)
+
+    # The file keeps the rate, and the dataset before it is read as usual
+    filename = str(tmp_path / "index.bin")
+    cagra.save(filename, index)
+    loaded = cagra.Index()
+    cagra.load(loaded, filename, out_dataset=cagra.Dataset())
+    assert np.isclose(loaded.expected_pass_rate, pass_rate)
+    assert loaded.graph_degree == index.graph_degree
+
+    # A search with min_k and a filter that passes about the expected rate
+    min_k, k = 200, 300
+    mask = np.random.random_sample(n_rows) < pass_rate
+    _, neighbors = cagra.search(
+        cagra.SearchParams(filter_expansion="passing_two_hop", min_k=min_k),
+        loaded,
+        device_ndarray(generate_data((n_queries, n_cols), np.float32)),
+        k,
+        filter=filters.from_bitset(device_ndarray(pack_bitset(mask))),
+    )
+    for row in neighbors.copy_to_host():
+        found = row[row < n_rows]
+        assert len(found) >= min_k
+        assert len(np.unique(found)) == len(found)
+        assert np.all(mask[found])
+
+
+def test_cagra_expected_pass_rate_degrees(n_rows=1000, n_cols=10):
+    dataset = device_ndarray(generate_data((n_rows, n_cols), np.float32))
+
+    def build(**params):
+        build_params = cagra.IndexParams(build_algo="nn_descent", **params)
+        return cagra.build(build_params, dataset)
+
+    # Without a rate, the degree is the default
+    assert cagra.IndexParams().expected_pass_rate == 0
+    index = build()
+    assert index.expected_pass_rate == 0
+    assert index.graph_degree == 64
+
+    # The rate chooses the degree. A filter that passes every row and one
+    # that passes hardly any do not need the same
+    assert (
+        build(expected_pass_rate=1.0).graph_degree
+        != build(expected_pass_rate=0.0001).graph_degree
+    )
+
+    # A given degree is kept, and so is the rate
+    index = build(
+        graph_degree=20, intermediate_graph_degree=40, expected_pass_rate=0.5
+    )
+    assert index.graph_degree == 20
+    assert index.expected_pass_rate == 0.5
+
+    for not_a_rate in [-0.1, 1.1, float("nan")]:
+        with pytest.raises(Exception, match="expected_pass_rate"):
+            build(expected_pass_rate=not_a_rate)
+
+
 @pytest.mark.parametrize(
     "filter_expansion, filtering_rate",
     [("score_all", 0.5), ("passing_two_hop", None)],

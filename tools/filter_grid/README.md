@@ -115,8 +115,11 @@ With `min_k` a search returns at least that many rows near a query, in no order,
 ```json
 [
   {"label": "warmup", "algo": "multi_cta", "filter_expansion": "passing_two_hop", "min_k": 10000},
-  {"algo": "multi_cta", "filter_expansion": "passing_two_hop", "min_k": 10000}
+  {"algo": "multi_cta", "filter_expansion": "passing_two_hop", "min_k": 10000},
+  {"algo": "auto", "filter_expansion": "passing_two_hop", "min_k": 10000}
 ]
 ```
+
+`multi_cta` always walks over the graph. `auto` takes the way that the search estimates to be faster, walks or a scan of all rows that pass the filter.
 
 `items_per_second` counts queries: `k` times as many rows are returned per second. `Recall` is the share of the `k` nearest rows among them, and is only reported when the ground truth has at least `k` columns. `itopk` has no part in these searches.

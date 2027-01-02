@@ -10,6 +10,7 @@
 #include "detail/ann_utils.cuh"
 #include "detail/cagra/add_nodes.cuh"
 #include "detail/cagra/cagra_build.cuh"
+#include "detail/cagra/cagra_helpers.hpp"
 #include "detail/cagra/cagra_merge.cuh"
 #include "detail/cagra/cagra_search.cuh"
 #include "detail/cagra/filter_expansion_choice.cuh"
@@ -296,6 +297,9 @@ void optimize(
  *
  * Host-backed indexes cannot be searched; call the type-changing `update_dataset` with a
  * device-padded dataset to get a search-ready device index.
+ *
+ * With `index_params.expected_pass_rate` the library chooses the degrees that still have their
+ * default values, and the index remembers the rate.
  */
 template <typename DatasetViewT>
   requires(!cuvs::neighbors::is_empty_dataset_view_v<DatasetViewT> &&
@@ -307,6 +311,15 @@ auto build(raft::resources const& res, const index_params& params, DatasetViewT 
   using index_type = cuvs::neighbors::cagra::cagra_index_t<DatasetViewT>;
   using T          = typename index_type::value_type;
   using IdxT       = uint32_t;
+
+  if (params.expected_pass_rate != 0.0f) {
+    // Below, every kind of dataset and every graph build algorithm takes plain degrees.
+    auto params_copy               = detail::with_degrees_for_pass_rate(params);
+    params_copy.expected_pass_rate = 0.0f;
+    auto idx = cuvs::neighbors::cagra::build<DatasetViewT>(res, params_copy, dataset);
+    idx.update_expected_pass_rate(params.expected_pass_rate);
+    return idx;
+  }
 
   // Dense paths build the graph and optionally attach the input dataset view. Host indexes remain
   // non-searchable until the type-changing update_dataset(...) supplies a device-padded dataset.
@@ -677,8 +690,22 @@ auto merge(raft::resources const& handle,
            const cuvs::neighbors::filtering::base_filter& row_filter)
   -> cuvs::neighbors::cagra::index<T, IdxT, DatasetViewT>
 {
-  return cagra::detail::merge<T, IdxT, DatasetViewT>(
-    handle, params, indices, merged_dataset, merge_params, row_filter);
+  auto merged_params = params;
+  if (params.expected_pass_rate == 0.0f && !indices.empty() && indices.front() != nullptr) {
+    // The searches of the merged index are those of its parts. So a rate that all parts have counts
+    // as given, and the merged index gets the degree that the parts got for it.
+    float const first = indices.front()->expected_pass_rate();
+    bool const common = std::all_of(indices.begin(), indices.end(), [first](auto const* index) {
+      return index != nullptr && index->expected_pass_rate() == first;
+    });
+    if (common) { merged_params.expected_pass_rate = first; }
+  }
+  merged_params = detail::with_degrees_for_pass_rate(merged_params);
+
+  auto merged = cagra::detail::merge<T, IdxT, DatasetViewT>(
+    handle, merged_params, indices, merged_dataset, merge_params, row_filter);
+  merged.update_expected_pass_rate(merged_params.expected_pass_rate);
+  return merged;
 }
 
 template <typename T, typename IdxT = uint32_t, typename OutputIdxT = uint32_t>

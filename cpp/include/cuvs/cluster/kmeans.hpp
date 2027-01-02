@@ -1,6 +1,8 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+ * Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
  */
 #pragma once
 #include <cuvs/distance/distance.hpp>
@@ -44,10 +46,11 @@ struct base_params {
  * is 32 (CAGRA's default is 64), which keeps the centroid quality while making the search faster.
  *
  * The following `index_params` fields are always overridden, since the feature relies on them:
- * `metric` is set to L2Expanded, `attach_dataset_on_build` to true, and `graph_degree` and
- * `intermediate_graph_degree` are clamped to `n_clusters - 1` (an NN-descent `graph_degree` is
- * aligned with the clamped `intermediate_graph_degree`). ACE graph build params (`ace_params`) are
- * not supported for the centroid index: they log a warning and brute force is used.
+ * `metric` is set to L2Expanded, `attach_dataset_on_build` to true, `expected_pass_rate` to 0, and
+ * `graph_degree` and `intermediate_graph_degree` are clamped to `n_clusters - 1` (an NN-descent
+ * `graph_degree` is aligned with the clamped `intermediate_graph_degree`). ACE graph build params
+ * (`ace_params`) are not supported for the centroid index: they log a warning and brute force is
+ * used.
  */
 struct ann_assignment_params {
   /** CAGRA index (build) parameters of the centroid index. */

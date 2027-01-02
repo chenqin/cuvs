@@ -83,6 +83,7 @@ cdef extern from "cuvs/neighbors/cagra.h" nogil:
         void* graph_build_params
         double variable_graph_degree_fraction
         bool guarantee_connectivity
+        float expected_pass_rate
 
     ctypedef cuvsCagraIndexParams* cuvsCagraIndexParams_t
 
@@ -174,6 +175,8 @@ cdef extern from "cuvs/neighbors/cagra.h" nogil:
     cuvsError_t cuvsCagraIndexGetSize(cuvsCagraIndex_t index, int64_t* size)
     cuvsError_t cuvsCagraIndexGetGraphDegree(cuvsCagraIndex_t index,
                                              int64_t* degree)
+    cuvsError_t cuvsCagraIndexGetExpectedPassRate(cuvsCagraIndex_t index,
+                                                  float* rate)
     cuvsError_t cuvsCagraIndexGetGraph(cuvsCagraIndex_t index,
                                        DLManagedTensor * graph)
     cuvsError_t cuvsCagraIndexGetDataset(cuvsCagraIndex_t index,

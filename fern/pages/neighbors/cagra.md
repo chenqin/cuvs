@@ -1223,7 +1223,7 @@ The example `examples/cpp/src/cagra_batched_dispatch_example.cu` serves searches
 
 ### Candidate generation with `min_k`
 
-A retrieval stage that passes hundreds to a million candidates per query to a later ranking model needs neither their order nor exactly the nearest ones. With `min_k` above `0`, a `MULTI_CTA` search generates such candidates without selecting anything: a query returns at least `min_k` rows near it, in any order. It works without a filter and with `PASSING_TWO_HOP`, in C++, C, and Python.
+A retrieval stage that passes hundreds to a million candidates per query to a later ranking model needs neither their order nor exactly the nearest ones. With `min_k` above `0`, a search with `algo` `AUTO` or `MULTI_CTA` generates such candidates without selecting anything: a query returns at least `min_k` rows near it, in any order. It works without a filter and with `PASSING_TWO_HOP`, in C++, C, and Python.
 
 Without `min_k`, each thread block of a search is a walk over the graph that returns the 32 nearest rows it has seen, and rows that it has scored besides those are lost. Large results then need many walks with many steps each. With `min_k`:
 
@@ -1262,11 +1262,41 @@ The walks are the fastest way when `min_k` is a small part of the rows that pass
 
 With `algo` = `AUTO`, the search estimates the time of both on its GPU and takes the faster one:
 
-- A scan returns exactly `min_k` rows for each query, or all rows that pass if there are fewer. They are the nearest ones, except that a scan of many rows can miss a few of those that are farthest from the query: it learns from a sample how far away the last one is.
-- The estimate needs the fraction of the rows that pass the filter. It is `1 - filtering_rate` if that is given, and the `expected_pass_rate` of the index otherwise. Without either, the search counts the rows first, if its walks would take much longer than that.
+- A scan returns exactly `min_k` rows for each query, or all rows that pass if there are fewer. They are the nearest ones, except that a scan of many rows can miss a few of those that are farthest from the query: it learns from a sample how far away the last one is. Its distances come from the norms and the products of rows and queries, in 32-bit floats. So the `L2Expanded` distance of a row very near the query is less exact than that of a walk.
+- The estimate needs the fraction of the rows that pass the filter. A given `filtering_rate` tells it. Otherwise the search counts the rows that pass, except when its walks take hardly longer than the count. To tell, it expects that the [`expected_pass_rate`](#graph-degree-for-an-expected-pass-rate) of the index passes or, if the index has none, every row.
 - A search always walks with `algo` = `MULTI_CTA`, with a `search_width` above `1`, with a given `max_iterations`, with `query_bitsets` or `traversal` codes, on compressed rows, and with a metric other than `L2Expanded`, `InnerProduct` and `CosineExpanded`.
 
 Any other search fails when `min_k` is not `0`: with `SCORE_ALL` and a filter, with another `algo` or with `persistent`, with `select_topk = false`, and multi-partition, multi-GPU, tiered-index and composite-index search, dynamic batching, and the searches of an iterative index build and of k-means (`use_ann_for_assignment`).
+
+### Graph degree for an expected pass rate
+
+The graph degree that serves candidate generation with a filter best depends on how many rows pass the filter. When you build the index, state the fraction of the rows that you expect the filters to pass, and the library picks the graph degree for it:
+
+```cpp
+cagra::index_params index_params;
+index_params.expected_pass_rate = 0.05f;  // the filters pass about 5% of the rows
+auto index = cagra::build(res, index_params, dataset);
+
+index.graph_degree();        // the degree that the library picked
+index.expected_pass_rate();  // 0.05
+```
+
+`expected_pass_rate` is in `(0, 1]`, and has the same name in C and in Python. The default, `0`, means that it is not given: every degree is then used as it is.
+
+| Expected pass rate | `graph_degree` | `intermediate_graph_degree` |
+| --- | --- | --- |
+| from `0.03` | `32` | `64` |
+| from `0.01` to below `0.03` | `48` | `96` |
+| below `0.01` | `64` | `128` |
+
+A walk on a graph with a smaller degree reads and scores fewer neighbors for each row that it returns, so the search takes less time and the graph less memory. The rows that it returns are farther from the query, the more so the fewer rows pass the filter. Measured on one GPU with 5 million rows of 256 dimensions, filters that pass 4% and 10% of them, and `min_k` of 1,000 and 10,000, searches took 10% to 30% less time with degree 32 than with 48, and 13% to 34% less than with 64. The order of the degrees was the same for every `min_k` from 1,000 to 100,000.
+
+- The library picks only the degrees that still have their default values. A `graph_degree` of `64` becomes the degree for the pass rate, and an `intermediate_graph_degree` of `128` becomes twice that degree.
+- Degrees that you give are kept. If you give `graph_degree`, an `intermediate_graph_degree` of `128` is kept as well.
+- A `64` or `128` that you give cannot be told from the default, and is replaced too. To build with exactly these degrees, leave `expected_pass_rate` at `0`. In C++, `index.update_expected_pass_rate` can store the pass rate after the build.
+- The index keeps the pass rate when you attach a dataset, when you extend it, and in its file. A file without a pass rate loads with `0`.
+- A merge picks the degrees in the same way, and the merged index keeps the pass rate. If the index parameters of the merge give no pass rate, the one of the input indexes counts as given, if it is the same for all of them.
+- The index supports every other filter and search too, but its degree is not picked for them.
 
 ### Bitset filters from postings lists
 
@@ -1295,7 +1325,7 @@ For searches whose filters pass a small part of the rows, and whose passing rows
 Building:
 
 - Build from FP16 rows: the distance computations read half the memory that FP32 rows need.
-- `graph_degree = 32` and `intermediate_graph_degree = 64` are a good start for `PASSING_TWO_HOP`: about 1,000 rows are then within two hops of each row. A filter that passes fewer than about one row in `graph_degree * graph_degree` leaves the search at its initial random seed nodes.
+- `graph_degree = 32` and `intermediate_graph_degree = 64` are a good start for `PASSING_TWO_HOP`: about 1,000 rows are then within two hops of each row. A filter that passes fewer than about one row in `graph_degree * graph_degree` leaves the search at its initial random seed nodes. For candidate generation with `min_k`, the library can pick both degrees: see [Graph degree for an expected pass rate](#graph-degree-for-an-expected-pass-rate).
 - Memory per row on the device: the FP16 rows take 2 bytes a padded dimension; the graph takes 4 bytes a neighbor (128 bytes at degree 32).
 - Search with queries whose row stride equals the dimension (a pitch view of padded rows works). With any other stride the search runs one launch per query.
 
@@ -1363,6 +1393,7 @@ If `search_params::filtering_rate` is negative, CAGRA uses `udf_filter::filterin
 | `graph_build_params` | `std::monostate` | Parameters for the initial graph builder. The default lets NVIDIA cuVS choose a heuristic; explicit options include IVF-PQ, NN-Descent, ACE, and iterative-search graph build parameters. |
 | `guarantee_connectivity` | `False` | Uses a degree-constrained minimum spanning tree to guarantee the initial kNN graph is connected. This can improve recall on some datasets. |
 | `attach_dataset_on_build` | `True` | Keeps the dataset attached to the index after build. Set to `False` when serializing or converting to another graph format right after build. |
+| `expected_pass_rate` | `0` | Fraction of the rows that the filters of later searches are expected to pass, in `(0, 1]`. With it, the library picks the values of `graph_degree` and `intermediate_graph_degree` that are at their defaults. `0` means that it is not given. C++, C, and Python; the Rust, Go and Java bindings use `0`. See [Graph degree for an expected pass rate](#graph-degree-for-an-expected-pass-rate). |
 
 ### Merge parameters
 

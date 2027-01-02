@@ -18,8 +18,8 @@
 
 namespace cuvs::neighbors::cagra::detail::min_k_scan {
 
-/** Without an expected number of rows that pass the filter, a search counts them if the walks are
- * estimated to take at least this time in microseconds. */
+/** A search whose filtering rate is not given counts the rows that pass the filter if its walks are
+ * estimated to take at least this time in microseconds, or if it expects to scan. */
 inline constexpr double kCountFromUs = 250;
 
 /** A scan of several tiles takes the limit of a query from a sample. With fewer rows than this for

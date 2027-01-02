@@ -7,11 +7,13 @@
 
 #include "../cagra_padded_build_helpers.cuh"
 
+#include "../../../src/neighbors/detail/cagra/cagra_helpers.hpp"
 #include "../../../src/neighbors/detail/cagra/filter_expansion_choice.cuh"
 #include "../../../src/neighbors/detail/cagra/jit_lto_kernels/cagra_filter_payload.cuh"
 #include "../../../src/neighbors/detail/cagra/jit_lto_kernels/search_multi_cta_planner.hpp"
 #include "../../../src/neighbors/detail/cagra/min_k_choice.hpp"
 #include "../../../src/neighbors/detail/cagra/min_k_scan.hpp"
+#include "../../../src/neighbors/detail/cagra/pass_rate_degree.hpp"
 #include "../../../src/neighbors/detail/cagra/search_multi_cta_min_k.hpp"
 #include "../../../src/neighbors/detail/cagra/search_multi_cta_min_k_device.hpp"
 #include "../../../src/neighbors/detail/cagra/search_multi_cta_small_launch.hpp"
@@ -42,11 +44,14 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
 #include <set>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -3067,6 +3072,382 @@ TEST(CagraMinKPlan, RowsThatShareBits)
   }
 }
 
+// The graph degree that index_params::expected_pass_rate stands for: the more rows pass the
+// filters, the fewer neighbors a row needs.
+TEST(CagraPassRateDegree, NeverLargerForAHigherRate)
+{
+  using cuvs::neighbors::cagra::detail::graph_degree_for_pass_rate;
+  static_assert(graph_degree_for_pass_rate(1.0f) <= graph_degree_for_pass_rate(0.0001f));
+  std::uint32_t last = 64;
+  for (int i = 1; i <= 10000; i++) {
+    const float rate  = static_cast<float>(i) / 10000;
+    const auto degree = graph_degree_for_pass_rate(rate);
+    ASSERT_EQ(degree % 8, 0u) << "rate " << rate;
+    ASSERT_GE(degree, 16u) << "rate " << rate;
+    ASSERT_LE(degree, last) << "rate " << rate;
+    last = degree;
+  }
+}
+
+// A build with NN-Descent gets the chosen degrees and keeps the other settings of the caller.
+TEST(CagraPassRateDegree, KeepsSettingsOfNNDescent)
+{
+  using nn_descent_params = cagra::graph_build_params::nn_descent_params;
+  const auto settings_for = [](float pass_rate, size_t degree) {
+    cagra::index_params params;
+    params.expected_pass_rate = pass_rate;
+    nn_descent_params settings(degree);
+    settings.max_iterations   = 7;
+    params.graph_build_params = settings;
+    const auto chosen         = detail::with_degrees_for_pass_rate(params);
+    const auto kept           = std::get<nn_descent_params>(chosen.graph_build_params);
+    EXPECT_EQ(kept.max_iterations, 7u);
+    return std::pair(kept.graph_degree, chosen.intermediate_graph_degree);
+  };
+  const size_t default_degree = cagra::index_params{}.intermediate_graph_degree;
+  for (float pass_rate : {0.001f, 0.02f, 0.05f, 1.0f}) {
+    const auto [degree, intermediate_degree] = settings_for(pass_rate, default_degree);
+    EXPECT_EQ(intermediate_degree, 2 * detail::graph_degree_for_pass_rate(pass_rate));
+    EXPECT_EQ(degree, intermediate_degree) << "rate " << pass_rate;
+  }
+  // Settings for another degree than that of the index, which the build reports, stay as they are.
+  EXPECT_EQ(settings_for(0.05f, 100).first, 100u);
+  EXPECT_EQ(settings_for(0.0f, default_degree).first, default_degree);
+}
+
+// index_params::expected_pass_rate: the degrees that the library chooses for it, and the index that
+// remembers it. The rows are random.
+class CagraPassRateTest : public ::testing::Test {
+ protected:
+  using index_type   = cagra::device_padded_index<float, uint32_t>;
+  using dataset_type = cuvs::neighbors::device_padded_dataset<float, int64_t>;
+
+  static constexpr int64_t num_rows = 3000;
+  static constexpr int64_t n_dim    = 16;
+  static constexpr float rate       = 0.1f;
+
+  void SetUp() override
+  {
+    std::mt19937 gen(4321);
+    std::uniform_real_distribution<float> uniform(-1.0f, 1.0f);
+    host_rows.resize(num_rows * n_dim);
+    for (auto& x : host_rows) {
+      x = uniform(gen);
+    }
+    dataset.emplace(raft::make_device_matrix<float, int64_t>(res, num_rows, n_dim));
+    raft::copy(dataset->data_handle(),
+               host_rows.data(),
+               host_rows.size(),
+               raft::resource::get_cuda_stream(res));
+    raft::resource::sync_stream(res);
+    file = std::filesystem::temp_directory_path() /
+           ("cuvs_pass_rate_" + std::to_string(std::random_device{}()));
+  }
+
+  void TearDown() override
+  {
+    dataset.reset();
+    raft::resource::sync_stream(res);
+    std::error_code ignored;
+    std::filesystem::remove(file, ignored);
+  }
+
+  // `count` rows from row `first` on. Rows of 16 floats need no padding.
+  auto rows(int64_t first = 0, int64_t count = num_rows) const
+  {
+    return cuvs::neighbors::make_device_padded_dataset_view(
+      res,
+      raft::make_device_matrix_view<const float, int64_t>(
+        dataset->data_handle() + first * n_dim, count, n_dim));
+  }
+
+  static cagra::index_params params_for(float pass_rate)
+  {
+    cagra::index_params params;
+    params.expected_pass_rate = pass_rate;
+    return params;
+  }
+
+  // The memory that a build needs depends on both degrees, so it shows the intermediate one too.
+  auto memory_usage(cagra::index_params const& params) const
+  {
+    return cagra::helpers::cagra_build_mem_usage(
+      res, raft::matrix_extent<int64_t>(num_rows, n_dim), CUDA_R_32F, params);
+  }
+
+  std::string serialized(index_type const& idx, bool include_dataset) const
+  {
+    std::ostringstream os;
+    cagra::serialize(res, os, idx, include_dataset);
+    return os.str();
+  }
+
+  // Expects the call to fail with a message that names the parameter.
+  template <typename Call>
+  static void expect_rejected(Call call, std::string const& what)
+  {
+    try {
+      call();
+      ADD_FAILURE() << what << " was not rejected";
+    } catch (raft::exception const& e) {
+      EXPECT_NE(std::string(e.what()).find("expected_pass_rate"), std::string::npos)
+        << what << " failed with another error: " << e.what();
+    }
+  }
+
+  raft::resources res;
+  std::vector<float> host_rows;
+  std::optional<raft::device_matrix<float, int64_t>> dataset;
+  std::filesystem::path file;
+};
+
+TEST_F(CagraPassRateTest, ChoosesDefaultDegrees)
+{
+  const auto without = cagra::build(res, cagra::index_params{}, rows());
+  EXPECT_EQ(without.graph_degree(), cagra::index_params{}.graph_degree);
+  EXPECT_EQ(without.expected_pass_rate(), 0.0f);
+  for (float pass_rate : {0.001f, 0.02f, 0.05f, 0.1f, 1.0f}) {
+    SCOPED_TRACE("rate " + std::to_string(pass_rate));
+    cagra::index_params expected;
+    expected.graph_degree              = detail::graph_degree_for_pass_rate(pass_rate);
+    expected.intermediate_graph_degree = 2 * expected.graph_degree;
+    const auto idx                     = cagra::build(res, params_for(pass_rate), rows());
+    EXPECT_EQ(idx.graph_degree(), expected.graph_degree);
+    EXPECT_EQ(idx.expected_pass_rate(), pass_rate);
+    EXPECT_EQ(memory_usage(params_for(pass_rate)), memory_usage(expected));
+  }
+}
+
+TEST_F(CagraPassRateTest, KeepsGivenDegrees)
+{
+  // With a given graph degree, also the default intermediate degree stays.
+  for (size_t intermediate_degree : {128, 160}) {
+    cagra::index_params expected;
+    expected.graph_degree              = 96;
+    expected.intermediate_graph_degree = intermediate_degree;
+    auto params                        = expected;
+    params.expected_pass_rate          = rate;
+    const auto idx                     = cagra::build(res, params, rows());
+    EXPECT_EQ(idx.graph_degree(), 96u);
+    EXPECT_EQ(idx.expected_pass_rate(), rate);
+    EXPECT_EQ(memory_usage(params), memory_usage(expected));
+  }
+  // With a given intermediate degree, the graph degree is chosen.
+  cagra::index_params expected;
+  expected.graph_degree              = detail::graph_degree_for_pass_rate(rate);
+  expected.intermediate_graph_degree = 160;
+  auto params                        = params_for(rate);
+  params.intermediate_graph_degree   = 160;
+  EXPECT_EQ(cagra::build(res, params, rows()).graph_degree(), expected.graph_degree);
+  EXPECT_EQ(memory_usage(params), memory_usage(expected));
+}
+
+TEST_F(CagraPassRateTest, RejectsRatesOutsideZeroToOne)
+{
+  auto idx = cagra::build(res, cagra::index_params{}, rows());
+  std::vector<index_type*> parts{&idx};
+  for (float pass_rate : {-0.1f,
+                          1.1f,
+                          std::numeric_limits<float>::infinity(),
+                          std::numeric_limits<float>::quiet_NaN()}) {
+    SCOPED_TRACE("rate " + std::to_string(pass_rate));
+    const auto params = params_for(pass_rate);
+    expect_rejected([&] { cagra::build(res, params, rows()); }, "build");
+    expect_rejected([&] { cagra::merge(res, params, parts, rows()); }, "merge");
+    expect_rejected([&] { memory_usage(params); }, "the memory estimate");
+    expect_rejected([&] { idx.update_expected_pass_rate(pass_rate); }, "an update of the index");
+    EXPECT_EQ(idx.expected_pass_rate(), 0.0f);
+  }
+}
+
+// From no dataset to one, from rows on the host to rows on the device, and from one layout of the
+// rows to another.
+TEST_F(CagraPassRateTest, KeptWithAnotherDataset)
+{
+  auto params                    = params_for(rate);
+  params.attach_dataset_on_build = false;
+  auto idx                       = cagra::build(res, params, rows());
+  EXPECT_EQ(idx.expected_pass_rate(), rate);
+  idx = cagra::update_dataset(res, std::move(idx), rows());
+  EXPECT_EQ(idx.expected_pass_rate(), rate);
+
+  auto host_index = cagra::build(
+    res,
+    params_for(rate),
+    cuvs::neighbors::make_host_standard_dataset_view(
+      raft::make_host_matrix_view<const float, int64_t>(host_rows.data(), num_rows, n_dim)));
+  EXPECT_EQ(host_index.graph_degree(), detail::graph_degree_for_pass_rate(rate));
+  EXPECT_EQ(host_index.expected_pass_rate(), rate);
+  const auto from_host = cagra::update_dataset(res, std::move(host_index), rows());
+  EXPECT_EQ(from_host.expected_pass_rate(), rate);
+
+  const auto standard = cagra::build(
+    res,
+    params_for(rate),
+    cuvs::neighbors::make_device_standard_dataset_view(raft::make_const_mdspan(dataset->view())));
+  EXPECT_EQ(standard.expected_pass_rate(), rate);
+  const auto from_standard = cagra::convert_standard_to_padded_index(res, standard, rows());
+  EXPECT_EQ(from_standard.expected_pass_rate(), rate);
+}
+
+TEST_F(CagraPassRateTest, KeptByExtend)
+{
+  constexpr int64_t old_rows = num_rows - 100;
+  auto idx                   = cagra::build(res, params_for(rate), rows(0, old_rows));
+  cagra::extend(res, cagra::extend_params{}, rows(), old_rows, idx);
+  EXPECT_EQ(idx.size(), num_rows);
+  EXPECT_EQ(idx.graph_degree(), detail::graph_degree_for_pass_rate(rate));
+  EXPECT_EQ(idx.expected_pass_rate(), rate);
+}
+
+// A merged index has the rate of its parameters or, if these give none, the one that all of its
+// parts have. Its degree is the one for that rate.
+TEST_F(CagraPassRateTest, Merge)
+{
+  constexpr int64_t part_rows = num_rows / 2;
+  auto first                  = cagra::build(res, cagra::index_params{}, rows(0, part_rows));
+  auto second = cagra::build(res, cagra::index_params{}, rows(part_rows, part_rows));
+  std::vector<index_type*> parts{&first, &second};
+  auto merged_rows       = raft::make_device_matrix<float, int64_t>(res, num_rows, n_dim);
+  const auto merged_view = cuvs::neighbors::make_device_padded_dataset_view(
+    res, raft::make_const_mdspan(merged_rows.view()));
+
+  struct rates {
+    float first, second, given, expected;
+  };
+  for (auto algo : {cagra::merge_algo::AUTO, cagra::merge_algo::REBUILD}) {
+    for (auto const& r : {rates{0, 0, 0, 0},
+                          rates{0, 0, rate, rate},
+                          rates{rate, rate, 0, rate},
+                          rates{rate, rate, 0.05f, 0.05f},
+                          rates{rate, 0.05f, 0, 0},
+                          rates{rate, 0, 0, 0},
+                          rates{0, rate, 0, 0}}) {
+      SCOPED_TRACE("algorithm " + std::to_string(static_cast<int>(algo)) + ", rates " +
+                   std::to_string(r.first) + " and " + std::to_string(r.second) + ", given " +
+                   std::to_string(r.given));
+      first.update_expected_pass_rate(r.first);
+      second.update_expected_pass_rate(r.second);
+      cagra::merge_params merge_params;
+      merge_params.algo = algo;
+      const auto merged = cagra::merge(res, params_for(r.given), parts, merged_view, merge_params);
+      EXPECT_EQ(merged.size(), num_rows);
+      EXPECT_EQ(merged.expected_pass_rate(), r.expected);
+      EXPECT_EQ(merged.graph_degree(),
+                r.expected > 0 ? detail::graph_degree_for_pass_rate(r.expected)
+                               : cagra::index_params{}.graph_degree);
+    }
+  }
+}
+
+// The rate is the last value of a file. It sets a bit of the content map, which is one byte, and
+// changes nothing else, so a file without a rate is as long as before there were rates.
+TEST_F(CagraPassRateTest, Serialize)
+{
+  auto idx = cagra::build(res, params_for(rate), rows());
+  std::vector<uint32_t> source_indices(num_rows);
+  std::iota(source_indices.begin(), source_indices.end(), 0u);
+  for (bool with_source_indices : {false, true}) {
+    if (with_source_indices) {
+      idx.update_source_indices(
+        res, raft::make_host_vector_view<const uint32_t, int64_t>(source_indices.data(), num_rows));
+      raft::resource::sync_stream(res);
+    }
+    for (bool include_dataset : {false, true}) {
+      SCOPED_TRACE("source indices " + std::to_string(with_source_indices) + ", dataset " +
+                   std::to_string(include_dataset));
+      const auto with_rate = serialized(idx, include_dataset);
+      idx.update_expected_pass_rate(0.0f);
+      const auto without_rate = serialized(idx, include_dataset);
+      idx.update_expected_pass_rate(rate);
+      ASSERT_GT(with_rate.size(), without_rate.size());
+      int64_t changed_bytes = 0;
+      for (size_t i = 0; i < without_rate.size(); i++) {
+        changed_bytes += with_rate[i] != without_rate[i];
+      }
+      EXPECT_EQ(changed_bytes, 1);
+
+      // The file of a multi-GPU index holds several indexes one after another, so each of them has
+      // to be read to its end, also when its dataset is skipped.
+      for (bool load_dataset : {false, true}) {
+        std::istringstream is(with_rate + without_rate + with_rate);
+        for (float expected : {rate, 0.0f, rate}) {
+          std::unique_ptr<dataset_type> loaded_rows;
+          index_type loaded(res);
+          cagra::deserialize(res, is, &loaded, load_dataset ? &loaded_rows : nullptr);
+          EXPECT_EQ(loaded.expected_pass_rate(), expected);
+          EXPECT_EQ(loaded.size(), idx.size());
+          EXPECT_EQ(loaded.graph_degree(), idx.graph_degree());
+          EXPECT_EQ(loaded.source_indices().has_value(), with_source_indices);
+          EXPECT_EQ(loaded_rows != nullptr, load_dataset && include_dataset);
+        }
+        EXPECT_EQ(is.peek(), std::istringstream::traits_type::eof());
+      }
+    }
+  }
+}
+
+// A file on disk is read by other code, straight into device memory.
+TEST_F(CagraPassRateTest, SerializeToDisk)
+{
+  auto idx = cagra::build(res, cagra::index_params{}, rows());
+  for (bool include_dataset : {false, true}) {
+    for (float pass_rate : {rate, 0.0f}) {
+      SCOPED_TRACE("dataset " + std::to_string(include_dataset) + ", rate " +
+                   std::to_string(pass_rate));
+      idx.update_expected_pass_rate(pass_rate);
+      cagra::serialize(res, file.string(), idx, include_dataset);
+      EXPECT_EQ(std::filesystem::file_size(file), serialized(idx, include_dataset).size());
+      std::unique_ptr<dataset_type> loaded_rows;
+      index_type loaded(res);
+      cagra::deserialize(res, file.string(), &loaded, &loaded_rows);
+      EXPECT_EQ(loaded.expected_pass_rate(), pass_rate);
+      EXPECT_EQ(loaded.graph_degree(), idx.graph_degree());
+      EXPECT_EQ(loaded_rows != nullptr, include_dataset);
+    }
+  }
+}
+
+// A search with the filters that the index was built for: one row in ten passes.
+TEST_F(CagraPassRateTest, MinKSearchFillsEveryQuery)
+{
+  constexpr int64_t num_queries = 20;
+  constexpr int64_t min_k       = 100;
+  const auto idx                = cagra::build(res, params_for(rate), rows());
+  std::vector<uint32_t> words((num_rows + 31) / 32, 0u);
+  for (int64_t i = 0; i < num_rows; i += 10) {
+    words[i / 32] |= 1u << (i % 32);
+  }
+  auto stream = raft::resource::get_cuda_stream(res);
+  auto bits   = raft::make_device_vector<uint32_t, int64_t>(res, words.size());
+  raft::copy(bits.data_handle(), words.data(), words.size(), stream);
+
+  cagra::search_params params;
+  params.filter_expansion = cagra::filter_expansion_mode::PASSING_TWO_HOP;
+  params.min_k            = min_k;
+  auto neighbors          = raft::make_device_matrix<uint32_t, int64_t>(res, num_queries, min_k);
+  auto distances          = raft::make_device_matrix<float, int64_t>(res, num_queries, min_k);
+  cagra::search(
+    res,
+    params,
+    idx,
+    raft::make_device_matrix_view<const float, int64_t>(dataset->data_handle(), num_queries, n_dim),
+    neighbors.view(),
+    distances.view(),
+    cuvs::neighbors::filtering::bitset_filter<uint32_t, int64_t>(
+      cuvs::core::bitset_view<uint32_t, int64_t>(bits.data_handle(), num_rows)));
+  std::vector<uint32_t> found(num_queries * min_k);
+  raft::copy(found.data(), neighbors.data_handle(), found.size(), stream);
+  raft::resource::sync_stream(res);
+  for (int64_t q = 0; q < num_queries; q++) {
+    const std::set<uint32_t> unique(found.begin() + q * min_k, found.begin() + (q + 1) * min_k);
+    EXPECT_EQ(unique.size(), static_cast<size_t>(min_k)) << "query " << q;
+    for (auto row : unique) {
+      EXPECT_TRUE(row < num_rows && row % 10 == 0) << "query " << q << " returned row " << row;
+    }
+  }
+}
+
 // search_params::min_k: every query has at least min_k rows, in any order, if so many rows pass its
 // filter. The clusters overlap, so the rows that pass a filter are connected.
 class CagraMinKTest : public CagraFilterTwoHopAllSlotsTest {
@@ -3669,7 +4050,7 @@ TEST(CagraMinKScanPlan, LimitsWithManyRowsAtTheSameDistance)
 TEST(CagraMinKScanPlan, ScansForManyRowsOfManyQueries)
 {
   namespace min_k_scan = detail::min_k_scan;
-  auto scans = [](uint64_t num_queries,
+  auto scans           = [](uint64_t num_queries,
                   uint64_t min_k,
                   uint64_t num_rows,
                   uint64_t dataset_size,

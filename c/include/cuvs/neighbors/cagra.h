@@ -251,9 +251,41 @@ struct cuvsCagraIndexParams {
    * that component. Default: false.
    */
   bool guarantee_connectivity;
+
+  /**
+   * The fraction of the rows that the filters of later searches are expected to pass, in (0, 1].
+   * Default: 0, which means that it is not given.
+   *
+   * Set it for an index that serves candidate generation with filters (`min_k` of
+   * cuvsCagraSearchParams): the graph degree that serves these searches best depends on how many
+   * rows pass the filter. With a value above 0, cuvsCagraBuild and cuvsCagraMerge choose the
+   * degrees that still have the values of cuvsCagraIndexParamsCreate:
+   *
+   * - A `graph_degree` of 64 is replaced by 32 for a pass rate of at least 0.03, and by 48 for one
+   *   of at least 0.01. Below that it stays 64.
+   * - An `intermediate_graph_degree` of 128 is replaced by twice that degree. It stays 128 when
+   *   `graph_degree` has a value other than 64.
+   *
+   * Any other degree is used as it is. A 64 or 128 that the caller has set is replaced too, because
+   * it cannot be told from the default. To build with exactly these degrees, leave this field at 0.
+   *
+   * The index keeps the value, also in its file; cuvsCagraIndexGetExpectedPassRate returns it. The
+   * index supports every other filter and search too, but its degree is not chosen for them.
+   *
+   * This field takes space that was tail padding of the struct before the field existed: a
+   * cuvsCagraIndexParams that is not made by cuvsCagraIndexParamsCreate must be zeroed (for example
+   * with memset) before its fields are set, so that this field is 0 rather than an indeterminate
+   * value.
+   *
+   * See cuvs::neighbors::cagra::index_params::expected_pass_rate for the details.
+   */
+  float expected_pass_rate;
 };
 
 typedef struct cuvsCagraIndexParams* cuvsCagraIndexParams_t;
+
+/** @brief Defined when cuvsCagraIndexParams has `expected_pass_rate`. */
+#define CUVS_CAGRA_HAS_EXPECTED_PASS_RATE 1
 
 /** Algorithm used to merge physical CAGRA indices. */
 enum cuvsCagraMergeAlgo {
@@ -807,10 +839,11 @@ struct cuvsCagraSearchParams {
    * graph, or a scan of all rows that pass the filter by matrix products. A scan returns the
    * nearest rows, in a time that hardly depends on `min_k`. Of many rows, it can miss a few of
    * those that are farthest from the query. It is the faster way when many queries ask for more
-   * than a few percent of the rows that pass. The estimate needs the fraction of rows that pass: 1
-   * - `filtering_rate` if that is given, or the `expected_pass_rate` of the index. Without either,
-   * the search counts the rows first, if its walks would take much longer than that. With `algo` =
-   * MULTI_CTA, a `search_width` above 1 or a given `max_iterations` it always walks.
+   * than a few percent of the rows that pass. The estimate needs the fraction of rows that pass. A
+   * given `filtering_rate` tells it. Otherwise the search counts them, except when its walks take
+   * hardly longer than the count. To tell, it expects that the `expected_pass_rate` of the index
+   * passes or, if the index has none, every row. With `algo` = MULTI_CTA, a `search_width` above 1
+   * or a given `max_iterations` it always walks.
    *
    * Only cuvsCagraSearch supports it, with `algo` = AUTO or MULTI_CTA and, for a search with a
    * filter, with CUVS_CAGRA_FILTER_PASSING_TWO_HOP. Every other search fails when `min_k` is not 0.
@@ -976,6 +1009,22 @@ CUVS_EXPORT cuvsError_t cuvsCagraIndexGetSize(cuvsCagraIndex_t index, int64_t* s
  * @return cuvsError_t
  */
 CUVS_EXPORT cuvsError_t cuvsCagraIndexGetGraphDegree(cuvsCagraIndex_t index, int64_t* graph_degree);
+
+/**
+ * @brief Get the expected pass rate of the CAGRA index
+ *
+ * This is the `expected_pass_rate` of the cuvsCagraIndexParams that the index was built or merged
+ * with. An index that was merged without one has the rate of the input indices, if it is the same
+ * for all of them. The index keeps it when a dataset is attached, when it is extended, and in its
+ * file.
+ *
+ * @param[in] index CAGRA index
+ * @param[out] expected_pass_rate return the fraction of the rows that the filters are expected to
+ *                                pass, or 0 if it was not given
+ * @return cuvsError_t
+ */
+CUVS_EXPORT cuvsError_t cuvsCagraIndexGetExpectedPassRate(cuvsCagraIndex_t index,
+                                                          float* expected_pass_rate);
 
 /**
  * @brief Returns a view of the CAGRA dataset
@@ -1429,6 +1478,10 @@ CUVS_EXPORT cuvsError_t cuvsCagraIndexFromArgs(cuvsResources_t res,
  *      d. `kDLUInt` with `bits = 8`
  *
  * The resulting output index will have the same data type as the input indices.
+ *
+ * With an `expected_pass_rate` in `params`, the degrees are chosen as for cuvsCagraBuild. Without
+ * one, the rate of the input indices counts as given if it is the same for all of them. The merged
+ * index keeps the rate.
  *
  * Example:
  * @code{.c}

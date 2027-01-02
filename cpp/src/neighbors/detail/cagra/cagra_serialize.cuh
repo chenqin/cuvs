@@ -1,6 +1,8 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+ * Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
  */
 
 #pragma once
@@ -52,6 +54,10 @@ inline constexpr bool is_host_cagra_hnsw_serialize_index_v =
   std::is_same_v<CagraIndexT, cuvs::neighbors::cagra::host_standard_index<T, IdxT>>;
 
 constexpr int serialization_version = cuvs::neighbors::cagra::cagra_serialization_version;
+
+/** The bit of the content map of a file that ends with the expected pass rate of the index. It is
+ * the highest one, because NVIDIA cuVS takes its bits from the lowest one on. */
+constexpr uint32_t kContentHasPassRate = 0x80000000u;
 
 template <cuvs::neighbors::ann_dataset_view DatasetViewT>
 constexpr auto serialized_dataset_kind_for_view() -> cuvs::neighbors::cagra::serialized_dataset_kind
@@ -144,7 +150,10 @@ void serialize(raft::resources const& res,
   serialize_index_mdspan(res, os, index_.graph());
 
   bool has_source_indices = index_.source_indices().has_value();
-  uint32_t content_map    = 0x1u * include_dataset + 0x2u * has_source_indices;
+  // Only a given rate is written. Without one the file is the same as before there were rates.
+  bool has_pass_rate   = index_.expected_pass_rate() != 0.0f;
+  uint32_t content_map = 0x1u * include_dataset + 0x2u * has_source_indices;
+  if (has_pass_rate) { content_map |= kContentHasPassRate; }
 
   raft::serialize_scalar(res, os, content_map);
   if (include_dataset) {
@@ -165,6 +174,7 @@ void serialize(raft::resources const& res,
   }
 
   if (has_source_indices) { serialize_index_mdspan(res, os, index_.source_indices().value()); }
+  if (has_pass_rate) { raft::serialize_scalar(res, os, index_.expected_pass_rate()); }
 }
 
 template <typename T, typename IdxT, cuvs::neighbors::ann_dataset_view DatasetViewT>
@@ -656,8 +666,11 @@ void deserialize_impl(
       }
     }
 
-    if (dataset_owner) {
+    const bool has_rows = dataset_owner != nullptr;
+    if (has_rows) {
       *index_ = index_t(res, metric, dataset_owner->view(), raft::make_const_mdspan(graph.view()));
+      // The index has a view of these rows, also if one of the reads below fails.
+      *out_dataset = std::move(dataset_owner);
     } else {
       *index_ = index_t(res, metric);
       if constexpr (raft::is_device_mdspan_v<decltype(graph.view())>) {
@@ -668,7 +681,7 @@ void deserialize_impl(
     }
 
     if constexpr (raft::is_device_mdspan_v<decltype(graph.view())>) {
-      if (dataset_owner) { index_->update_graph(res, std::move(graph)); }
+      if (has_rows) { index_->update_graph(res, std::move(graph)); }
       if (content_map & 0x2u) {
         auto source_indices = raft::make_device_vector<IdxT, int64_t>(res, n_rows);
         cuvs::util::detail::deserialize_mdspan(res, input, source_indices.view());
@@ -685,7 +698,9 @@ void deserialize_impl(
       // buffers alive through this synchronization.
       raft::resource::sync_stream(res);
     }
-    if (dataset_owner) { *out_dataset = std::move(dataset_owner); }
+    if (content_map & kContentHasPassRate) {
+      index_->update_expected_pass_rate(raft::deserialize_scalar<float>(res, is));
+    }
   };
 
   if constexpr (std::is_same_v<std::remove_cvref_t<Input>, cuvs::util::kvikio_file_reader>) {

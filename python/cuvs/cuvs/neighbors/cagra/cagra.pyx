@@ -218,6 +218,24 @@ cdef class IndexParams:
         Parameters for ACE algorithm. If provided, it will be used for
         building the graph with ACE partitioning.
     refinement_rate: float, default = 1.0
+    expected_pass_rate: float, default = 0.0
+        The fraction of the rows that the filters of later searches are
+        expected to pass, in (0, 1]. 0 means that it is not given. Set it for
+        an index that serves candidate generation with filters (min_k of
+        SearchParams): the graph degree that serves these searches best
+        depends on how many rows pass the filter.
+
+        With a value above 0, the build chooses the degrees that still have
+        their default values: a graph_degree of 64 is replaced by 32 for a rate
+        of at least 0.03 and by 48 for one of at least 0.01, and an
+        intermediate_graph_degree of 128 by twice the chosen degree, unless
+        graph_degree has another value. Any other degree is used as it is. A 64
+        or 128 that is given explicitly is replaced too, because it cannot be
+        told from the default. The properties of this object keep the given
+        values; the chosen degree is the graph_degree of the index.
+
+        The index keeps the rate, also in its file. It supports every other
+        filter and search too, but its degree is not chosen for them.
 
     """
 
@@ -240,7 +258,8 @@ cdef class IndexParams:
                  ivf_pq_build_params: ivf_pq.IndexParams = None,
                  ivf_pq_search_params: ivf_pq.SearchParams = None,
                  ace_params: AceParams = None,
-                 refinement_rate: float = 1.0):
+                 refinement_rate: float = 1.0,
+                 expected_pass_rate=0.0):
         # Declare cdef variables at the top of the function
         cdef cuvsIvfPqParams_t ivf_pq_params_ptr
         cdef cuvsAceParams_t new_ace_params
@@ -261,6 +280,7 @@ cdef class IndexParams:
             raise ValueError(f"Unknown build_algo '{build_algo}'")
 
         self.params.nn_descent_niter = nn_descent_niter
+        self.params.expected_pass_rate = expected_pass_rate
 
         # Handle graph build params based on build algorithm
         if build_algo == "ace":
@@ -349,6 +369,10 @@ cdef class IndexParams:
             # For ACE and other algorithms, refinement_rate doesn't apply
             return 1.0
 
+    @property
+    def expected_pass_rate(self):
+        return self.params.expected_pass_rate
+
 
 cdef class Index:
     def __cinit__(self):
@@ -379,6 +403,16 @@ cdef class Index:
         cdef int64_t degree
         check_cuvs(cuvsCagraIndexGetGraphDegree(self.index, &degree))
         return degree
+
+    @property
+    def expected_pass_rate(self):
+        """
+        The expected_pass_rate of the IndexParams that the index was built
+        with, or 0.0 if it was not given.
+        """
+        cdef float rate
+        check_cuvs(cuvsCagraIndexGetExpectedPassRate(self.index, &rate))
+        return rate
 
     def __len__(self):
         cdef int64_t size
@@ -917,11 +951,12 @@ cdef class SearchParams:
         that hardly depends on min_k. Of many rows, it can miss a few of those
         that are farthest from the query. It is the faster way when many
         queries ask for more than a few percent of the rows that pass. The
-        estimate needs the fraction of rows that pass: 1 - filtering_rate if
-        that is given, or the expected_pass_rate of the index. Without either,
-        the search counts the rows first, if its walks would take much longer
-        than that. With "multi_cta", a search_width above 1 or a given
-        max_iterations it always walks.
+        estimate needs the fraction of rows that pass. A given filtering_rate
+        tells it. Otherwise the search counts them, except when its walks take
+        hardly longer than the count. To tell, it expects that the
+        expected_pass_rate of the index passes or, if the index has none, every
+        row. With "multi_cta", a search_width above 1 or a given max_iterations
+        it always walks.
 
         Only the algorithms "auto" and "multi_cta" support it, without a filter
         or with filter_expansion "passing_two_hop". Every other search fails

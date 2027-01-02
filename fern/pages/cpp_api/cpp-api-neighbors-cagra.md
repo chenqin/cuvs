@@ -381,6 +381,21 @@ Number of rows represented by the graph.
 
 `IdxT`
 
+<a id="neighbors-cagra-index-expected-pass-rate"></a>
+### neighbors::cagra::index::expected_pass_rate
+
+The fraction of the rows that the filters of searches are expected to pass.
+
+```cpp
+[[nodiscard]] constexpr inline auto expected_pass_rate() const noexcept -> float;
+```
+
+It is 0 if it is not given. See `index_params::expected_pass_rate`.
+
+**Returns**
+
+`float`
+
 <a id="neighbors-cagra-index-dataset"></a>
 ### neighbors::cagra::index::dataset
 
@@ -613,6 +628,27 @@ We create a copy of the graph on the device. The index manages the lifetime of t
 | --- | --- | --- | --- |
 | `res` |  | `raft::resources const&` |  |
 | `knn_graph` |  | `raft::host_matrix_view<const graph_index_type, int64_t, raft::row_major>` |  |
+
+**Returns**
+
+`void`
+
+<a id="neighbors-cagra-index-update-expected-pass-rate"></a>
+### neighbors::cagra::index::update_expected_pass_rate
+
+Change the fraction of the rows that the filters of searches are expected to pass.
+
+```cpp
+void update_expected_pass_rate(float rate);
+```
+
+The graph stays as it is. Its degree was chosen when the index was built.
+
+**Parameters**
+
+| Name | Direction | Type | Description |
+| --- | --- | --- | --- |
+| `rate` | in | `float` | the fraction, in (0, 1], or 0 if it is not given |
 
 **Returns**
 

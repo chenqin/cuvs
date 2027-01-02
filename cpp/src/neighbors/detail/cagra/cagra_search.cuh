@@ -265,13 +265,14 @@ bool scan_min_k_if_faster(raft::resources const& res,
     passing.num_rows = num_rows;
     if (kFiltered) {
       // Counting the rows that pass the filter takes time as well. So the search does it only if
-      // the scan is faster with the expected number of them, or, if there is none, if the walks
-      // take so long that the time to count hardly matters.
-      const double rate = params.filtering_rate >= 0.0f ? 1.0 - params.filtering_rate : 0.0;
-      if (rate > 0) {
-        if (!scan_is_faster(static_cast<uint64_t>(rate * num_rows))) { return false; }
-      } else if (num_launches * min_k_scan::walks_time_us(walks, num_rows) <
-                 min_k_scan::kCountFromUs) {
+      // the scan is faster with the expected number of them or, as the filter may pass others than
+      // the index expects, if the walks take so long that the time to count hardly matters.
+      const double given    = params.filtering_rate >= 0.0f ? 1.0 - params.filtering_rate : 0.0;
+      const double of_index = index.expected_pass_rate() > 0 ? index.expected_pass_rate() : 1.0;
+      const auto expected   = static_cast<uint64_t>((given > 0 ? given : of_index) * num_rows);
+      if (!scan_is_faster(expected) &&
+          (given > 0 ||
+           num_launches * min_k_scan::walks_time_us(walks, expected) < min_k_scan::kCountFromUs)) {
         return false;
       }
     }

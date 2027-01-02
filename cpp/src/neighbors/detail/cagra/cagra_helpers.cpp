@@ -1,6 +1,8 @@
 /*
  * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
- * SPDX-License-Identifier: Apache-2.0
+ * SPDX-FileCopyrightText: Modifications Copyright (c) 2026. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0 AND LicenseRef-Proprietary
+ * Modified from NVIDIA cuVS; the modifications are proprietary, see LICENSE-PROPRIETARY.md.
  */
 
 #include "cagra_helpers.hpp"
@@ -220,6 +222,9 @@ std::pair<size_t, size_t> cagra_build_mem_usage(raft::resources const& res,
                                                 cuvs::neighbors::cagra::index_params cparams)
 {
   using namespace cuvs::neighbors;
+
+  // The build chooses its degrees in the same way.
+  cparams = cagra::detail::with_degrees_for_pass_rate(std::move(cparams));
 
   size_t total_host = 0;
   size_t total_dev  = 0;

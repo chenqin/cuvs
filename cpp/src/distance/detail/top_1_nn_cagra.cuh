@@ -51,9 +51,10 @@ class top_1_nn_cagra_index {
    * Build (or rebuild) the index over `n` row-major candidate vectors of `dim` columns.
    *
    * `index_params` and `search_params` are used as given, except for what this backend relies on:
-   * the metric is set to L2Expanded (squared L2 distances), the dataset is attached on build, and
-   * the graph degrees are clamped to `n - 1`. Candidates whose `dim` does not meet CAGRA's row
-   * alignment (a multiple of 4 floats) are copied into a padded buffer owned by this object.
+   * the metric is set to L2Expanded (squared L2 distances), the dataset is attached on build, the
+   * expected pass rate is set to 0, and the graph degrees are clamped to `n - 1`. Candidates whose
+   * `dim` does not meet CAGRA's row alignment (a multiple of 4 floats) are copied into a padded
+   * buffer owned by this object.
    */
   void build(raft::resources const& handle,
              cuvs::neighbors::cagra::index_params const& index_params,
@@ -73,6 +74,7 @@ class top_1_nn_cagra_index {
     build_params.intermediate_graph_degree =
       std::min(build_params.intermediate_graph_degree, max_degree);
     build_params.attach_dataset_on_build = true;
+    build_params.expected_pass_rate      = 0.0f;  // the searches for centroids have no filter
     // CAGRA requires the NN-descent graph degree to equal the intermediate graph degree (it warns
     // and realigns otherwise), so keep it in step with the clamped value.
     if (auto* nn_descent =
